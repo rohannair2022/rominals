@@ -137,13 +137,12 @@ where
             }
             true
         }
-        (KeyCode::Char('e' | 'E'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            if app.active_ticker.is_some() {
-                app.report_requested = true;
-                app.error = None;
-            } else {
-                app.error = Some("Load a ticker before sending a report email.".to_string());
-            }
+        (KeyCode::Char('n' | 'N'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.open_new_movers();
+            true
+        }
+        (KeyCode::Char('t' | 'T'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.toggle_tab();
             true
         }
         (KeyCode::Char(c @ '1'..='9'), _) => {
@@ -154,32 +153,24 @@ where
             true
         }
         (KeyCode::Up, _) => {
-            if let Some(dataset) = app.active_finnhub_dataset_mut() {
-                dataset.scroll = dataset.scroll.saturating_sub(1);
-            }
+            app.scroll_by(-1);
             true
         }
         (KeyCode::Down, _) => {
-            if let Some(dataset) = app.active_finnhub_dataset_mut() {
-                dataset.scroll = dataset.scroll.saturating_add(1);
-            }
+            app.scroll_by(1);
             true
         }
         (KeyCode::PageUp, _) => {
-            if let Some(dataset) = app.active_finnhub_dataset_mut() {
-                dataset.scroll = dataset.scroll.saturating_sub(8);
-            }
+            app.scroll_by(-8);
             true
         }
         (KeyCode::PageDown, _) => {
-            if let Some(dataset) = app.active_finnhub_dataset_mut() {
-                dataset.scroll = dataset.scroll.saturating_add(8);
-            }
+            app.scroll_by(8);
             true
         }
         (KeyCode::Home, _) => {
-            if let Some(dataset) = app.active_finnhub_dataset_mut() {
-                dataset.scroll = 0;
+            if let Some(scroll) = app.active_scroll_mut() {
+                *scroll = 0;
             }
             true
         }
@@ -199,6 +190,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::state::MainTab;
     use super::*;
     use std::cell::Cell;
 
@@ -418,16 +410,19 @@ mod tests {
     }
 
     #[test]
-    fn handle_event_marks_report_request_on_ctrl_e() {
+    fn ctrl_t_toggles_the_summary_tab_and_scroll_follows_it() {
         let mut app = App::default();
-        app.active_ticker = Some("AAPL".to_string());
-        let event = Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        let toggle = Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        let down = Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
 
-        assert!(handle_event(
-            &mut app,
-            event,
-            |_app, _ticker, _run_analysis| {}
-        ));
-        assert!(app.report_requested);
+        assert!(handle_event(&mut app, toggle.clone(), |_, _, _| {}));
+        assert_eq!(app.active_tab, MainTab::Summary);
+        assert!(app.input.is_empty());
+        assert!(handle_event(&mut app, down, |_, _, _| {}));
+        assert_eq!(app.summary.scroll, 1);
+        assert_eq!(app.finnhub_datasets[0].scroll, 0);
+
+        assert!(handle_event(&mut app, toggle, |_, _, _| {}));
+        assert_eq!(app.active_tab, MainTab::Market);
     }
 }

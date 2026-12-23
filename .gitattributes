@@ -1,0 +1,12 @@
+# Normalize text files in the repo to LF.
+* text=auto
+
+# Git for Windows runs hooks with its bundled bash, which fails on CRLF
+# line endings ("/usr/bin/env: 'bash\r'"), so keep shell scripts LF.
+.githooks/* text eol=lf
+*.sh text eol=lf
+
+# PowerShell scripts stay CRLF so Windows PowerShell 5.1 reads them cleanly.
+*.ps1 text eol=crlf
+
+*.png binary

@@ -1,4 +1,6 @@
+mod alerts;
 mod api;
+mod ask;
 mod tui;
 
 use std::error::Error;
@@ -6,11 +8,35 @@ use std::io;
 use tui::controls::normalize_ticker;
 use tui::run_tui;
 
-fn usage_message(binary: &str) -> String {
-    format!("Usage: {binary} [TICKER]   (e.g. AAPL, MSFT, KRKNF)")
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    /// The full-screen dashboard (the default).
+    Dashboard(Option<String>),
+    /// Terminal chat with the local model.
+    Ask(Option<String>),
+    /// Headless news watcher that sends WhatsApp alerts.
+    Alerts,
 }
 
-fn parse_initial_ticker_from_args<I>(args: I) -> Result<Option<String>, io::Error>
+fn usage_message(binary: &str) -> String {
+    format!(
+        "Usage:\n  {binary} [TICKER]        dashboard (e.g. AAPL, MSFT, KRKNF)\n  {binary} ask [TICKER]    ask questions in the terminal\n  {binary} alerts          send significant news to WhatsApp"
+    )
+}
+
+fn parse_ticker(raw: &str, binary: &str) -> Result<String, io::Error> {
+    normalize_ticker(raw).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{}\nTicker can only include letters, numbers, '.', '-', and '^'.",
+                usage_message(binary)
+            ),
+        )
+    })
+}
+
+fn parse_mode_from_args<I>(args: I) -> Result<Mode, io::Error>
 where
     I: IntoIterator<Item = String>,
 {
@@ -18,61 +44,80 @@ where
     let binary = args
         .next()
         .unwrap_or_else(|| "cargo run --release --".to_string());
-    let initial_ticker = args.next();
-    let has_extra_args = args.next().is_some();
+    let rest: Vec<String> = args.collect();
+    let too_many = || io::Error::new(io::ErrorKind::InvalidInput, usage_message(&binary));
 
-    if has_extra_args {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            usage_message(&binary),
-        ));
-    }
-
-    match initial_ticker {
-        Some(raw) => normalize_ticker(&raw).map(Some).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{}\nTicker can only include letters, numbers, '.', '-', and '^'.",
-                    usage_message(&binary)
-                ),
-            )
-        }),
-        None => Ok(None),
+    match rest.first().map(|arg| arg.to_ascii_lowercase()).as_deref() {
+        Some("ask") => match rest.len() {
+            1 => Ok(Mode::Ask(None)),
+            2 => Ok(Mode::Ask(Some(parse_ticker(&rest[1], &binary)?))),
+            _ => Err(too_many()),
+        },
+        Some("alerts") => match rest.len() {
+            1 => Ok(Mode::Alerts),
+            _ => Err(too_many()),
+        },
+        Some("-h" | "--help" | "help") => Err(too_many()),
+        Some(_) => match rest.len() {
+            1 => Ok(Mode::Dashboard(Some(parse_ticker(&rest[0], &binary)?))),
+            _ => Err(too_many()),
+        },
+        None => Ok(Mode::Dashboard(None)),
     }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let initial_ticker = parse_initial_ticker_from_args(std::env::args())?;
-    run_tui(initial_ticker)
+    match parse_mode_from_args(std::env::args())? {
+        Mode::Dashboard(ticker) => run_tui(ticker),
+        Mode::Ask(ticker) => ask::run_ask(ticker),
+        Mode::Alerts => alerts::run_alerts(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_initial_ticker_allows_zero_or_one_arg() {
-        let args = vec!["backend_rominals".to_string()];
-        assert_eq!(parse_initial_ticker_from_args(args).unwrap(), None);
+    fn args(list: &[&str]) -> Vec<String> {
+        std::iter::once("backend_rominals")
+            .chain(list.iter().copied())
+            .map(str::to_string)
+            .collect()
+    }
 
-        let args = vec!["backend_rominals".to_string(), "msft".to_string()];
+    #[test]
+    fn dashboard_allows_zero_or_one_ticker() {
         assert_eq!(
-            parse_initial_ticker_from_args(args).unwrap(),
-            Some("MSFT".to_string())
+            parse_mode_from_args(args(&[])).unwrap(),
+            Mode::Dashboard(None)
+        );
+        assert_eq!(
+            parse_mode_from_args(args(&["msft"])).unwrap(),
+            Mode::Dashboard(Some("MSFT".to_string()))
         );
     }
 
     #[test]
-    fn parse_initial_ticker_rejects_invalid_or_extra_args() {
-        let invalid = vec!["backend_rominals".to_string(), "AAPL!".to_string()];
-        assert!(parse_initial_ticker_from_args(invalid).is_err());
+    fn dashboard_rejects_invalid_or_extra_args() {
+        assert!(parse_mode_from_args(args(&["AAPL!"])).is_err());
+        assert!(parse_mode_from_args(args(&["AAPL", "EXTRA"])).is_err());
+    }
 
-        let too_many = vec![
-            "backend_rominals".to_string(),
-            "AAPL".to_string(),
-            "EXTRA".to_string(),
-        ];
-        assert!(parse_initial_ticker_from_args(too_many).is_err());
+    #[test]
+    fn ask_and_alerts_modes_parse() {
+        assert_eq!(
+            parse_mode_from_args(args(&["ask"])).unwrap(),
+            Mode::Ask(None)
+        );
+        assert_eq!(
+            parse_mode_from_args(args(&["ASK", "nvda"])).unwrap(),
+            Mode::Ask(Some("NVDA".to_string()))
+        );
+        assert_eq!(
+            parse_mode_from_args(args(&["alerts"])).unwrap(),
+            Mode::Alerts
+        );
+        assert!(parse_mode_from_args(args(&["alerts", "AAPL"])).is_err());
+        assert!(parse_mode_from_args(args(&["ask", "A", "B"])).is_err());
     }
 }

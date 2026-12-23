@@ -1,24 +1,53 @@
+//! Local LLM backend for the analysis workers.
+//!
+//! Every supported backend speaks the OpenAI-style `/v1/chat/completions`
+//! streaming API, so the worker pipeline below is shared. The backends differ
+//! only in how the server is found or started:
+//!
+//! - `mlx`: spawns `python -m mlx_lm.server` (macOS on Apple Silicon only).
+//! - `ollama`: uses a running Ollama server, or starts `ollama serve`
+//!   (the default on Windows and Linux).
+//! - `llamacpp`: uses llama.cpp's `llama-server` if one is already serving,
+//!   or starts it on a local `.gguf` file and stops it when Rominals exits.
+//! - `openai`: any OpenAI-compatible server that is already running, such as
+//!   LM Studio.
+
 use serde_json::{Value, json};
 use std::error::Error;
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DEFAULT_MLX_PYTHON_BIN: &str = "python3";
+const DEFAULT_MLX_PYTHON_BIN: &str = if cfg!(windows) { "python" } else { "python3" };
 const DEFAULT_MLX_MODEL: &str = "mlx-community/Qwen3.5-4B-MLX-4bit";
+const DEFAULT_OLLAMA_MODEL: &str = "qwen2.5:3b";
+const DEFAULT_OPENAI_MODEL: &str = "local-model";
+const DEFAULT_OLLAMA_BIN: &str = "ollama";
+const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
+const DEFAULT_OPENAI_BASE_URL: &str = "http://127.0.0.1:1234";
+const DEFAULT_LLAMA_BASE_URL: &str = "http://127.0.0.1:8080";
+const DEFAULT_LLAMA_SERVER_BIN: &str = "llama-server";
+const DEFAULT_LLAMA_SERVER_ARGS: &str = "-ngl 99 -c 32768 -np 4 --reasoning-budget 0";
+// One server handles both sections in parallel slots. A second copy of the
+// model nearly fills an 8 GB GPU and made analysis several times slower.
+const DEFAULT_LLAMA_INSTANCES: usize = 1;
+const DEFAULT_LLM_MAX_CONCURRENT: usize = 4;
 const DEFAULT_MLX_MAX_TOKENS: u32 = 600;
 const DEFAULT_MLX_TEMPERATURE: f32 = 0.2;
 const DEFAULT_MLX_PARALLEL_WORKERS: usize = 2;
 const DEFAULT_MLX_ENABLE_THINKING: bool = false;
-const REPORT_MAX_TOKENS_FLOOR: u32 = 900;
-// Confirmed on your M1: 2 concurrent workers sustain ~25 tok/s each.
-const MAX_MLX_PARALLEL_WORKERS: usize = 2;
+const SUMMARY_MAX_TOKENS_FLOOR: u32 = 700;
+// Upper bound on worker threads; the number of sections and
+// ROMINALS_LLM_MAX_CONCURRENT can lower it further.
+const MAX_MLX_PARALLEL_WORKERS: usize = 4;
 const DEFAULT_MLX_SERVER_PORT: u16 = 8712;
 const MLX_SERVER_READY_RETRIES: u32 = 120;
 const MLX_SERVER_READY_POLL_MS: u64 = 500;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 const SECTION_DEFS: [(&str, &str); 2] = [
     (
@@ -31,17 +60,67 @@ const SECTION_DEFS: [(&str, &str); 2] = [
     ),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LlmBackend {
+    Mlx,
+    Ollama,
+    LlamaCpp,
+    OpenAiCompatible,
+}
+
+impl LlmBackend {
+    fn label(self) -> &'static str {
+        match self {
+            LlmBackend::Mlx => "MLX",
+            LlmBackend::Ollama => "Ollama",
+            LlmBackend::LlamaCpp => "llama.cpp",
+            LlmBackend::OpenAiCompatible => "OpenAI-compatible",
+        }
+    }
+}
+
+fn parse_backend(raw: &str) -> Option<LlmBackend> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mlx" => Some(LlmBackend::Mlx),
+        "ollama" => Some(LlmBackend::Ollama),
+        "llamacpp" | "llama.cpp" | "llama-server" => Some(LlmBackend::LlamaCpp),
+        "openai" | "openai-compatible" | "lmstudio" | "lm-studio" => {
+            Some(LlmBackend::OpenAiCompatible)
+        }
+        _ => None,
+    }
+}
+
+fn default_backend() -> LlmBackend {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        LlmBackend::Mlx
+    } else {
+        LlmBackend::Ollama
+    }
+}
+
 #[derive(Clone, Debug)]
 struct MlxConfig {
+    backend: LlmBackend,
     python_bin: String,
+    ollama_bin: String,
+    base_url_override: Option<String>,
+    api_key: Option<String>,
+    llama_server_bin: String,
+    llama_model_path: Option<String>,
+    llama_server_args: Vec<String>,
+    llama_instances: usize,
+    /// Which server this config talks to, counted from 0.
+    instance: usize,
     model: String,
     max_tokens: u32,
     temperature: f32,
     parallel_workers: usize,
+    max_concurrent: usize,
     enable_thinking: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct WorkerResult {
     index: usize,
     output: Result<String, String>,
@@ -61,23 +140,80 @@ pub struct WorkerSectionChunk {
     pub chunk: String,
 }
 
+/// Progress of the summary that condenses every section into one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SummaryUpdate {
+    /// The named worker finished first and is now condensing.
+    Started {
+        worker_title: String,
+    },
+    Chunk(String),
+    Complete(Result<String, String>),
+}
+
+/// Everything the analysis pipeline reports while it runs.
+#[derive(Clone, Debug)]
+pub enum AnalysisUpdate {
+    Status(String),
+    Chunk(WorkerSectionChunk),
+    Section(WorkerSectionOutput),
+    Summary(SummaryUpdate),
+}
+
 #[derive(Debug)]
 enum WorkerEvent {
     StreamChunk { index: usize, chunk: String },
     Complete(WorkerResult),
+    Summary(SummaryUpdate),
 }
 
-/// Holds the long-lived `mlx_lm.server` subprocess plus the URL to reach it.
-/// The model loads into memory exactly once, the first time any caller
-/// needs it -- every worker after that just sends an HTTP request to an
-/// already-warm process instead of paying a fresh model-load cost.
+/// Holds the LLM server we talk to. `child` is set only when this program
+/// started the server itself, so shutdown never kills a server (such as the
+/// Ollama tray app) that was already running before we launched.
+/// The model loads into memory once; every worker after that just sends an
+/// HTTP request to an already-warm process.
 struct MlxServerHandle {
-    child: Child,
+    child: Option<Child>,
     base_url: String,
 }
 
-static MLX_SERVER: Mutex<Option<MlxServerHandle>> = Mutex::new(None);
+/// One slot per server instance. Only llama.cpp uses more than the first.
+static MLX_SERVERS: [Mutex<Option<MlxServerHandle>>; SECTION_DEFS.len()] =
+    [const { Mutex::new(None) }; SECTION_DEFS.len()];
 static MLX_SERVER_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Caps generation requests in flight across all threads at
+/// ROMINALS_LLM_MAX_CONCURRENT.
+static ACTIVE_REQUESTS: Mutex<usize> = Mutex::new(0);
+static REQUEST_SLOT_FREED: Condvar = Condvar::new();
+
+struct RequestPermit;
+
+impl RequestPermit {
+    fn acquire(limit: usize) -> Self {
+        let limit = limit.max(1);
+        let mut active = ACTIVE_REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active >= limit {
+            active = REQUEST_SLOT_FREED
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *active += 1;
+        RequestPermit
+    }
+}
+
+impl Drop for RequestPermit {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        REQUEST_SLOT_FREED.notify_one();
+    }
+}
 
 pub fn worker_section_titles() -> Vec<String> {
     SECTION_DEFS
@@ -86,33 +222,39 @@ pub fn worker_section_titles() -> Vec<String> {
         .collect()
 }
 
-pub fn analyze_company_workers<FStatus, FChunk, FSection>(
+/// Short name of the configured backend, for status text in the UI.
+pub fn llm_backend_label() -> &'static str {
+    mlx_config_from_env().backend.label()
+}
+
+/// Runs the macro and micro workers in parallel, then has whichever finished
+/// first condense both outputs into one summary.
+pub fn analyze_company_workers<FUpdate>(
     ticker: &str,
     comparison_ticker: Option<&str>,
     macro_context: Option<&str>,
     micro_context: Option<&str>,
-    mut on_status: FStatus,
-    mut on_chunk: FChunk,
-    mut on_section: FSection,
-) -> Result<Vec<WorkerSectionOutput>, Box<dyn Error>>
+    mut on_update: FUpdate,
+) -> Result<(), Box<dyn Error>>
 where
-    FStatus: FnMut(&str),
-    FChunk: FnMut(&WorkerSectionChunk),
-    FSection: FnMut(&WorkerSectionOutput),
+    FUpdate: FnMut(AnalysisUpdate),
 {
-    let config = mlx_config_from_env();
+    let mut config = mlx_config_from_env();
     let parallel_workers = effective_parallel_workers(config.parallel_workers);
-    on_status(&format!(
-        "Running MLX workers with model {} (parallel: {}, sections: {}, thinking: {})...\n",
+    on_update(AnalysisUpdate::Status(format!(
+        "Running {} workers with model {} (parallel: {}, sections: {}, thinking: {})...\n",
+        config.backend.label(),
         config.model,
         parallel_workers,
         SECTION_DEFS.len(),
         if config.enable_thinking { "on" } else { "off" }
-    ));
+    )));
 
     // Make sure the server is up before fanning out workers, so the first
     // request doesn't race the model load.
-    ensure_server_started(&config)?;
+    config.llama_instances = start_instances(&config, |status| {
+        on_update(AnalysisUpdate::Status(status.to_string()));
+    })?;
 
     run_parallel_workers(
         &config,
@@ -120,87 +262,307 @@ where
         comparison_ticker,
         macro_context,
         micro_context,
-        |status| on_status(status),
-        |chunk| on_chunk(chunk),
-        |section| on_section(section),
-    )
+        |config, prompt, on_chunk| {
+            run_mlx_generation(config, prompt, on_chunk).map_err(|err| err.to_string())
+        },
+        on_update,
+    );
+    Ok(())
 }
 
-pub fn preload_mlx_model<FStatus>(mut on_status: FStatus) -> Result<(), Box<dyn Error>>
+/// Starts every server instance at once and returns how many are usable. The
+/// first one is required; without the others (no GPU memory left, say) the
+/// workers share it.
+fn start_instances(
+    config: &MlxConfig,
+    mut on_status: impl FnMut(&str),
+) -> Result<usize, Box<dyn Error>> {
+    let results: Vec<Result<(), String>> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..config.llama_instances)
+            .map(|instance| {
+                let config = config.for_instance(instance);
+                scope.spawn(move || {
+                    ensure_server_started(&config)
+                        .map(|_| ())
+                        .map_err(|err| err.to_string())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("server startup panicked".to_string()))
+            })
+            .collect()
+    });
+
+    let mut usable = 0;
+    for (instance, result) in results.into_iter().enumerate() {
+        match result {
+            Ok(()) => usable += 1,
+            Err(err) if instance == 0 => return Err(io::Error::other(err).into()),
+            Err(err) => {
+                on_status(&format!(
+                    "Model instance {} did not start, sharing {usable}: {err}",
+                    instance + 1
+                ));
+                break;
+            }
+        }
+    }
+    if config.llama_instances > 1 {
+        on_status(&format!(
+            "{usable} of {} {} model instances ready.",
+            config.llama_instances,
+            config.backend.label()
+        ));
+    }
+    Ok(usable)
+}
+
+/// Starts every model instance the dashboard's workers use.
+pub fn preload_worker_models<FStatus>(mut on_status: FStatus) -> Result<(), Box<dyn Error>>
 where
     FStatus: FnMut(&str),
 {
     let config = mlx_config_from_env();
     on_status(&format!(
-        "Starting MLX server with model {}...",
-        config.model
+        "Starting {} with model {} (instances: {})...",
+        config.backend.label(),
+        config.model,
+        config.llama_instances
     ));
-    ensure_server_started(&config)?;
-    on_status("MLX server ready and model loaded.");
+    start_instances(&config, on_status)?;
     Ok(())
 }
 
-pub fn summarize_terminal_report(report_context: &str) -> Result<String, Box<dyn Error>> {
-    if report_context.trim().is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Report context is empty").into());
-    }
-
-    let mut config = mlx_config_from_env();
-    config.enable_thinking = false;
-    config.max_tokens = config.max_tokens.max(REPORT_MAX_TOKENS_FLOOR);
-
+fn preload_mlx_model<FStatus>(mut on_status: FStatus) -> Result<(), Box<dyn Error>>
+where
+    FStatus: FnMut(&str),
+{
+    let config = mlx_config_from_env();
+    on_status(&format!(
+        "Starting {} server with model {}...",
+        config.backend.label(),
+        config.model
+    ));
     ensure_server_started(&config)?;
-    let prompt = build_terminal_report_prompt(report_context);
-    let summary = run_mlx_generation(&config, &prompt, |_| {})?;
-    Ok(strip_generation_footer(&summary))
+    on_status(&format!("{} server ready.", config.backend.label()));
+    Ok(())
 }
 
-/// Stops the background `mlx_lm.server` process, if one is running. Call
-/// this on graceful shutdown so you don't leave an orphaned Python process
-/// holding the model in memory after your program exits.
-pub fn shutdown_mlx_server() {
-    MLX_SERVER_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+/// One turn of a conversation for [`chat_stream`].
+#[derive(Clone, Debug)]
+pub struct ChatMessage {
+    pub role: &'static str,
+    pub content: String,
+}
 
-    if let Ok(mut guard) = MLX_SERVER.lock() {
-        if let Some(mut handle) = guard.take() {
-            let _ = handle.child.kill();
-            let _ = handle.child.wait();
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system",
+            content: content.into(),
+        }
+    }
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user",
+            content: content.into(),
+        }
+    }
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant",
+            content: content.into(),
         }
     }
 }
 
+/// Starts the configured LLM server if needed, with status lines.
+pub fn ensure_llm_ready<FStatus>(on_status: FStatus) -> Result<(), Box<dyn Error>>
+where
+    FStatus: FnMut(&str),
+{
+    preload_mlx_model(on_status)
+}
+
+/// Streams a reply to a multi-turn conversation. `on_chunk` also receives
+/// the trailing token/speed summary; the returned text has it removed.
+pub fn chat_stream<FChunk>(
+    messages: &[ChatMessage],
+    max_tokens: u32,
+    on_chunk: FChunk,
+) -> Result<String, Box<dyn Error>>
+where
+    FChunk: FnMut(&str),
+{
+    let mut config = mlx_config_from_env();
+    config.max_tokens = max_tokens;
+    let messages = Value::Array(
+        messages
+            .iter()
+            .map(|message| json!({"role": message.role, "content": message.content}))
+            .collect(),
+    );
+    let body = build_chat_body(&config, messages);
+    let text = run_chat_generation(&config, body, on_chunk)?;
+    Ok(strip_generation_footer(&text))
+}
+
+/// One non-streamed answer to a single prompt, with thinking off.
+pub fn complete_once(prompt: &str, max_tokens: u32) -> Result<String, Box<dyn Error>> {
+    let mut config = mlx_config_from_env();
+    config.max_tokens = max_tokens;
+    config.enable_thinking = false;
+    // These calls judge news, so the same input should get the same answer.
+    config.temperature = 0.0;
+    let text = run_mlx_generation(&config, prompt, |_| {})?;
+    Ok(strip_generation_footer(&text))
+}
+
+/// The value of a `NAME: value` line in a model's answer, without markdown.
+pub fn answer_field<'a>(answer: &'a str, name: &str) -> Option<&'a str> {
+    answer.lines().find_map(|line| {
+        let (label, value) = line.split_once(':')?;
+        label
+            .trim_matches(|letter: char| !letter.is_alphanumeric())
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim_matches(['*', ' ', '.']))
+    })
+}
+
+/// The `SCORE:` line of a model's answer, from 0 to 10. The model sometimes
+/// answers with a band like "6-8" or with "8/10"; the first number counts.
+pub fn answer_score(answer: &str) -> Option<u8> {
+    let score: u8 = answer_field(answer, "SCORE")?
+        .split(|letter: char| !letter.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some(score.min(10))
+}
+
+/// Stops the LLM server, if this program started it. Call this on graceful
+/// shutdown so you don't leave an orphaned process holding the model in
+/// memory after your program exits.
+pub fn shutdown_mlx_server() {
+    MLX_SERVER_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+
+    for server in &MLX_SERVERS {
+        if let Ok(mut guard) = server.lock()
+            && let Some(handle) = guard.take()
+            && let Some(mut child) = handle.child
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Reads the first set variable among `names`, ignoring empty values.
+fn first_env(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+}
+
 fn mlx_config_from_env() -> MlxConfig {
-    let python_bin = std::env::var("ROMINALS_MLX_PYTHON_BIN")
-        .unwrap_or_else(|_| DEFAULT_MLX_PYTHON_BIN.to_string());
+    let backend = first_env(&["ROMINALS_LLM_BACKEND"])
+        .as_deref()
+        .and_then(parse_backend)
+        .unwrap_or_else(default_backend);
+    let python_bin = first_env(&["ROMINALS_MLX_PYTHON_BIN"])
+        .unwrap_or_else(|| DEFAULT_MLX_PYTHON_BIN.to_string());
+    let ollama_bin =
+        first_env(&["ROMINALS_OLLAMA_BIN"]).unwrap_or_else(|| DEFAULT_OLLAMA_BIN.to_string());
+    let base_url_override = first_env(&["ROMINALS_LLM_BASE_URL"]);
+    let api_key = first_env(&["ROMINALS_LLM_API_KEY"]);
+    let llama_server_bin = first_env(&["ROMINALS_LLAMA_SERVER_BIN"])
+        .unwrap_or_else(|| DEFAULT_LLAMA_SERVER_BIN.to_string());
+    let llama_model_path = first_env(&["ROMINALS_LLAMA_MODEL_PATH"]);
+    let llama_server_args = first_env(&["ROMINALS_LLAMA_SERVER_ARGS"])
+        .unwrap_or_else(|| DEFAULT_LLAMA_SERVER_ARGS.to_string())
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let llama_instances = if backend == LlmBackend::LlamaCpp {
+        first_env(&["ROMINALS_LLAMA_INSTANCES"])
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_LLAMA_INSTANCES)
+            .clamp(1, MLX_SERVERS.len())
+    } else {
+        1
+    };
+    // ROMINALS_MLX_MODEL names an MLX-format model, which other backends
+    // can't load, so it only applies to the MLX backend.
     let model =
-        std::env::var("ROMINALS_MLX_MODEL").unwrap_or_else(|_| DEFAULT_MLX_MODEL.to_string());
-    let max_tokens = std::env::var("ROMINALS_MLX_MAX_TOKENS")
-        .ok()
+        match backend {
+            LlmBackend::Mlx => first_env(&["ROMINALS_LLM_MODEL", "ROMINALS_MLX_MODEL"])
+                .unwrap_or_else(|| DEFAULT_MLX_MODEL.to_string()),
+            LlmBackend::Ollama => first_env(&["ROMINALS_LLM_MODEL"])
+                .unwrap_or_else(|| DEFAULT_OLLAMA_MODEL.to_string()),
+            LlmBackend::LlamaCpp => first_env(&["ROMINALS_LLM_MODEL"])
+                .or_else(|| llama_model_path.as_deref().and_then(model_name_from_path))
+                .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string()),
+            LlmBackend::OpenAiCompatible => first_env(&["ROMINALS_LLM_MODEL"])
+                .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string()),
+        };
+    let max_tokens = first_env(&["ROMINALS_LLM_MAX_TOKENS", "ROMINALS_MLX_MAX_TOKENS"])
         .and_then(|raw| raw.parse::<u32>().ok())
         .unwrap_or(DEFAULT_MLX_MAX_TOKENS);
-    let temperature = std::env::var("ROMINALS_MLX_TEMPERATURE")
-        .ok()
+    let temperature = first_env(&["ROMINALS_LLM_TEMPERATURE", "ROMINALS_MLX_TEMPERATURE"])
         .and_then(|raw| raw.parse::<f32>().ok())
         .unwrap_or(DEFAULT_MLX_TEMPERATURE);
-    let parallel_workers = std::env::var("ROMINALS_MLX_PARALLEL_WORKERS")
-        .ok()
+    let parallel_workers = first_env(&[
+        "ROMINALS_LLM_PARALLEL_WORKERS",
+        "ROMINALS_MLX_PARALLEL_WORKERS",
+    ])
+    .and_then(|raw| raw.parse::<usize>().ok())
+    .filter(|value| *value > 0)
+    .unwrap_or(DEFAULT_MLX_PARALLEL_WORKERS);
+    let max_concurrent = first_env(&["ROMINALS_LLM_MAX_CONCURRENT"])
         .and_then(|raw| raw.parse::<usize>().ok())
         .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_MLX_PARALLEL_WORKERS);
-    let enable_thinking = std::env::var("ROMINALS_MLX_ENABLE_THINKING")
-        .ok()
-        .as_deref()
-        .and_then(parse_env_bool)
-        .unwrap_or(DEFAULT_MLX_ENABLE_THINKING);
+        .unwrap_or(DEFAULT_LLM_MAX_CONCURRENT);
+    let enable_thinking = first_env(&[
+        "ROMINALS_LLM_ENABLE_THINKING",
+        "ROMINALS_MLX_ENABLE_THINKING",
+    ])
+    .as_deref()
+    .and_then(parse_env_bool)
+    .unwrap_or(DEFAULT_MLX_ENABLE_THINKING);
 
     MlxConfig {
+        backend,
         python_bin,
+        ollama_bin,
+        base_url_override,
+        api_key,
+        llama_server_bin,
+        llama_model_path,
+        llama_server_args,
+        llama_instances,
+        instance: 0,
         model,
         max_tokens,
         temperature,
         parallel_workers,
+        max_concurrent,
         enable_thinking,
     }
+}
+
+/// `C:\models\Qwen3.5-4B-Q4_K_M.gguf` -> `Qwen3.5-4B-Q4_K_M`.
+fn model_name_from_path(path: &str) -> Option<String> {
+    Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_string)
 }
 
 fn parse_env_bool(raw: &str) -> Option<bool> {
@@ -212,51 +574,279 @@ fn parse_env_bool(raw: &str) -> Option<bool> {
     }
 }
 
-/// Starts `mlx_lm.server` in the background exactly once (guarded by the
-/// mutex) and blocks until it responds to health checks. Every subsequent
-/// call -- from any worker thread -- just returns the already-running
-/// server's base URL immediately.
-fn ensure_server_started(config: &MlxConfig) -> Result<String, Box<dyn Error>> {
-    if MLX_SERVER_SHUTTING_DOWN.load(Ordering::SeqCst) {
-        return Err(io::Error::other("MLX server shutdown in progress").into());
+/// Turns a host such as `127.0.0.1:11434`, `0.0.0.0:11434` or
+/// `http://localhost:11434/` into a base URL a client can connect to.
+fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    // A server bound to every interface is still reached through loopback.
+    let connectable = with_scheme.replacen("://0.0.0.0", "://127.0.0.1", 1);
+    match connectable.strip_suffix("/v1") {
+        Some(stripped) => stripped.to_string(),
+        None => connectable,
+    }
+}
+
+impl MlxConfig {
+    fn for_instance(&self, instance: usize) -> Self {
+        Self {
+            instance,
+            ..self.clone()
+        }
+    }
+}
+
+/// Instance 0 uses `base_url`; each later one uses the next port up.
+fn instance_base_url(base_url: &str, instance: usize) -> Option<String> {
+    if instance == 0 {
+        return Some(base_url.to_string());
+    }
+    let (host, port) = host_and_port(base_url)?;
+    let port = port.checked_add(u16::try_from(instance).ok()?)?;
+    let scheme = base_url.split("://").next()?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+fn resolve_base_url(config: &MlxConfig) -> String {
+    if let Some(url) = &config.base_url_override {
+        return normalize_base_url(url);
+    }
+    match config.backend {
+        LlmBackend::Mlx => {
+            let port = first_env(&["ROMINALS_MLX_SERVER_PORT"])
+                .and_then(|raw| raw.parse::<u16>().ok())
+                .unwrap_or(DEFAULT_MLX_SERVER_PORT);
+            format!("http://127.0.0.1:{port}")
+        }
+        LlmBackend::Ollama => first_env(&["OLLAMA_HOST"])
+            .map(|host| normalize_base_url(&host))
+            .unwrap_or_else(|| DEFAULT_OLLAMA_BASE_URL.to_string()),
+        LlmBackend::LlamaCpp => DEFAULT_LLAMA_BASE_URL.to_string(),
+        LlmBackend::OpenAiCompatible => DEFAULT_OPENAI_BASE_URL.to_string(),
+    }
+}
+
+/// `http://127.0.0.1:8080` -> (`127.0.0.1`, 8080).
+fn host_and_port(base_url: &str) -> Option<(String, u16)> {
+    let authority = base_url.split("://").nth(1)?.split('/').next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+/// Keeps a server process we start from opening its own console window on
+/// Windows, and from writing into the TUI's console.
+fn detach_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+/// Starts a server process with its output in `<temp>/<log_name>`, so a
+/// failed model load can be diagnosed without writing over the TUI.
+fn spawn_server(
+    mut command: Command,
+    install_hint: &str,
+    log_name: &str,
+) -> Result<Child, Box<dyn Error>> {
+    let log_path = std::env::temp_dir().join(log_name);
+    match std::fs::File::create(&log_path).and_then(|file| Ok((file.try_clone()?, file))) {
+        Ok((stdout_log, stderr_log)) => {
+            command.stdout(stdout_log).stderr(stderr_log);
+        }
+        Err(_) => {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    detach_console(&mut command);
+    let child = command.spawn().map_err(|err| -> Box<dyn Error> {
+        if err.kind() == io::ErrorKind::NotFound {
+            io::Error::other(install_hint.to_string()).into()
+        } else {
+            err.into()
+        }
+    })?;
+    kill_on_exit::register(&child);
+    Ok(child)
+}
+
+/// Ties servers we start to this process's lifetime. The normal shutdown
+/// path kills them explicitly, but that never runs if the terminal window is
+/// closed or the process is killed. On Windows every child joins a job
+/// object flagged KILL_ON_JOB_CLOSE; the OS closes the job handle when this
+/// process ends for any reason, which terminates the children with it.
+mod kill_on_exit {
+    use std::process::Child;
+
+    #[cfg(windows)]
+    pub(super) fn register(child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::OnceLock;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        struct Job(HANDLE);
+        // The handle is only ever passed to thread-safe kernel calls.
+        unsafe impl Send for Job {}
+        unsafe impl Sync for Job {}
+
+        static JOB: OnceLock<Option<Job>> = OnceLock::new();
+        let job = JOB.get_or_init(|| {
+            // SAFETY: plain Win32 calls with valid arguments; a null handle
+            // means failure and is checked before use.
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 { None } else { Some(Job(handle)) }
+            }
+        });
+        if let Some(job) = job {
+            // SAFETY: both handles are valid for the duration of the call.
+            unsafe {
+                AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE);
+            }
+        }
     }
 
-    let mut guard = MLX_SERVER
+    #[cfg(not(windows))]
+    pub(super) fn register(_child: &Child) {}
+}
+
+/// Finds or starts the config's server instance exactly once (guarded by its
+/// mutex) and blocks until it responds to health checks. Every subsequent
+/// call -- from any worker thread -- just returns the server's base URL.
+fn ensure_server_started(config: &MlxConfig) -> Result<String, Box<dyn Error>> {
+    if MLX_SERVER_SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err(io::Error::other("LLM server shutdown in progress").into());
+    }
+
+    let mut guard = MLX_SERVERS[config.instance]
         .lock()
-        .map_err(|_| io::Error::other("MLX server lock poisoned"))?;
+        .map_err(|_| io::Error::other("LLM server lock poisoned"))?;
 
     if let Some(handle) = guard.as_ref() {
         return Ok(handle.base_url.clone());
     }
 
-    let port = std::env::var("ROMINALS_MLX_SERVER_PORT")
-        .ok()
-        .and_then(|raw| raw.parse::<u16>().ok())
-        .unwrap_or(DEFAULT_MLX_SERVER_PORT);
-    let base_url = format!("http://127.0.0.1:{port}");
+    let base_url = resolve_base_url(config);
+    let base_url = instance_base_url(&base_url, config.instance)
+        .ok_or_else(|| io::Error::other(format!("Can't read host and port from {base_url}")))?;
 
-    let child = Command::new(&config.python_bin)
-        .arg("-m")
-        .arg("mlx_lm.server")
-        .arg("--model")
-        .arg(&config.model)
-        .arg("--port")
-        .arg(port.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut child = match config.backend {
+        LlmBackend::Mlx => {
+            if !cfg!(target_os = "macos") {
+                return Err(io::Error::other(
+                    "The MLX backend runs only on macOS with Apple Silicon. \
+                     Set ROMINALS_LLM_BACKEND=ollama (or openai) instead.",
+                )
+                .into());
+            }
+            let mut command = Command::new(&config.python_bin);
+            command
+                .args([
+                    "-m",
+                    "mlx_lm.server",
+                    "--model",
+                    config.model.as_str(),
+                    "--port",
+                ])
+                .arg(
+                    port_of(&base_url)
+                        .unwrap_or(DEFAULT_MLX_SERVER_PORT)
+                        .to_string(),
+                );
+            Some(spawn_server(
+                command,
+                &format!(
+                    "'{}' was not found. Install Python, then run: {} -m pip install mlx-lm",
+                    config.python_bin, config.python_bin
+                ),
+                "rominals-mlx-server.log",
+            )?)
+        }
+        LlmBackend::Ollama => {
+            if server_responds(&base_url, config.api_key.as_deref()) {
+                None
+            } else {
+                let mut command = Command::new(&config.ollama_bin);
+                command.arg("serve");
+                if let Some(host) = base_url.split("://").nth(1) {
+                    command.env("OLLAMA_HOST", host);
+                }
+                Some(spawn_server(
+                    command,
+                    "Ollama was not found. Install it (on Windows: winget install Ollama.Ollama), \
+                     or set ROMINALS_OLLAMA_BIN to the full path of ollama.exe.",
+                    "rominals-ollama.log",
+                )?)
+            }
+        }
+        LlmBackend::LlamaCpp => {
+            // Reuse a server that is already up (or still loading) instead
+            // of starting a second copy of the model on the GPU.
+            if server_listening(&base_url) {
+                None
+            } else {
+                Some(spawn_llama_server(config, &base_url)?)
+            }
+        }
+        LlmBackend::OpenAiCompatible => {
+            if !server_responds(&base_url, config.api_key.as_deref()) {
+                return Err(io::Error::other(format!(
+                    "No OpenAI-compatible server answered at {base_url}. Start it first \
+                     (LM Studio or llama-server), or set ROMINALS_LLM_BASE_URL."
+                ))
+                .into());
+            }
+            None
+        }
+    };
+
+    let stop_child = |child: Option<Child>| {
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    };
 
     if MLX_SERVER_SHUTTING_DOWN.load(Ordering::SeqCst) {
-        let mut child = child;
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(io::Error::other("MLX server shutdown in progress").into());
+        stop_child(child);
+        return Err(io::Error::other("LLM server shutdown in progress").into());
     }
 
-    if let Err(err) = wait_for_server_ready(&base_url) {
-        let mut child = child;
-        let _ = child.kill();
-        let _ = child.wait();
+    if (child.is_some() || config.backend == LlmBackend::LlamaCpp)
+        && let Err(err) = wait_for_server_ready(&base_url, config, &mut child)
+    {
+        stop_child(child);
+        return Err(err);
+    }
+
+    if config.backend == LlmBackend::Ollama
+        && let Err(err) = ensure_ollama_model_available(&base_url, &config.model)
+    {
+        stop_child(child);
         return Err(err);
     }
 
@@ -268,33 +858,175 @@ fn ensure_server_started(config: &MlxConfig) -> Result<String, Box<dyn Error>> {
     Ok(base_url)
 }
 
-fn wait_for_server_ready(base_url: &str) -> Result<(), Box<dyn Error>> {
-    let models_url = format!("{base_url}/v1/models");
+fn port_of(base_url: &str) -> Option<u16> {
+    base_url
+        .rsplit(':')
+        .next()
+        .and_then(|tail| tail.split('/').next())
+        .and_then(|port| port.parse::<u16>().ok())
+}
+
+fn probe_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(PROBE_TIMEOUT)
+        .timeout(PROBE_TIMEOUT)
+        .build()
+}
+
+fn with_auth(request: ureq::Request, api_key: Option<&str>) -> ureq::Request {
+    match api_key {
+        Some(key) => request.set("Authorization", &format!("Bearer {key}")),
+        None => request,
+    }
+}
+
+fn server_responds(base_url: &str, api_key: Option<&str>) -> bool {
+    let request = probe_agent().get(&format!("{base_url}/v1/models"));
+    with_auth(request, api_key).call().is_ok()
+}
+
+/// True when anything answers HTTP at `base_url`, including llama-server's
+/// 503 "Loading model" while a model is still loading.
+fn server_listening(base_url: &str) -> bool {
+    match probe_agent().get(&format!("{base_url}/health")).call() {
+        Ok(_) | Err(ureq::Error::Status(..)) => true,
+        Err(ureq::Error::Transport(_)) => false,
+    }
+}
+
+/// llama-server answers `/health` with 200 only once the model is loaded.
+fn llama_server_ready(base_url: &str) -> bool {
+    probe_agent()
+        .get(&format!("{base_url}/health"))
+        .call()
+        .is_ok()
+}
+
+fn spawn_llama_server(config: &MlxConfig, base_url: &str) -> Result<Child, Box<dyn Error>> {
+    let model_path = config.llama_model_path.as_deref().ok_or_else(|| {
+        io::Error::other(format!(
+            "Nothing is serving at {base_url}. Set ROMINALS_LLAMA_MODEL_PATH to a .gguf \
+             file so Rominals can start llama-server, or start it yourself."
+        ))
+    })?;
+    if !Path::new(model_path).is_file() {
+        return Err(io::Error::other(format!("Model file not found: {model_path}")).into());
+    }
+    let (host, port) = host_and_port(base_url)
+        .ok_or_else(|| io::Error::other(format!("Can't read host and port from {base_url}")))?;
+
+    let mut command = Command::new(&config.llama_server_bin);
+    command
+        .arg("-m")
+        .arg(model_path)
+        .arg("--host")
+        .arg(host)
+        .arg("--port")
+        .arg(port.to_string())
+        .args(&config.llama_server_args);
+    spawn_server(
+        command,
+        "llama-server was not found. Install llama.cpp (winget install ggml.llamacpp), \
+         or set ROMINALS_LLAMA_SERVER_BIN to the full path of llama-server.exe.",
+        &match config.instance {
+            0 => "rominals-llama-server.log".to_string(),
+            instance => format!("rominals-llama-server-{}.log", instance + 1),
+        },
+    )
+}
+
+fn wait_for_server_ready(
+    base_url: &str,
+    config: &MlxConfig,
+    child: &mut Option<Child>,
+) -> Result<(), Box<dyn Error>> {
     for _ in 0..MLX_SERVER_READY_RETRIES {
-        if ureq::get(&models_url).call().is_ok() {
+        if MLX_SERVER_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err(io::Error::other("LLM server shutdown in progress").into());
+        }
+        let ready = match config.backend {
+            LlmBackend::LlamaCpp => llama_server_ready(base_url),
+            _ => server_responds(base_url, config.api_key.as_deref()),
+        };
+        if ready {
             return Ok(());
+        }
+        // A server that already exited (out of GPU memory, bad flags) will
+        // never answer, so don't wait out the full timeout.
+        if let Some(status) = child.as_mut().and_then(|child| child.try_wait().ok()?) {
+            return Err(io::Error::other(format!(
+                "{} server for {base_url} exited while starting ({status}). See its log in {}",
+                config.backend.label(),
+                std::env::temp_dir().display()
+            ))
+            .into());
         }
         thread::sleep(Duration::from_millis(MLX_SERVER_READY_POLL_MS));
     }
-    Err(io::Error::other("mlx_lm.server did not become ready in time").into())
+    Err(io::Error::other(format!(
+        "{} server did not become ready at {base_url} in time",
+        config.backend.label()
+    ))
+    .into())
 }
 
-fn run_parallel_workers<FStatus, FChunk, FSection>(
+/// Ollama answers requests for a model that isn't downloaded with an error,
+/// so check up front and say how to fix it.
+fn ensure_ollama_model_available(base_url: &str, model: &str) -> Result<(), Box<dyn Error>> {
+    let tags: Value = probe_agent()
+        .get(&format!("{base_url}/api/tags"))
+        .call()
+        .map_err(|err| io::Error::other(format!("Could not list Ollama models: {err}")))?
+        .into_json()?;
+    if ollama_tags_include(&tags, model) {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "Ollama model '{model}' is not downloaded. Run: ollama pull {model}"
+        ))
+        .into())
+    }
+}
+
+fn ollama_tags_include(tags: &Value, model: &str) -> bool {
+    let wanted = model.trim();
+    let wanted_latest = format!("{wanted}:latest");
+    tags["models"]
+        .as_array()
+        .map(|models| {
+            models.iter().any(|entry| {
+                ["name", "model"].iter().any(|key| {
+                    entry[*key]
+                        .as_str()
+                        .is_some_and(|name| name == wanted || name == wanted_latest)
+                })
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// `generate` runs one prompt; tests swap in a fake model.
+fn run_parallel_workers<FGenerate, FUpdate>(
     config: &MlxConfig,
     ticker: &str,
     comparison_ticker: Option<&str>,
     macro_context: Option<&str>,
     micro_context: Option<&str>,
-    mut on_status: FStatus,
-    mut on_chunk: FChunk,
-    mut on_section: FSection,
-) -> Result<Vec<WorkerSectionOutput>, Box<dyn Error>>
-where
-    FStatus: FnMut(&str),
-    FChunk: FnMut(&WorkerSectionChunk),
-    FSection: FnMut(&WorkerSectionOutput),
+    generate: FGenerate,
+    mut on_update: FUpdate,
+) where
+    FGenerate: Fn(&MlxConfig, &str, &mut dyn FnMut(&str)) -> Result<String, String>
+        + Send
+        + Sync
+        + 'static,
+    FUpdate: FnMut(AnalysisUpdate),
 {
     let (tx, rx) = mpsc::channel::<WorkerEvent>();
+    // Every worker sends its finished sections here. The first one to finish
+    // takes the receiver, which makes it the one that condenses them all.
+    let (section_tx, section_rx) = mpsc::channel::<WorkerResult>();
+    let summary_role = Arc::new(Mutex::new(Some(section_rx)));
+    let generate = Arc::new(generate);
     let parallel_workers = effective_parallel_workers(config.parallel_workers);
     let next_index = Arc::new(AtomicUsize::new(0));
     let macro_context = macro_context.map(|value| value.to_string());
@@ -302,6 +1034,9 @@ where
 
     for _ in 0..parallel_workers {
         let tx = tx.clone();
+        let section_tx = section_tx.clone();
+        let summary_role = Arc::clone(&summary_role);
+        let generate = Arc::clone(&generate);
         let config = config.clone();
         let ticker = ticker.to_string();
         let comparison_ticker = comparison_ticker.map(|value| value.to_string());
@@ -310,6 +1045,7 @@ where
         let next_index = Arc::clone(&next_index);
 
         thread::spawn(move || {
+            let mut condenser = None;
             loop {
                 let index = next_index.fetch_add(1, Ordering::Relaxed);
                 if index >= SECTION_DEFS.len() {
@@ -317,6 +1053,8 @@ where
                 }
 
                 let (title, objective) = SECTION_DEFS[index];
+                // Each section has its own model instance when there are enough.
+                let config = config.for_instance(index % config.llama_instances);
                 let section_context = if index == 0 {
                     macro_context.as_deref()
                 } else {
@@ -329,70 +1067,127 @@ where
                     title,
                     objective,
                 );
-                let tx_for_stream = tx.clone();
                 // No subprocess spawn here anymore -- this is now a plain
                 // HTTP request against the shared, already-running server.
-                let output = run_mlx_generation(&config, &worker_prompt, |chunk| {
-                    let _ = tx_for_stream.send(WorkerEvent::StreamChunk {
+                let output = generate(&config, &worker_prompt, &mut |chunk| {
+                    let _ = tx.send(WorkerEvent::StreamChunk {
                         index,
                         chunk: chunk.to_string(),
                     });
-                })
-                .map_err(|err| err.to_string());
-                let _ = tx.send(WorkerEvent::Complete(WorkerResult { index, output }));
+                });
+                let result = WorkerResult { index, output };
+
+                if let Some(sections) = summary_role
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                {
+                    condenser = Some((title, sections, config.clone()));
+                }
+                let _ = section_tx.send(result.clone());
+                let _ = tx.send(WorkerEvent::Complete(result));
+            }
+
+            // Closes once every worker is out of sections, even if one
+            // panicked, so the wait below always ends.
+            drop(section_tx);
+            if let Some((worker_title, sections, config)) = condenser {
+                let sections: Vec<WorkerResult> = sections.iter().collect();
+                let _ = tx.send(WorkerEvent::Summary(SummaryUpdate::Started {
+                    worker_title: worker_title.to_string(),
+                }));
+                let summary = condense_sections(&ticker, &sections, |prompt| {
+                    let mut config = config.clone();
+                    config.enable_thinking = false;
+                    config.max_tokens = config.max_tokens.max(SUMMARY_MAX_TOKENS_FLOOR);
+                    generate(&config, prompt, &mut |chunk| {
+                        let _ = tx.send(WorkerEvent::Summary(SummaryUpdate::Chunk(
+                            chunk.to_string(),
+                        )));
+                    })
+                });
+                let _ = tx.send(WorkerEvent::Summary(SummaryUpdate::Complete(summary)));
             }
         });
     }
     drop(tx);
+    drop(section_tx);
 
-    let mut completed = 0usize;
-    let mut results: Vec<Option<WorkerSectionOutput>> = vec![None; SECTION_DEFS.len()];
-    while completed < SECTION_DEFS.len() {
-        let worker_event = rx.recv().map_err(|err| {
-            io::Error::other(format!("Worker channel closed unexpectedly: {err}"))
-        })?;
-
-        match worker_event {
+    let mut finished = [false; SECTION_DEFS.len()];
+    for event in rx {
+        match event {
             WorkerEvent::StreamChunk { index, chunk } => {
-                let stream_chunk = WorkerSectionChunk {
+                on_update(AnalysisUpdate::Chunk(WorkerSectionChunk {
                     index,
                     title: SECTION_DEFS[index].0.to_string(),
                     chunk,
-                };
-                on_chunk(&stream_chunk);
+                }));
             }
-            WorkerEvent::Complete(worker_result) => {
-                completed = completed.saturating_add(1);
-                let content = match worker_result.output {
-                    Ok(text) => text,
-                    Err(err) => format!("Section failed: {err}"),
-                };
-                let section = WorkerSectionOutput {
-                    index: worker_result.index,
-                    title: SECTION_DEFS[worker_result.index].0.to_string(),
-                    content,
-                };
-                results[worker_result.index] = Some(section.clone());
-                on_section(&section);
+            WorkerEvent::Complete(WorkerResult { index, output }) => {
+                finished[index] = true;
+                on_update(AnalysisUpdate::Section(WorkerSectionOutput {
+                    index,
+                    title: SECTION_DEFS[index].0.to_string(),
+                    content: output.unwrap_or_else(|err| format!("Section failed: {err}")),
+                }));
+                on_update(AnalysisUpdate::Status(format_worker_status(
+                    &finished,
+                    parallel_workers,
+                )));
+            }
+            WorkerEvent::Summary(update) => on_update(AnalysisUpdate::Summary(update)),
+        }
+    }
+}
 
-                on_status(&format_worker_status(completed, &results, parallel_workers));
-            }
+/// Condenses the sections that succeeded. If only some did, the summary says
+/// which one is missing; if none did, there is nothing to condense.
+fn condense_sections(
+    ticker: &str,
+    sections: &[WorkerResult],
+    generate: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut analyses = Vec::new();
+    let mut failures = Vec::new();
+    for (index, (title, _)) in SECTION_DEFS.iter().enumerate() {
+        let output = sections
+            .iter()
+            .find(|section| section.index == index)
+            .map(|section| section.output.clone())
+            .unwrap_or_else(|| Err("no output".to_string()));
+        match output.map(|text| final_answer(&text)) {
+            Ok(text) if !text.is_empty() => analyses.push((*title, text)),
+            Ok(_) => failures.push(format!("{title} (empty answer)")),
+            Err(err) => failures.push(format!("{title} ({err})")),
         }
     }
 
-    let final_sections: Vec<WorkerSectionOutput> = results
-        .into_iter()
-        .enumerate()
-        .map(|(index, section)| {
-            section.unwrap_or_else(|| WorkerSectionOutput {
-                index,
-                title: SECTION_DEFS[index].0.to_string(),
-                content: "Section did not return output.".to_string(),
-            })
-        })
-        .collect();
+    if analyses.is_empty() {
+        return Err(format!("no analysis to condense: {}", failures.join("; ")));
+    }
+    let summary = final_answer(&generate(&build_summary_prompt(ticker, &analyses))?);
+    if summary.is_empty() {
+        return Err("the model returned an empty summary".to_string());
+    }
+    if failures.is_empty() {
+        Ok(summary)
+    } else {
+        Ok(format!(
+            "Partial summary. Missing: {}\n\n{summary}",
+            failures.join("; ")
+        ))
+    }
+}
 
-    Ok(final_sections)
+/// Model output without its reasoning block and token-count footer.
+fn final_answer(text: &str) -> String {
+    let answer = match text.rfind("</think>") {
+        Some(end) => &text[end + "</think>".len()..],
+        // Cut off mid-reasoning: there is no answer.
+        None if text.trim_start().starts_with("<think>") => "",
+        None => text,
+    };
+    strip_generation_footer(answer)
 }
 
 fn effective_parallel_workers(requested_workers: usize) -> usize {
@@ -400,11 +1195,8 @@ fn effective_parallel_workers(requested_workers: usize) -> usize {
     requested_workers.clamp(1, max_allowed)
 }
 
-fn format_worker_status(
-    completed: usize,
-    results: &[Option<WorkerSectionOutput>],
-    parallel_workers: usize,
-) -> String {
+fn format_worker_status(finished: &[bool], parallel_workers: usize) -> String {
+    let completed = finished.iter().filter(|done| **done).count();
     let mut status = format!(
         "Parallel worker progress: {completed}/{} (max {} concurrent)\n",
         SECTION_DEFS.len(),
@@ -412,7 +1204,7 @@ fn format_worker_status(
     );
 
     for (index, (title, _)) in SECTION_DEFS.iter().enumerate() {
-        let marker = if results[index].is_some() { 'x' } else { ' ' };
+        let marker = if finished[index] { 'x' } else { ' ' };
         status.push_str(&format!("[{marker}] {title}\n"));
     }
 
@@ -464,40 +1256,30 @@ Return only this section, with 5-7 bullet-like lines in plain text, max 170 word
     )
 }
 
-fn build_terminal_report_prompt(report_context: &str) -> String {
+fn build_summary_prompt(ticker: &str, analyses: &[(&str, String)]) -> String {
+    let analyses = analyses
+        .iter()
+        .map(|(title, text)| format!("{title}:\n{text}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
     format!(
-        "You are writing the narrative section for a stock market report email.\n\
-Audience: a human user who wants clear decisions from terminal data.\n\
+        "You are condensing parallel research on {ticker} into one summary for an investor.\n\
 \n\
-Hard requirements:\n\
-- Plain text only.\n\
-- No markdown and no bullet symbols such as *, -, #, or •.\n\
-- Do not use table pipes.\n\
-- Use the word percent instead of the percent symbol.\n\
-- Keep the narrative between 260 and 320 words.\n\
-- Never fabricate missing metrics; mark them as unknown.\n\
+Rules:\n\
+- Use only the analyses below. Never add facts or numbers that are not in them.\n\
+- Connect the macro and micro views instead of repeating them one after the other.\n\
+- If they disagree, or something important is unknown, say so.\n\
+- Plain text only, no markdown. Max 200 words total.\n\
 \n\
-Return exactly these section labels:\n\
-TLDR\n\
-DATA POINT INSIGHTS\n\
-ACTION PLAN\n\
-CONFIDENCE AND GAPS\n\
+Return exactly these labels, each on its own line and followed by its text:\n\
+BOTTOM LINE: 1-2 sentences with the overall view.\n\
+MACRO: the 1-2 macro forces that matter most for {ticker}.\n\
+MICRO: the 1-2 company facts that matter most.\n\
+HOW THEY CONNECT: 1-2 sentences.\n\
+RISKS AND WATCH ITEMS: up to 3 short items.\n\
 \n\
-Section rules:\n\
-- TLDR: 45 to 60 words.\n\
-- DATA POINT INSIGHTS: exactly 5 numbered lines.\n\
-  1. Price action versus previous close.\n\
-  2. Intraday range and volatility.\n\
-  3. Position in the 52 week range.\n\
-  4. Volume and liquidity signal.\n\
-  5. News and event signal.\n\
-  Every numbered line must include observation, implication, and one risk caveat.\n\
-- ACTION PLAN: exactly 3 concise sentences.\n\
-- CONFIDENCE AND GAPS: exactly 2 concise sentences.\n\
-\n\
-Use only the context below:\n\
-\n\
-{report_context}"
+Analyses:\n\n{analyses}"
     )
 }
 
@@ -578,7 +1360,28 @@ fn parse_sse_line(line: &str) -> Option<SseEvent> {
     None
 }
 
-/// Sends one generation request to the already-running `mlx_lm.server` and
+fn build_generation_body(config: &MlxConfig, prompt: &str) -> Value {
+    build_chat_body(config, json!([{"role": "user", "content": prompt}]))
+}
+
+fn build_chat_body(config: &MlxConfig, messages: Value) -> Value {
+    let mut body = json!({
+        "messages": messages,
+        "max_tokens": config.max_tokens,
+        "temperature": config.temperature,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "chat_template_kwargs": {"enable_thinking": config.enable_thinking}
+    });
+    // mlx_lm.server serves the model it was started with; Ollama and other
+    // OpenAI-compatible servers pick the model from the request.
+    if config.backend != LlmBackend::Mlx {
+        body["model"] = json!(config.model);
+    }
+    body
+}
+
+/// Sends one generation request to the already-running LLM server and
 /// streams back model output. If thinking is enabled, reasoning text and final
 /// answer are surfaced in-order, with `<think>` / `</think>` markers wrapped
 /// around reasoning chunks. If thinking is disabled, we request
@@ -588,26 +1391,35 @@ fn parse_sse_line(line: &str) -> Option<SseEvent> {
 fn run_mlx_generation<FChunk>(
     config: &MlxConfig,
     prompt: &str,
+    on_chunk: FChunk,
+) -> Result<String, Box<dyn Error>>
+where
+    FChunk: FnMut(&str),
+{
+    run_chat_generation(config, build_generation_body(config, prompt), on_chunk)
+}
+
+fn run_chat_generation<FChunk>(
+    config: &MlxConfig,
+    body: Value,
     mut on_chunk: FChunk,
 ) -> Result<String, Box<dyn Error>>
 where
     FChunk: FnMut(&str),
 {
     let base_url = ensure_server_started(config)?;
+    let _permit = RequestPermit::acquire(config.max_concurrent);
 
-    let body = json!({
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": config.max_tokens,
-        "temperature": config.temperature,
-        "stream": true,
-        "stream_options": {"include_usage": true},
-        "chat_template_kwargs": {"enable_thinking": config.enable_thinking}
-    });
-
-    let response = ureq::post(&format!("{base_url}/v1/chat/completions"))
-        .set("Content-Type", "application/json")
+    let request = ureq::post(&format!("{base_url}/v1/chat/completions"))
+        .set("Content-Type", "application/json");
+    let response = with_auth(request, config.api_key.as_deref())
         .send_json(body)
-        .map_err(|err| io::Error::other(format!("mlx server request failed: {err}")))?;
+        .map_err(|err| {
+            io::Error::other(format!(
+                "{} server request failed: {err}",
+                config.backend.label()
+            ))
+        })?;
 
     let mut reader = response.into_reader();
     let mut full_text = String::new();
@@ -699,7 +1511,7 @@ where
     }
 
     if full_text.is_empty() {
-        return Err(io::Error::other("mlx server returned no output").into());
+        return Err(io::Error::other("LLM server returned no output").into());
     }
 
     // Prefer the server's own token count (accurate); fall back to counting
@@ -734,7 +1546,10 @@ mod tests {
 
     #[test]
     fn effective_parallel_workers_clamps_to_max() {
-        assert_eq!(effective_parallel_workers(10), MAX_MLX_PARALLEL_WORKERS);
+        assert_eq!(
+            effective_parallel_workers(10),
+            MAX_MLX_PARALLEL_WORKERS.min(SECTION_DEFS.len())
+        );
         assert_eq!(effective_parallel_workers(0), 1);
         assert_eq!(effective_parallel_workers(2), 2);
     }
@@ -835,14 +1650,323 @@ mod tests {
         assert_eq!(streamed, "first second third");
     }
 
+    /// Runs the pipeline on a fake model. Returns the prompts it was given
+    /// and the summary updates.
+    fn run_with_fake_model(
+        parallel_workers: usize,
+        fake: impl Fn(&str) -> Result<String, String> + Send + Sync + 'static,
+    ) -> (Vec<String>, Vec<SummaryUpdate>) {
+        let mut config = test_config(LlmBackend::LlamaCpp);
+        config.parallel_workers = parallel_workers;
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&prompts);
+        let mut summary = Vec::new();
+        run_parallel_workers(
+            &config,
+            "AAPL",
+            None,
+            None,
+            None,
+            move |_, prompt, on_chunk| {
+                seen.lock().unwrap().push(prompt.to_string());
+                let text = fake(prompt)?;
+                on_chunk(&text);
+                Ok(text)
+            },
+            |update| {
+                if let AnalysisUpdate::Summary(update) = update {
+                    summary.push(update);
+                }
+            },
+        );
+        let prompts = prompts.lock().unwrap().clone();
+        (prompts, summary)
+    }
+
+    fn fake_section(prompt: &str, slow: &str) -> Result<String, String> {
+        for title in ["Macro Outlook", "Micro Outlook"] {
+            if prompt.contains(&format!("Worker scope: {title}")) {
+                if title == slow {
+                    thread::sleep(Duration::from_millis(150));
+                }
+                return Ok(format!("{title} text"));
+            }
+        }
+        Ok("condensed".to_string())
+    }
+
     #[test]
-    fn build_terminal_report_prompt_has_required_sections() {
-        let prompt = build_terminal_report_prompt("Ticker: AAPL");
-        assert!(prompt.contains("TLDR"));
-        assert!(prompt.contains("DATA POINT INSIGHTS"));
-        assert!(prompt.contains("ACTION PLAN"));
-        assert!(prompt.contains("CONFIDENCE AND GAPS"));
-        assert!(prompt.contains("260 and 320 words"));
+    fn first_worker_to_finish_condenses_both_sections() {
+        for (slow, first) in [
+            ("Macro Outlook", "Micro Outlook"),
+            ("Micro Outlook", "Macro Outlook"),
+        ] {
+            let (prompts, summary) =
+                run_with_fake_model(2, move |prompt| fake_section(prompt, slow));
+            assert_eq!(prompts.len(), 3);
+            assert!(prompts[2].contains("Macro Outlook text"));
+            assert!(prompts[2].contains("Micro Outlook text"));
+            assert_eq!(
+                summary,
+                vec![
+                    SummaryUpdate::Started {
+                        worker_title: first.to_string()
+                    },
+                    SummaryUpdate::Chunk("condensed".to_string()),
+                    SummaryUpdate::Complete(Ok("condensed".to_string())),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn sections_use_separate_instances_and_the_first_to_finish_condenses_on_its_own() {
+        for (instances, expected) in [(2, [0, 1, 1]), (1, [0, 0, 0])] {
+            let mut config = test_config(LlmBackend::LlamaCpp);
+            config.parallel_workers = 2;
+            config.llama_instances = instances;
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&calls);
+            run_parallel_workers(
+                &config,
+                "AAPL",
+                None,
+                None,
+                None,
+                move |config, prompt, _| {
+                    let order = if prompt.contains("Worker scope: Macro Outlook") {
+                        0
+                    } else if prompt.contains("Worker scope: Micro Outlook") {
+                        1
+                    } else {
+                        2
+                    };
+                    seen.lock().unwrap().push((order, config.instance));
+                    fake_section(prompt, "Macro Outlook")
+                },
+                |_| {},
+            );
+            let mut calls = calls.lock().unwrap().clone();
+            calls.sort();
+            let used: Vec<usize> = calls.into_iter().map(|(_, instance)| instance).collect();
+            assert_eq!(used, expected);
+        }
+    }
+
+    #[test]
+    fn later_instances_use_the_next_port() {
+        let base = "http://127.0.0.1:8080";
+        assert_eq!(instance_base_url(base, 0).as_deref(), Some(base));
+        assert_eq!(
+            instance_base_url(base, 1).as_deref(),
+            Some("http://127.0.0.1:8081")
+        );
+        assert_eq!(instance_base_url("http://localhost", 1), None);
+    }
+
+    #[test]
+    fn waiting_stops_when_the_server_process_exits() {
+        let mut child = Some(
+            Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let started = Instant::now();
+        let result = wait_for_server_ready(
+            "http://127.0.0.1:9",
+            &test_config(LlmBackend::LlamaCpp),
+            &mut child,
+        );
+        assert!(result.unwrap_err().to_string().contains("exited"));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn single_worker_still_condenses_both_sections() {
+        let (prompts, summary) = run_with_fake_model(1, |prompt| fake_section(prompt, ""));
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[2].contains("Micro Outlook text"));
+        assert_eq!(
+            summary.last(),
+            Some(&SummaryUpdate::Complete(Ok("condensed".to_string())))
+        );
+    }
+
+    #[test]
+    fn summary_names_a_failed_section() {
+        let (_, summary) = run_with_fake_model(2, |prompt| {
+            if prompt.contains("Worker scope: Macro Outlook") {
+                Err("timeout".to_string())
+            } else {
+                fake_section(prompt, "")
+            }
+        });
+        let Some(SummaryUpdate::Complete(Ok(text))) = summary.last() else {
+            panic!("expected a partial summary");
+        };
+        assert!(text.contains("Missing: Macro Outlook (timeout)"));
+        assert!(text.ends_with("condensed"));
+    }
+
+    #[test]
+    fn summary_fails_when_every_section_fails() {
+        let (prompts, summary) = run_with_fake_model(2, |_| Err("offline".to_string()));
+        assert_eq!(prompts.len(), 2);
+        assert!(matches!(
+            summary.last(),
+            Some(SummaryUpdate::Complete(Err(_)))
+        ));
+    }
+
+    #[test]
+    fn summary_finishes_when_a_worker_panics() {
+        let (_, summary) = run_with_fake_model(2, |prompt| {
+            assert!(!prompt.contains("Worker scope: Macro Outlook"));
+            fake_section(prompt, "")
+        });
+        let Some(SummaryUpdate::Complete(Ok(text))) = summary.last() else {
+            panic!("expected a partial summary");
+        };
+        assert!(text.contains("Missing: Macro Outlook"));
+    }
+
+    #[test]
+    fn final_answer_drops_reasoning_and_footer() {
+        let text =
+            "<think>\nhmm\n</think>\n\nAnswer\n\n[9 tokens generated in 1.00s -- 9.0 tokens/sec]";
+        assert_eq!(final_answer(text), "Answer");
+        assert_eq!(final_answer("<think>\ncut off"), "");
+    }
+
+    #[test]
+    fn parse_backend_accepts_known_names() {
+        assert_eq!(parse_backend("MLX"), Some(LlmBackend::Mlx));
+        assert_eq!(parse_backend(" ollama "), Some(LlmBackend::Ollama));
+        assert_eq!(
+            parse_backend("lmstudio"),
+            Some(LlmBackend::OpenAiCompatible)
+        );
+        assert_eq!(parse_backend("llama.cpp"), Some(LlmBackend::LlamaCpp));
+        assert_eq!(parse_backend("llamacpp"), Some(LlmBackend::LlamaCpp));
+        assert_eq!(parse_backend("gpu"), None);
+    }
+
+    #[test]
+    fn default_backend_is_mlx_only_on_apple_silicon() {
+        let expected = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            LlmBackend::Mlx
+        } else {
+            LlmBackend::Ollama
+        };
+        assert_eq!(default_backend(), expected);
+    }
+
+    #[test]
+    fn normalize_base_url_handles_ollama_host_forms() {
+        assert_eq!(
+            normalize_base_url("127.0.0.1:11434"),
+            "http://127.0.0.1:11434"
+        );
+        assert_eq!(
+            normalize_base_url("0.0.0.0:11434"),
+            "http://127.0.0.1:11434"
+        );
+        assert_eq!(
+            normalize_base_url("http://localhost:1234/v1/"),
+            "http://localhost:1234"
+        );
+        assert_eq!(
+            normalize_base_url("https://example.test"),
+            "https://example.test"
+        );
+    }
+
+    #[test]
+    fn port_of_reads_port_from_base_url() {
+        assert_eq!(port_of("http://127.0.0.1:8712"), Some(8712));
+        assert_eq!(port_of("http://localhost"), None);
+    }
+
+    #[test]
+    fn ollama_tags_include_matches_latest_suffix() {
+        let tags = json!({"models": [{"name": "qwen2.5:3b"}, {"name": "llama3.2:latest"}]});
+        assert!(ollama_tags_include(&tags, "qwen2.5:3b"));
+        assert!(ollama_tags_include(&tags, "llama3.2"));
+        assert!(!ollama_tags_include(&tags, "mistral"));
+        assert!(!ollama_tags_include(&json!({}), "qwen2.5:3b"));
+    }
+
+    fn test_config(backend: LlmBackend) -> MlxConfig {
+        MlxConfig {
+            backend,
+            python_bin: "python".to_string(),
+            ollama_bin: "ollama".to_string(),
+            base_url_override: None,
+            api_key: None,
+            llama_server_bin: "llama-server".to_string(),
+            llama_model_path: None,
+            llama_server_args: Vec::new(),
+            llama_instances: 1,
+            instance: 0,
+            model: "test-model".to_string(),
+            max_tokens: 10,
+            temperature: 0.2,
+            parallel_workers: 1,
+            max_concurrent: 4,
+            enable_thinking: false,
+        }
+    }
+
+    #[test]
+    fn host_and_port_splits_base_url() {
+        assert_eq!(
+            host_and_port("http://127.0.0.1:8080"),
+            Some(("127.0.0.1".to_string(), 8080))
+        );
+        assert_eq!(
+            host_and_port(&normalize_base_url("http://127.0.0.1:8080/v1")),
+            Some(("127.0.0.1".to_string(), 8080))
+        );
+        assert_eq!(host_and_port("http://localhost"), None);
+    }
+
+    #[test]
+    fn model_name_comes_from_gguf_file_stem() {
+        assert_eq!(
+            model_name_from_path("models/Qwen3.5-4B-Q4_K_M.gguf").as_deref(),
+            Some("Qwen3.5-4B-Q4_K_M")
+        );
+    }
+
+    #[test]
+    fn request_permits_never_exceed_limit() {
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        let handles: Vec<_> = (0..12)
+            .map(|_| {
+                thread::spawn(|| {
+                    let _permit = RequestPermit::acquire(4);
+                    let now = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+                    PEAK.fetch_max(now, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(20));
+                    IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(PEAK.load(Ordering::SeqCst) <= 4);
+    }
+
+    #[test]
+    fn generation_body_sets_model_except_for_mlx() {
+        let body = build_generation_body(&test_config(LlmBackend::Ollama), "hi");
+        assert_eq!(body["model"], "test-model");
+        let body = build_generation_body(&test_config(LlmBackend::Mlx), "hi");
+        assert!(body.get("model").is_none());
     }
 
     #[test]
