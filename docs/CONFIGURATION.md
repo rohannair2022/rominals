@@ -108,11 +108,44 @@ news without sending anything:
 | `ROMINALS_ALERTS_MARKET_NEWS` | Watch general market news, default `true` |
 | `ROMINALS_ALERTS_INTERVAL_MINUTES` | Poll interval, default `5` |
 | `ROMINALS_ALERTS_MAX_AGE_HOURS` | Skip stories older than this, default `6` |
-| `ROMINALS_STATE_DIR` | Folder for `alerts-seen.json` and `alerts.log` |
+| `ROMINALS_STATE_DIR` | Folder for `news.db`, `alerts-seen.json` and the logs |
 | `ROMINALS_ALERTS_DRY_RUN` | `1` to run OpenClaw with `--dry-run` (nothing is sent) |
 
 Alerts need `ROMINALS_FINNHUB_API_KEY`, the OpenClaw gateway running with
 WhatsApp linked, and the linked account to be a member of the group.
+
+## RSS feeds
+
+`feeds.txt` in the repo root lists RSS and Atom feeds, one URL per line, with
+`#` for comments. The dashboard shows their stories in Market News, with source
+and age, before and after a ticker is loaded. Alerts mode scores the new ones
+like Finnhub's. Only the headline, summary and link in the feed are used.
+
+- Every feed is asked every 5 minutes, up to 8 sites at a time and one feed at
+  a time per site. A failing feed is logged (`feeds.log`, or `alerts.log` in
+  alerts mode) and the others carry on.
+- After a 403 or 429 the whole site is left alone for 15 minutes, then twice as
+  long each time, up to a day, or for as long as it asks.
+- Stories are saved in `news.db` in the state folder, so a restart doesn't
+  report them again. The dashboard and alerts share it, and each feed is
+  fetched by only one of them.
+- Repeats are dropped by link, without `utm_*`, `.tsrc`, `tsrc`, `mod` and
+  `oc`, and by near-identical headline within 24 hours.
+- The very first run saves everything but has the model score only the 20 newest
+  stories, and never sends those. A feed added later starts with its next story.
+- If `ROMINALS_ALERTS_WATCHLIST` is set, it replaces the tickers in the Yahoo
+  Finance feed. `ROMINALS_GOOGLE_NEWS=off` also turns off the Google feeds, and
+  `ROMINALS_ALERTS_MARKET_NEWS=off` turns all feeds off in alerts mode.
+
+`cargo run --release -- check-feeds` asks every feed once and prints OK or FAIL,
+the number of items and the newest headline. It saves nothing.
+
+| Variable | Purpose |
+|---|---|
+| `ROMINALS_CONTACT_EMAIL` | Contact address in the User-Agent, sent to every feed's site. The SEC asks for one |
+| `ROMINALS_USER_AGENT` | Replaces the whole User-Agent |
+| `ROMINALS_FEEDS_INTERVAL_SECONDS` | Poll interval, default `300`, at least `60` |
+| `ROMINALS_FEEDS_FILE` | Path to the feed list, if it isn't `feeds.txt` in the repo |
 
 ## Market Movers
 

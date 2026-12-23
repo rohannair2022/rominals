@@ -5,6 +5,7 @@ This project is a **Rust terminal application** (`backend_rominals`) that combin
 - live Yahoo market data,
 - multi-endpoint Finnhub datasets,
 - Google News headlines screened by the local model,
+- RSS and Atom feeds listed in `feeds.txt`,
 - local AI analysis through Ollama, MLX, llama.cpp or any OpenAI-compatible server.
 
 `main.rs` starts one of three modes: the dashboard (default), `ask` or `alerts`.
@@ -34,13 +35,16 @@ rominals/
 │   │   └── api/
 │   │       ├── yahoo.rs           # Yahoo fetch + candle parsing + analysis context
 │   │       ├── finnhub.rs         # Finnhub client + 12 datasets + scoped context
-│   │       ├── news.rs            # typed Finnhub news items
+│   │       ├── news.rs            # typed news items, from Finnhub and the feeds
+│   │       ├── feeds.rs           # RSS/Atom polling and parsing, check-feeds
+│   │       ├── news_store.rs      # SQLite: saved stories, repeats, feed schedule
 │   │       ├── google_news.rs     # topic searches, filters, screening, live watch
 │   │       ├── openclaw.rs        # WhatsApp sends through the OpenClaw CLI
 │   │       └── mlx.rs             # model server lifecycle (all backends) + workers
 │   └── scripts/
 │       ├── mlx_stream_test.py     # direct token streaming test
 │       └── mlx_link_read_test.py  # URL reading behavior check
+├── feeds.txt                      # RSS and Atom feed list
 ├── scripts/                       # Windows setup and themed launcher
 └── docs/
     ├── CONFIGURATION.md           # every setting
@@ -172,11 +176,20 @@ sequenceDiagram
 - The AI Summary tab shows the condensed macro + micro summary. On terminals at least 110 columns wide, the macro and micro worker outputs sit beside it.
 - `tui/theme.rs` holds every colour; `tui/datasets.rs` turns Finnhub JSON into tables.
 
+## RSS feeds
+
+`feeds::run` polls on a thread of its own, with a small single-threaded tokio
+runtime. Each round claims the due feeds in `news.db`, fetches them, and saves
+the new stories in one transaction.
+
+- **Dashboard:** the feed thread sends saved and new stories to the TUI as `FeedNews` events. `App` keeps them apart from the ticker's data and merges them into Market News.
+- **Alerts:** Finnhub's stories are saved in the same table, and `score_pending` takes every waiting story from there, whichever source it came from.
+
 ## Ask and alerts modes
 
 Both run without the dashboard and use the same model server code in `api/mlx.rs`.
 
 - **Ask** (`ask.rs`) reads questions from the terminal and streams answers. Focusing a ticker adds its Yahoo quote and recent Finnhub headlines to the context. It keeps the last six question and answer pairs.
-- **Alerts** (`alerts/`) polls Finnhub every five minutes by default. New stories go through `significance.rs`, which has the model score them from 0 to 10. Those at or above the threshold are tagged with companies and sectors and sent by `api/openclaw.rs`. Handled story ids are saved, so a restart doesn't send them again.
+- **Alerts** (`alerts/`) polls Finnhub and the RSS feeds every five minutes by default. New stories go through `significance.rs`, which has the model score them from 0 to 10. Those at or above the threshold are tagged with companies and sectors and sent by `api/openclaw.rs`. Handled story ids are saved, so a restart doesn't send them again.
 
 Settings for both are in [CONFIGURATION.md](CONFIGURATION.md).

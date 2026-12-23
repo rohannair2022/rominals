@@ -34,6 +34,7 @@ cd backend_rominals
 cargo run --release -- AAPL        # dashboard
 cargo run --release -- ask AAPL    # chat with the AI about a stock
 cargo run --release -- alerts      # send big AI news to a WhatsApp group
+cargo run --release -- check-feeds # test every RSS feed in feeds.txt
 ```
 
 The dashboard shows its main keys along the bottom. Alerts also need
