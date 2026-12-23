@@ -1,6 +1,15 @@
 use crate::api::finnhub::{FinnhubSnapshot, finnhub_dataset_titles};
+use crate::api::google_news::{Story, same_headline};
 use crate::api::mlx::worker_section_titles;
+use crate::api::news::MARKET_NEWS_TITLE;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::cell::Cell;
+
+/// The first entry in the data menu. It comes from Google News; the rest are
+/// Finnhub datasets.
+pub(crate) const MARKET_MOVERS_TITLE: &str = "Market Movers";
 
 pub(crate) struct MlxSectionState {
     pub(crate) title: String,
@@ -21,7 +30,43 @@ pub(crate) struct YahooLivePoint {
     pub(crate) price: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MainTab {
+    Market,
+    Summary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SummaryStatus {
+    /// No ticker has been analyzed yet.
+    Idle,
+    /// The macro and micro workers are still running.
+    Waiting,
+    /// The named worker finished first and is condensing both outputs.
+    Condensing {
+        worker_title: String,
+    },
+    Ready,
+    Failed(String),
+}
+
+pub(crate) struct SummaryState {
+    pub(crate) status: SummaryStatus,
+    pub(crate) content: String,
+    pub(crate) scroll: u16,
+}
+
 pub(crate) struct App {
+    pub(crate) active_tab: MainTab,
+    /// New stories the user has not opened yet.
+    pub(crate) new_movers: usize,
+    /// State of the live news checks, for the Market Movers title bar.
+    pub(crate) movers_live: Option<String>,
+    /// The same for the two Finnhub news panels.
+    pub(crate) news_live: Option<String>,
+    /// Furthest the visible panel can scroll, set each time it is drawn.
+    pub(crate) scroll_max: Cell<u16>,
+    pub(crate) summary: SummaryState,
     pub(crate) input: String,
     pub(crate) input_cursor_visible: bool,
     pub(crate) active_ticker: Option<String>,
@@ -39,14 +84,6 @@ pub(crate) struct App {
     pub(crate) finnhub_datasets: Vec<FinnhubDatasetState>,
     pub(crate) active_finnhub_dataset_index: usize,
     pub(crate) comparison_ticker: Option<String>,
-    pub(crate) report_loading: bool,
-    pub(crate) report_request_id: u64,
-    pub(crate) report_requested: bool,
-    pub(crate) report_status: Option<String>,
-    pub(crate) report_preview: Option<String>,
-    pub(crate) report_last_sent_to: Option<String>,
-    pub(crate) report_last_subject: Option<String>,
-    pub(crate) report_last_sent_at: Option<String>,
     pub(crate) error: Option<String>,
 }
 
@@ -64,12 +101,22 @@ impl Default for App {
             });
 
         Self {
+            active_tab: MainTab::Market,
+            summary: SummaryState {
+                status: SummaryStatus::Idle,
+                content: String::new(),
+                scroll: 0,
+            },
             input: String::new(),
             input_cursor_visible: true,
             active_ticker: None,
             quote: None,
             yahoo_candles: Vec::new(),
             yahoo_live_prices: Vec::new(),
+            new_movers: 0,
+            movers_live: None,
+            news_live: None,
+            scroll_max: Cell::new(u16::MAX),
             yahoo_range: CandleRange::default(),
             analysis_loading: false,
             analysis_request_id: 0,
@@ -85,8 +132,8 @@ impl Default for App {
                 .collect(),
             active_mlx_section_index: 0,
             finnhub_status: None,
-            finnhub_datasets: finnhub_dataset_titles()
-                .into_iter()
+            finnhub_datasets: std::iter::once(MARKET_MOVERS_TITLE.to_string())
+                .chain(finnhub_dataset_titles())
                 .map(|title| FinnhubDatasetState {
                     title,
                     content: None,
@@ -96,14 +143,6 @@ impl Default for App {
                 .collect(),
             active_finnhub_dataset_index: 0,
             comparison_ticker,
-            report_loading: false,
-            report_request_id: 0,
-            report_requested: false,
-            report_status: None,
-            report_preview: None,
-            report_last_sent_to: None,
-            report_last_subject: None,
-            report_last_sent_at: None,
             error: None,
         }
     }
@@ -150,6 +189,40 @@ impl App {
             .retain(|point| point.timestamp_ms >= cutoff);
     }
 
+    pub(crate) fn toggle_tab(&mut self) {
+        self.active_tab = match self.active_tab {
+            MainTab::Market => MainTab::Summary,
+            MainTab::Summary => MainTab::Market,
+        };
+    }
+
+    pub(crate) fn reset_summary(&mut self) {
+        self.summary = SummaryState {
+            status: SummaryStatus::Waiting,
+            content: String::new(),
+            scroll: 0,
+        };
+    }
+
+    /// Scroll position of whichever panel the visible tab scrolls.
+    pub(crate) fn active_scroll_mut(&mut self) -> Option<&mut u16> {
+        match self.active_tab {
+            MainTab::Summary => Some(&mut self.summary.scroll),
+            MainTab::Market => self
+                .active_finnhub_dataset_mut()
+                .map(|dataset| &mut dataset.scroll),
+        }
+    }
+
+    /// Moves the visible panel by `rows`, starting from what is on screen: a
+    /// stored position past the end would swallow the first presses back up.
+    pub(crate) fn scroll_by(&mut self, rows: i16) {
+        let max = self.scroll_max.get();
+        if let Some(scroll) = self.active_scroll_mut() {
+            *scroll = (*scroll).min(max).saturating_add_signed(rows).min(max);
+        }
+    }
+
     pub(crate) fn reset_mlx_sections(&mut self) {
         self.active_mlx_section_index = 0;
         for section in &mut self.mlx_sections {
@@ -192,6 +265,9 @@ impl App {
 
     pub(crate) fn reset_finnhub_datasets(&mut self) {
         self.active_finnhub_dataset_index = 0;
+        self.new_movers = 0;
+        self.movers_live = None;
+        self.news_live = None;
         for dataset in &mut self.finnhub_datasets {
             dataset.content = None;
             dataset.scroll = 0;
@@ -199,11 +275,116 @@ impl App {
         }
     }
 
+    pub(crate) fn set_market_movers(&mut self, result: Result<String, String>) {
+        let slot = &mut self.finnhub_datasets[0];
+        slot.is_error = result.is_err();
+        slot.content = Some(result.unwrap_or_else(|err| err));
+    }
+
+    /// Adds one story, unless it is already there; the panel sorts by time.
+    /// `live` ones are marked as new, until the user has opened them and
+    /// another arrives.
+    pub(crate) fn add_market_mover(&mut self, story: &Story, live: bool) {
+        const MAX_STORIES: usize = 60;
+        let slot = &mut self.finnhub_datasets[0];
+        let mut older: Vec<Value> = slot
+            .content
+            .as_deref()
+            .filter(|_| !slot.is_error)
+            .and_then(|content| serde_json::from_str(content).ok())
+            .unwrap_or_default();
+        if older
+            .iter()
+            .any(|row| row["headline"] == story.headline.as_str())
+        {
+            return;
+        }
+        if live && self.new_movers == 0 {
+            for row in &mut older {
+                row["new"] = false.into();
+            }
+        }
+        let mut row = json!(story);
+        row["new"] = live.into();
+        let mut rows = vec![row];
+        rows.append(&mut older);
+        rows.truncate(MAX_STORIES);
+        slot.content = Some(Value::Array(rows).to_string());
+        slot.is_error = false;
+        self.new_movers += usize::from(live);
+    }
+
+    /// Adds the stories a news panel does not have yet. `live` ones came out
+    /// after the ticker was loaded and get a NEW mark for a few minutes.
+    pub(crate) fn add_news(&mut self, title: &str, latest: Vec<Value>, live: bool) {
+        let Some(slot) = self
+            .finnhub_datasets
+            .iter_mut()
+            .find(|slot| slot.title == title)
+        else {
+            return;
+        };
+        let loaded: Option<Vec<Value>> = slot
+            .content
+            .as_deref()
+            .filter(|_| !slot.is_error)
+            .and_then(|content| serde_json::from_str(content).ok());
+        // After a failed first load everything is unseen, so nothing is marked.
+        let mark = live && loaded.is_some();
+        let mut rows = loaded.unwrap_or_default();
+        // Finnhub stories have ids; Google ones are compared by headline.
+        let same = |left: &Value, right: &Value| match (left["id"].as_i64(), right["id"].as_i64()) {
+            (Some(left), Some(right)) => left == right,
+            _ => same_headline(
+                left["headline"].as_str().unwrap_or_default(),
+                right["headline"].as_str().unwrap_or_default(),
+            ),
+        };
+        let before = rows.len();
+        for mut row in latest {
+            if row["headline"].is_string() && !rows.iter().any(|other| same(other, &row)) {
+                if mark {
+                    row["added"] = Utc::now().timestamp().into();
+                }
+                rows.push(row);
+            }
+        }
+        if rows.len() > before {
+            slot.content = Some(Value::Array(rows).to_string());
+            slot.is_error = false;
+        }
+    }
+
+    /// Adds Google News stories to Finnhub's in the Market News panel.
+    pub(crate) fn add_google_headlines(&mut self, stories: &[Story], live: bool) {
+        let rows = stories
+            .iter()
+            .map(|story| {
+                json!({
+                    "datetime": story.datetime,
+                    "headline": story.headline,
+                    "source": format!("{} via Google News", story.source),
+                    "url": story.url,
+                })
+            })
+            .collect();
+        self.add_news(MARKET_NEWS_TITLE, rows, live);
+    }
+
+    /// Opens Market Movers at the newest stories.
+    pub(crate) fn open_new_movers(&mut self) {
+        self.active_tab = MainTab::Market;
+        self.active_finnhub_dataset_index = 0;
+        self.finnhub_datasets[0].scroll = 0;
+        self.new_movers = 0;
+    }
+
     pub(crate) fn apply_finnhub_snapshot(&mut self, snapshot: FinnhubSnapshot) {
         self.reset_finnhub_datasets();
         for (slot, data) in self
             .finnhub_datasets
             .iter_mut()
+            .skip(1)
             .zip(snapshot.datasets.into_iter())
         {
             slot.title = data.title;
@@ -243,5 +424,56 @@ impl App {
     pub(crate) fn active_finnhub_dataset_mut(&mut self) -> Option<&mut FinnhubDatasetState> {
         self.finnhub_datasets
             .get_mut(self.active_finnhub_dataset_index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::google_news::Impact;
+
+    #[test]
+    fn market_news_combines_finnhub_and_google_without_repeats() {
+        let mut app = App::default();
+        let rows = |app: &App| -> Vec<Value> {
+            let slot = app
+                .finnhub_datasets
+                .iter()
+                .find(|slot| slot.title == MARKET_NEWS_TITLE)
+                .unwrap();
+            serde_json::from_str(slot.content.as_deref().unwrap()).unwrap()
+        };
+        let finnhub = |id: i64, headline: &str| json!({"id": id, "headline": headline});
+        let google = |headline: &str| Story {
+            topic: "FED".to_string(),
+            datetime: 1,
+            headline: headline.to_string(),
+            source: "CNBC".to_string(),
+            url: String::new(),
+            impact: Impact::Unrated,
+            reason: String::new(),
+        };
+        let chips = finnhub(1, "Stocks stumble as chip curbs rattle sentiment - Reuters");
+
+        app.add_news(MARKET_NEWS_TITLE, vec![chips.clone()], true);
+        app.add_google_headlines(
+            &[
+                google("Stocks stumble as chip curbs rattle sentiment"),
+                google("Oil jumps after pipeline blast"),
+            ],
+            false,
+        );
+        let loaded = rows(&app);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[1]["source"], "CNBC via Google News");
+        assert!(loaded.iter().all(|row| row["added"].is_null()));
+
+        let late = finnhub(2, "Oil jumps after pipeline blast - Reuters");
+        let fresh = finnhub(3, "Fed cuts rates in surprise move");
+        app.add_news(MARKET_NEWS_TITLE, vec![chips, late, fresh], true);
+        let checked = rows(&app);
+        assert_eq!(checked.len(), 3);
+        assert_eq!(checked[2]["id"], 3);
+        assert!(checked[2]["added"].is_i64());
     }
 }

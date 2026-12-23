@@ -1,14 +1,21 @@
-use super::state::{App, YahooLivePoint};
-use crate::api::yahoo::{Candle, CandleRange, Meta};
+use super::candles;
+use super::datasets::{dataset_lines, prose_lines, short_title, wrap};
+use super::state::{App, MARKET_MOVERS_TITLE, MainTab, SummaryStatus, YahooLivePoint};
+use super::theme::{self, AMBER, DIM, DOWN, UP, VALUE, YELLOW};
+use crate::api::google_news;
+use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE};
+use crate::api::yahoo::{CandleRange, Meta};
+use chrono::Local;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::symbols;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Axis, Block, Borders, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table, Tabs, Wrap,
-};
-use serde_json::Value;
+use ratatui::widgets::{Axis, Block, Chart, Dataset, GraphType, Paragraph};
+
+const DATASET_MENU_COLUMNS: usize = 3;
+/// Consolas, the usual Windows console font, has no Braille characters.
+const CHART_MARKER: symbols::Marker = symbols::Marker::HalfBlock;
 
 fn money(v: Option<f64>) -> String {
     match v {
@@ -37,278 +44,250 @@ fn change_text(meta: &Meta) -> String {
     }
 }
 
+const RANGE_BAR_CELLS: usize = 18;
+const STRIP_COLUMN_GAP: u16 = 4;
+
+fn compact_count(value: Option<i64>) -> String {
+    let Some(value) = value else {
+        return "n/a".to_string();
+    };
+    let count = value as f64;
+    if count >= 1e9 {
+        format!("{:.1}B", count / 1e9)
+    } else if count >= 1e6 {
+        format!("{:.1}M", count / 1e6)
+    } else if count >= 1e3 {
+        format!("{:.1}K", count / 1e3)
+    } else {
+        value.to_string()
+    }
+}
+
+fn change_arrow(meta: &Meta) -> &'static str {
+    match (meta.regular_market_price, meta.chart_previous_close) {
+        (Some(price), Some(previous_close)) if previous_close != 0.0 => {
+            if price > previous_close {
+                "▲ "
+            } else if price < previous_close {
+                "▼ "
+            } else {
+                ""
+            }
+        }
+        _ => "",
+    }
+}
+
+/// Cell of the range bar that marks `price`, or `None` when there is no usable range.
+fn range_marker(low: Option<f64>, high: Option<f64>, price: Option<f64>) -> Option<usize> {
+    let (low, high, price) = (low?, high?, price?);
+    let position = (price - low) / (high - low);
+    if high <= low || !position.is_finite() {
+        return None;
+    }
+    let last = (RANGE_BAR_CELLS - 1) as f64;
+    Some((position.clamp(0.0, 1.0) * last).round() as usize)
+}
+
 fn change_style(meta: &Meta) -> Style {
     match (meta.regular_market_price, meta.chart_previous_close) {
         (Some(price), Some(previous_close)) if previous_close != 0.0 => {
-            if price - previous_close >= 0.0 {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-            }
+            theme::signed(price - previous_close)
         }
-        _ => Style::default().fg(Color::DarkGray),
+        _ => theme::fg(DIM),
     }
 }
 
-fn range_text(low: Option<f64>, high: Option<f64>) -> String {
-    format!("{} - {}", money(low), money(high))
+fn dim(text: impl Into<String>) -> Span<'static> {
+    Span::styled(text.into(), theme::fg(DIM))
 }
 
-fn label_cell(label: &'static str) -> Cell<'static> {
-    Cell::from(Span::styled(
-        label,
-        Style::default().add_modifier(Modifier::BOLD),
-    ))
+fn label(text: impl Into<String>) -> Span<'static> {
+    Span::styled(text.into(), theme::fg(AMBER))
 }
 
-fn labeled_row(label: &'static str, value: String) -> Row<'static> {
-    Row::new(vec![label_cell(label), Cell::from(value)])
+fn value(text: impl Into<String>) -> Span<'static> {
+    Span::styled(text.into(), theme::fg(VALUE))
 }
 
-fn quote_rows(meta: &Meta) -> Vec<Row<'static>> {
-    let mut rows = vec![
-        labeled_row("Symbol", meta.symbol.clone()),
-        labeled_row(
-            "Exchange",
-            meta.full_exchange_name
-                .clone()
-                .unwrap_or_else(|| "n/a".to_string()),
+fn rows<const N: usize>(area: Rect, constraints: [Constraint; N]) -> [Rect; N] {
+    Layout::vertical(constraints).areas(area)
+}
+
+/// Draws a panel's title bar and returns the area left for its body.
+fn panel(frame: &mut Frame, area: Rect, title: &str, right: Line<'static>) -> Rect {
+    let [bar, body] = rows(area, [Constraint::Length(1), Constraint::Min(0)]);
+    let bar_style = Style::default().bg(theme::PANEL_BAR);
+    frame.render_widget(
+        Paragraph::new(Span::styled(format!(" {title}"), theme::bold(AMBER))).style(bar_style),
+        bar,
+    );
+    let right_width = (right.width() as u16).min(bar.width);
+    let right_area = Rect {
+        x: bar.right() - right_width,
+        width: right_width,
+        ..bar
+    };
+    if usize::from(bar.width) > title.chars().count() + 2 + usize::from(right_width) {
+        frame.render_widget(Paragraph::new(right).style(bar_style), right_area);
+    }
+    Rect {
+        x: body.x + 1.min(body.width),
+        width: body.width.saturating_sub(2),
+        ..body
+    }
+}
+
+/// Clamps a stored scroll position to the content. Returns it with the last
+/// line number visible, for the panel title.
+fn scroll_position(app: &App, stored: u16, lines: usize, height: u16) -> (u16, String) {
+    let max = lines.saturating_sub(usize::from(height));
+    app.scroll_max.set(max.min(usize::from(u16::MAX)) as u16);
+    let scroll = usize::from(stored).min(max);
+    let hint = if max == 0 {
+        String::new()
+    } else {
+        let last = (scroll + usize::from(height)).min(lines);
+        format!("{last}/{lines} ↑↓ ")
+    };
+    (scroll as u16, hint)
+}
+
+fn range_line(
+    name: &str,
+    low: Option<f64>,
+    high: Option<f64>,
+    price: Option<f64>,
+    low_width: usize,
+) -> Line<'static> {
+    let mut spans = vec![
+        label(format!("{name:<7}")),
+        value(format!("{:>low_width$} ", money(low))),
+    ];
+    match range_marker(low, high, price) {
+        Some(marker) => spans.extend([
+            Span::styled("─".repeat(marker), theme::fg(AMBER)),
+            Span::styled("●", theme::bold(YELLOW)),
+            dim("─".repeat(RANGE_BAR_CELLS - 1 - marker)),
+        ]),
+        None => spans.push(dim("─".repeat(RANGE_BAR_CELLS))),
+    }
+    spans.push(value(format!(" {}", money(high))));
+    Line::from(spans)
+}
+
+fn quote_strip_columns(meta: &Meta, range: CandleRange) -> [Vec<Line<'static>>; 3] {
+    let mut details = vec![display_name(meta)];
+    details.extend(meta.full_exchange_name.clone());
+    details.extend(meta.currency.clone());
+
+    // Yahoo's previous close is the one before the chart range starts, so
+    // the change only covers one day on the daily chart.
+    let daily = range == CandleRange::Day;
+    let mut headline = vec![
+        Span::styled(meta.symbol.clone(), theme::bold(YELLOW)),
+        Span::raw("  "),
+        Span::styled(money(meta.regular_market_price), theme::bold(VALUE)),
+        Span::raw("  "),
+        Span::styled(
+            format!("{}{}", change_arrow(meta), change_text(meta)),
+            change_style(meta),
         ),
-        labeled_row(
-            "Currency",
-            meta.currency.clone().unwrap_or_else(|| "n/a".to_string()),
+    ];
+    if !daily {
+        headline.push(dim(format!("  {}", range.title_label().to_uppercase())));
+    }
+    let identity = vec![Line::from(headline), Line::from(label(details.join("  ")))];
+
+    let price = meta.regular_market_price;
+    let (day_low, year_low) = (meta.regular_market_day_low, meta.fifty_two_week_low);
+    let low_width = money(day_low).len().max(money(year_low).len());
+    let ranges = vec![
+        range_line(
+            "DAY",
+            day_low,
+            meta.regular_market_day_high,
+            price,
+            low_width,
         ),
-        labeled_row("Price", money(meta.regular_market_price)),
-        labeled_row("Prev close", money(meta.chart_previous_close)),
-        labeled_row(
-            "Day range",
-            range_text(meta.regular_market_day_low, meta.regular_market_day_high),
-        ),
-        labeled_row(
-            "52-week range",
-            range_text(meta.fifty_two_week_low, meta.fifty_two_week_high),
-        ),
-        labeled_row(
-            "Volume",
-            meta.regular_market_volume
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "n/a".to_string()),
+        range_line(
+            "52 WK",
+            year_low,
+            meta.fifty_two_week_high,
+            price,
+            low_width,
         ),
     ];
 
-    rows.insert(
-        4,
-        Row::new(vec![
-            label_cell("Change"),
-            Cell::from(Span::styled(change_text(meta), change_style(meta))),
+    let stats = vec![
+        Line::from(vec![
+            label("VOLUME      "),
+            value(compact_count(meta.regular_market_volume)),
         ]),
-    );
+        Line::from(vec![
+            label(if daily {
+                "PREV CLOSE  "
+            } else {
+                "START CLOSE "
+            }),
+            value(money(meta.chart_previous_close)),
+        ]),
+    ];
 
-    rows
+    [identity, ranges, stats]
 }
 
-fn wrapped_line_count(text: &str, width: u16) -> u16 {
-    if width == 0 {
-        return 0;
-    }
-
-    text.lines().fold(0u16, |acc, line| {
-        let chars = line.chars().count() as u16;
-        let wrapped = (chars / width).saturating_add(1);
-        acc.saturating_add(wrapped)
-    })
+fn column_width(lines: &[Line]) -> u16 {
+    lines.iter().map(Line::width).max().unwrap_or(0) as u16
 }
 
-fn panel_max_scroll(body: &str, panel_width: u16, panel_height: u16) -> u16 {
-    let inner_width = panel_width.saturating_sub(2).max(1);
-    let visible_lines = panel_height.saturating_sub(2);
-    if visible_lines == 0 {
-        return 0;
-    }
-
-    wrapped_line_count(body, inner_width).saturating_sub(visible_lines)
-}
-
-fn format_float(value: Option<f64>, precision: usize) -> String {
-    match value {
-        Some(v) => format!("{v:.precision$}"),
-        None => "n/a".to_string(),
-    }
-}
-
-fn ascii_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths: Vec<usize> = headers.iter().map(|header| header.len()).collect();
-    for row in rows {
-        for (index, cell) in row.iter().enumerate().take(widths.len()) {
-            widths[index] = widths[index].max(cell.len());
-        }
-    }
-
-    let border = format!(
-        "+{}+",
-        widths
-            .iter()
-            .map(|width| "-".repeat(width + 2))
-            .collect::<Vec<_>>()
-            .join("+")
-    );
-    let header_row = format!(
-        "| {} |",
-        headers
-            .iter()
-            .enumerate()
-            .map(|(index, value)| format!("{value:<width$}", width = widths[index]))
-            .collect::<Vec<_>>()
-            .join(" | ")
-    );
-
-    let mut lines = Vec::with_capacity(rows.len() + 4);
-    lines.push(border.clone());
-    lines.push(header_row);
-    lines.push(border.clone());
-
-    for row in rows {
-        let row_text = format!(
-            "| {} |",
-            widths
-                .iter()
-                .enumerate()
-                .map(|(index, width)| {
-                    let value = row.get(index).map(String::as_str).unwrap_or("");
-                    format!("{value:<width$}", width = *width)
-                })
-                .collect::<Vec<_>>()
-                .join(" | ")
-        );
-        lines.push(row_text);
-    }
-
-    lines.push(border);
-    lines.join("\n")
-}
-
-fn format_insider_sentiment_table(content: &str) -> Option<String> {
-    let payload: Value = serde_json::from_str(content).ok()?;
-    let symbol = payload
-        .get("symbol")
-        .and_then(Value::as_str)
-        .unwrap_or("n/a")
-        .to_string();
-    let data = payload.get("data")?.as_array()?;
-
-    let mut entries: Vec<(i64, i64, Option<f64>, Option<f64>)> = data
-        .iter()
-        .map(|row| {
-            (
-                row.get("year").and_then(Value::as_i64).unwrap_or(0),
-                row.get("month").and_then(Value::as_i64).unwrap_or(0),
-                row.get("mspr").and_then(Value::as_f64),
-                row.get("change").and_then(Value::as_f64),
-            )
-        })
-        .collect();
-
-    if entries.is_empty() {
-        return Some(format!(
-            "Insider Sentiment ({symbol})\nNo records returned."
-        ));
-    }
-
-    entries.sort_by(|left, right| (right.0, right.1).cmp(&(left.0, left.1)));
-    let max_rows = 24;
-    let rows: Vec<Vec<String>> = entries
-        .iter()
-        .take(max_rows)
-        .map(|(year, month, mspr, change)| {
-            vec![
-                year.to_string(),
-                format!("{month:02}"),
-                format_float(*mspr, 3),
-                format_float(*change, 3),
-            ]
-        })
-        .collect();
-    let table = ascii_table(&["Year", "Month", "MSPR", "Change"], &rows);
-
-    Some(format!(
-        "Insider Sentiment ({symbol})\n{table}\nShowing {} of {} records",
-        rows.len(),
-        entries.len()
-    ))
-}
-
-fn format_finnhub_dataset_body(title: &str, content: &str) -> Option<String> {
-    match title {
-        "Insider Sentiment" => format_insider_sentiment_table(content),
-        _ => None,
-    }
-}
-
-fn downsample_candles(candles: &[Candle], max_points: usize) -> Vec<Candle> {
-    if max_points == 0 || candles.is_empty() {
-        return Vec::new();
-    }
-    if candles.len() <= max_points {
-        return candles.to_vec();
-    }
-
-    let mut sampled = Vec::with_capacity(max_points);
-    for bucket in 0..max_points {
-        let start = bucket * candles.len() / max_points;
-        let mut end = (bucket + 1) * candles.len() / max_points;
-        if end <= start {
-            end = (start + 1).min(candles.len());
-        }
-        let window = &candles[start..end];
-        let first = window[0];
-        let last = window[window.len() - 1];
-        let high = window
-            .iter()
-            .map(|candle| candle.high)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let low = window
-            .iter()
-            .map(|candle| candle.low)
-            .fold(f64::INFINITY, f64::min);
-
-        sampled.push(Candle {
-            timestamp: last.timestamp,
-            open: first.open,
-            high,
-            low,
-            close: last.close,
-        });
-    }
-
-    sampled
-}
-
-fn historical_flow_points(candles: &[Candle], max_points: usize) -> Vec<(f64, f64)> {
-    let sampled = downsample_candles(candles, max_points);
-    let Some(first_close) = sampled.first().map(|candle| candle.close) else {
-        return Vec::new();
+fn render_quote_strip(frame: &mut Frame, app: &App, area: Rect) {
+    let inner = Rect {
+        x: area.x + 1.min(area.width),
+        width: area.width.saturating_sub(2),
+        ..area
+    };
+    let Some(meta) = &app.quote else {
+        let (message, style) = match (&app.active_ticker, &app.error) {
+            (None, _) => (
+                "Type a ticker and press Enter to load a security.".to_string(),
+                theme::fg(DIM),
+            ),
+            (Some(_), Some(error)) => (error.clone(), theme::fg(DOWN)),
+            (Some(ticker), None) => (format!("Loading {ticker}..."), theme::fg(DIM)),
+        };
+        let lines: Vec<Line> = wrap(&message, inner.width.into())
+            .into_iter()
+            .map(|line| Line::styled(line, style))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
     };
 
-    if first_close.abs() <= f64::EPSILON {
-        return sampled
-            .into_iter()
-            .enumerate()
-            .map(|(index, candle)| (index as f64, candle.close))
-            .collect();
+    // Narrow terminals drop whole columns from the right instead of clipping numbers.
+    let [identity, ranges, stats] = quote_strip_columns(meta, app.yahoo_range);
+    let ranges_width = column_width(&ranges);
+    let stats_width = column_width(&stats);
+    // Only the first identity line is essential; a long company name may be cut.
+    let with_ranges = column_width(&identity[..1]) + STRIP_COLUMN_GAP + ranges_width;
+    let with_stats = with_ranges + STRIP_COLUMN_GAP + stats_width;
+
+    let mut columns = vec![(identity, Constraint::Min(0))];
+    if inner.width >= with_ranges {
+        columns.push((ranges, Constraint::Length(ranges_width)));
+    }
+    if inner.width >= with_stats {
+        columns.push((stats, Constraint::Length(stats_width)));
     }
 
-    sampled
-        .into_iter()
-        .enumerate()
-        .map(|(index, candle)| {
-            (
-                index as f64,
-                ((candle.close - first_close) / first_close) * 100.0,
-            )
-        })
-        .collect()
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .spacing(STRIP_COLUMN_GAP)
+        .constraints(columns.iter().map(|(_, constraint)| *constraint))
+        .split(inner);
+    for ((lines, _), chunk) in columns.into_iter().zip(chunks.iter()) {
+        frame.render_widget(Paragraph::new(lines), *chunk);
+    }
 }
 
 fn live_price_points(points: &[YahooLivePoint]) -> Vec<(f64, f64)> {
@@ -351,527 +330,564 @@ fn padded_bounds(values: &[f64]) -> Option<(f64, f64)> {
     Some((min - pad, max + pad))
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
+fn range_menu(app: &App) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (index, range) in CandleRange::ORDERED.iter().enumerate() {
+        let style = if index == app.yahoo_range_index() {
+            theme::block(AMBER)
+        } else {
+            theme::fg(VALUE)
+        };
+        spans.push(Span::styled(format!(" {} ", range.tab_label()), style));
     }
-    let char_count = text.chars().count();
-    if char_count <= max_chars {
-        return text.to_string();
-    }
-    let clipped: String = text.chars().take(max_chars).collect();
-    format!(
-        "{clipped}\n...[truncated {} chars]",
-        char_count.saturating_sub(max_chars)
-    )
+    Line::from(spans)
 }
 
-fn render_yahoo_tab(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    let yahoo_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-        .split(area);
-
-    if let Some(meta) = &app.quote {
-        let quote = Table::new(
-            quote_rows(meta),
-            [Constraint::Length(18), Constraint::Min(20)],
-        )
-        .column_spacing(1)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!("Yahoo — {}", display_name(meta))),
-        );
-        frame.render_widget(quote, yahoo_chunks[0]);
-    } else {
-        let placeholder =
-            Paragraph::new("No Yahoo quote loaded yet. Enter a ticker and press Enter.")
-                .style(Style::default().fg(Color::DarkGray))
-                .block(Block::default().borders(Borders::ALL).title("Yahoo"))
-                .wrap(Wrap { trim: true });
-        frame.render_widget(placeholder, yahoo_chunks[0]);
-    }
-
-    let chart_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(12)])
-        .split(yahoo_chunks[1]);
-    let plot_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(chart_chunks[1]);
-
-    let range_tabs = Tabs::new(
-        CandleRange::ORDERED
-            .iter()
-            .map(|range| range.tab_label())
-            .collect::<Vec<_>>(),
-    )
-    .select(app.yahoo_range_index())
-    .highlight_style(
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Candles [ ] / Ctrl+D/W/M/Y/A"),
+fn render_price_chart(frame: &mut Frame, app: &App, area: Rect) {
+    let range = app.yahoo_range;
+    let menu = range_menu(app);
+    let fitting = candles::capacity(&app.yahoo_candles, area.width.saturating_sub(2));
+    let (grouped, size) = candles::group(&app.yahoo_candles, range, fitting);
+    let mut title = format!(
+        "{} PRICE  {}",
+        app.active_ticker.as_deref().unwrap_or("-"),
+        range.title_label().to_uppercase()
     );
-    frame.render_widget(range_tabs, chart_chunks[0]);
-
-    let live_points = live_price_points(&app.yahoo_live_prices);
-    if live_points.len() < 2 {
-        let live_placeholder = Paragraph::new(
-            "Waiting for live Yahoo ticks... (updates every ~2 seconds, rolling 10s window)",
-        )
-        .style(Style::default().fg(Color::DarkGray))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Live 10s Stream"),
-        )
-        .wrap(Wrap { trim: true });
-        frame.render_widget(live_placeholder, plot_chunks[0]);
-    } else {
-        let live_prices: Vec<f64> = live_points.iter().map(|(_, y)| *y).collect();
-        let (live_min, live_max) = padded_bounds(&live_prices).unwrap_or((0.0, 1.0));
-        let live_first = live_points.first().map(|(_, y)| *y).unwrap_or(live_min);
-        let live_last = live_points.last().map(|(_, y)| *y).unwrap_or(live_max);
-        let live_style = if live_last >= live_first {
-            Style::default().fg(Color::Green)
-        } else {
-            Style::default().fg(Color::Red)
-        };
-
-        let live_dataset = Dataset::default()
-            .name("Live Price")
-            .marker(symbols::Marker::Braille)
-            .graph_type(GraphType::Line)
-            .style(live_style)
-            .data(&live_points);
-
-        let live_chart = Chart::new(vec![live_dataset])
-            .x_axis(
-                Axis::default()
-                    .title("time")
-                    .bounds([-10.0, 0.0])
-                    .labels(vec![Span::raw("-10s"), Span::raw("-5s"), Span::raw("now")]),
-            )
-            .y_axis(
-                Axis::default()
-                    .title("price")
-                    .bounds([live_min, live_max])
-                    .labels(vec![
-                        Span::raw(format!("{live_min:.2}")),
-                        Span::raw(format!("{live_max:.2}")),
-                    ]),
-            )
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Live 10s Stream"),
-            );
-        frame.render_widget(live_chart, plot_chunks[0]);
+    let with_size = format!("{title}  {size} CANDLES");
+    if !grouped.is_empty() && with_size.len() + menu.width() + 2 < usize::from(area.width) {
+        title = with_size;
     }
+    let body = panel(frame, area, &title, menu);
 
-    let history_points = historical_flow_points(
-        &app.yahoo_candles,
-        plot_chunks[1].width.saturating_mul(4).max(20) as usize,
-    );
-    if history_points.len() < 2 {
-        let history_placeholder =
-            Paragraph::new("No chart history loaded yet. Fetch a ticker to load Yahoo history.")
-                .style(Style::default().fg(Color::DarkGray))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title("Historical Flow"),
-                )
-                .wrap(Wrap { trim: true });
-        frame.render_widget(history_placeholder, plot_chunks[1]);
-    } else {
-        let flow_values: Vec<f64> = history_points.iter().map(|(_, y)| *y).collect();
-        let (history_min, history_max) = padded_bounds(&flow_values).unwrap_or((-1.0, 1.0));
-        let history_first = history_points.first().map(|(_, y)| *y).unwrap_or(0.0);
-        let history_last = history_points
-            .last()
-            .map(|(_, y)| *y)
-            .unwrap_or(history_max);
-        let history_style = if history_last >= history_first {
-            Style::default().fg(Color::Green)
-        } else {
-            Style::default().fg(Color::Red)
-        };
-
-        let history_dataset = Dataset::default()
-            .name("Flow %")
-            .marker(symbols::Marker::Braille)
-            .graph_type(GraphType::Line)
-            .style(history_style)
-            .data(&history_points);
-
-        let history_title = format!(
-            "{} flow ({})  now {:+.2}%",
-            app.active_ticker.as_deref().unwrap_or("n/a"),
-            app.yahoo_range.title_label(),
-            history_last
-        );
-        let history_chart = Chart::new(vec![history_dataset])
-            .x_axis(
-                Axis::default()
-                    .title("samples")
-                    .bounds([0.0, (history_points.len() - 1) as f64])
-                    .labels(vec![Span::raw("start"), Span::raw("mid"), Span::raw("now")]),
-            )
-            .y_axis(
-                Axis::default()
-                    .title("% vs first")
-                    .bounds([history_min, history_max])
-                    .labels(vec![
-                        Span::raw(format!("{history_min:+.2}%")),
-                        Span::raw(format!("{history_max:+.2}%")),
-                    ]),
-            )
-            .block(Block::default().borders(Borders::ALL).title(history_title));
-        frame.render_widget(history_chart, plot_chunks[1]);
-    };
-}
-
-#[allow(dead_code)]
-fn render_mlx_tab(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    let section_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(3)])
-        .split(area);
-
-    let section_titles: Vec<String> = app
-        .mlx_sections
+    let extremes: Vec<f64> = grouped
         .iter()
-        .enumerate()
-        .map(|(index, section)| format!("{} {}", index + 1, section.title))
+        .flat_map(|candle| [candle.low, candle.high])
         .collect();
-    let section_hotkey_hint = if app.mlx_sections.is_empty() {
-        "1-0".to_string()
-    } else {
-        format!("1-{}", app.mlx_sections.len().min(9))
-    };
-    let section_tabs = Tabs::new(section_titles)
-        .select(app.active_mlx_section_index)
-        .highlight_style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!("MLX Sections [ and ] / {section_hotkey_hint}")),
-        );
-    frame.render_widget(section_tabs, section_chunks[0]);
-
-    let panel_title = match &app.comparison_ticker {
-        Some(comp) => format!("Worker Output (vs {comp})"),
-        None => "Worker Output".to_string(),
-    };
-
-    let Some(section) = app.mlx_sections.get(app.active_mlx_section_index) else {
-        let empty = Paragraph::new("No worker sections configured.")
-            .style(Style::default().fg(Color::Red))
-            .block(Block::default().borders(Borders::ALL).title(panel_title))
-            .wrap(Wrap { trim: true });
-        frame.render_widget(empty, section_chunks[1]);
+    let Some(bounds) = padded_bounds(&extremes) else {
+        frame.render_widget(Paragraph::new(dim("No price history loaded.")), body);
         return;
     };
-
-    let body = if let Some(content) = &section.content {
-        content.clone()
-    } else if let Some(error) = &app.analysis_error {
-        format!("Analysis error: {error}")
-    } else if app.analysis_loading {
-        match &app.mlx_status {
-            Some(status) => format!("Running worker: {}\n\n{status}", section.title),
-            None => format!("Running worker: {}\n\nAwaiting output...", section.title),
-        }
-    } else {
-        format!(
-            "No output yet for {}. Fetch a ticker to run worker analysis.",
-            section.title
-        )
-    };
-
-    let max_scroll = panel_max_scroll(&body, section_chunks[1].width, section_chunks[1].height);
-    let scroll = section.scroll.min(max_scroll);
-    let title = format!("{panel_title} (scroll {scroll}/{max_scroll})");
-    let panel = Paragraph::new(body)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .scroll((scroll, 0))
-        .wrap(Wrap { trim: true });
-    frame.render_widget(panel, section_chunks[1]);
+    let previous_close = app
+        .quote
+        .as_ref()
+        .and_then(|meta| meta.chart_previous_close);
+    candles::draw(frame, body, &grouped, range, bounds, previous_close);
 }
 
-fn render_finnhub_tab(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    let dataset_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(3)])
-        .split(area);
+fn render_live_chart(frame: &mut Frame, app: &App, area: Rect) {
+    let points = live_price_points(&app.yahoo_live_prices);
+    let latest = points.last().map_or_else(Line::default, |(_, price)| {
+        Line::from(vec![value(format!("{price:.2} "))])
+    });
+    let body = panel(frame, area, "LIVE  LAST 10 SECONDS", latest);
+    if points.len() < 2 {
+        frame.render_widget(Paragraph::new(dim("Waiting for live prices...")), body);
+        return;
+    }
 
-    let dataset_titles: Vec<String> = app
-        .finnhub_datasets
-        .iter()
-        .enumerate()
-        .map(|(index, dataset)| format!("{} {}", index + 1, dataset.title))
-        .collect();
-    let dataset_hotkey_hint = if app.finnhub_datasets.is_empty() {
-        "1-0".to_string()
+    let prices: Vec<f64> = points.iter().map(|(_, price)| *price).collect();
+    let (low, high) = padded_bounds(&prices).unwrap_or((0.0, 1.0));
+    let color = if prices[prices.len() - 1] >= prices[0] {
+        UP
     } else {
-        format!("1-{}", app.finnhub_datasets.len().min(9))
+        DOWN
     };
-    let dataset_tabs = Tabs::new(dataset_titles)
-        .select(app.active_finnhub_dataset_index)
-        .highlight_style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!("Finnhub Datasets [ and ] / {dataset_hotkey_hint}")),
-        );
-    frame.render_widget(dataset_tabs, dataset_chunks[0]);
+    let chart = Chart::new(vec![
+        Dataset::default()
+            .marker(CHART_MARKER)
+            .graph_type(GraphType::Line)
+            .style(theme::fg(color))
+            .data(&points),
+    ])
+    .x_axis(
+        Axis::default()
+            .style(theme::fg(DIM))
+            .bounds([-10.0, 0.0])
+            .labels([label("-10s"), label("-5s"), label("now")]),
+    )
+    .y_axis(
+        Axis::default()
+            .style(theme::fg(DIM))
+            .bounds([low, high])
+            .labels([value(format!("{low:.2}")), value(format!("{high:.2}"))]),
+    );
+    frame.render_widget(chart, body);
+}
+
+fn render_dataset_menu(frame: &mut Frame, app: &App, area: Rect) {
+    let column_width = usize::from(area.width) / DATASET_MENU_COLUMNS;
+    let menu_rows = app.finnhub_datasets.len().div_ceil(DATASET_MENU_COLUMNS);
+    let lines: Vec<Line> = (0..menu_rows)
+        .map(|row| {
+            let mut spans = Vec::new();
+            for index in (row..app.finnhub_datasets.len()).step_by(menu_rows) {
+                let dataset = &app.finnhub_datasets[index];
+                let name: String = short_title(&dataset.title)
+                    .chars()
+                    .take(column_width.saturating_sub(5))
+                    .collect();
+                let name = format!("{name:<width$}", width = column_width.saturating_sub(5));
+                let style = if index == app.active_finnhub_dataset_index {
+                    theme::block(AMBER)
+                } else if dataset.is_error {
+                    theme::fg(DOWN)
+                } else {
+                    theme::fg(VALUE)
+                };
+                spans.push(label(format!("{:>2}) ", index + 1)));
+                spans.push(Span::styled(name, style));
+                spans.push(Span::raw(" "));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_datasets(frame: &mut Frame, app: &App, area: Rect) {
+    let menu_rows = app.finnhub_datasets.len().div_ceil(DATASET_MENU_COLUMNS) as u16;
+    let [menu_area, body_area] = rows(
+        area,
+        [Constraint::Length(menu_rows + 2), Constraint::Min(3)],
+    );
+    let menu = panel(
+        frame,
+        menu_area,
+        "COMPANY DATA",
+        Line::from(dim("1-9 or Tab ")),
+    );
+    render_dataset_menu(frame, app, menu);
 
     let Some(dataset) = app.finnhub_datasets.get(app.active_finnhub_dataset_index) else {
-        let empty = Paragraph::new("No Finnhub datasets configured.")
-            .style(Style::default().fg(Color::Red))
-            .block(Block::default().borders(Borders::ALL).title("Finnhub"))
-            .wrap(Wrap { trim: true });
-        frame.render_widget(empty, dataset_chunks[1]);
         return;
     };
-
-    let raw_body = if let Some(content) = &dataset.content {
-        content.clone()
-    } else {
-        app.finnhub_status.clone().unwrap_or_else(|| {
-            "No Finnhub data loaded yet. Set ROMINALS_FINNHUB_API_KEY and fetch a ticker."
-                .to_string()
-        })
+    // The title bar takes one row and the side margins two columns.
+    let width = usize::from(body_area.width.saturating_sub(2));
+    let height = body_area.height.saturating_sub(1);
+    let lines = match &dataset.content {
+        Some(content) if dataset.is_error => wrap(content, width)
+            .into_iter()
+            .map(|line| Line::styled(line, theme::fg(DOWN)))
+            .collect(),
+        Some(content) => dataset_lines(&dataset.title, content, width),
+        None => {
+            let status = if dataset.title == MARKET_MOVERS_TITLE {
+                match (google_news::enabled(), app.analysis_loading) {
+                    (false, _) => "Google News is off (ROMINALS_GOOGLE_NEWS).",
+                    (true, true) => {
+                        "Searching Google News. Major stories appear here one by one..."
+                    }
+                    (true, false) => "Load a ticker to find market-moving news.",
+                }
+            } else {
+                app.finnhub_status
+                    .as_deref()
+                    .unwrap_or("No data yet. Set ROMINALS_FINNHUB_API_KEY and load a ticker.")
+            };
+            wrap(status, width)
+                .into_iter()
+                .map(|line| Line::from(dim(line)))
+                .collect()
+        }
     };
-    let body = if dataset.is_error {
-        raw_body
-    } else if let Some(formatted) = format_finnhub_dataset_body(&dataset.title, &raw_body) {
-        formatted
-    } else {
-        raw_body
+    let (scroll, hint) = scroll_position(app, dataset.scroll, lines.len(), height);
+    let title = dataset.title.to_uppercase();
+    let mut right = Line::from(dim(hint));
+    let live = match dataset.title.as_str() {
+        MARKET_MOVERS_TITLE => &app.movers_live,
+        MARKET_NEWS_TITLE | COMPANY_NEWS_TITLE => &app.news_live,
+        _ => &None,
     };
-
-    let max_scroll = panel_max_scroll(&body, dataset_chunks[1].width, dataset_chunks[1].height);
-    let scroll = dataset.scroll.min(max_scroll);
-    let title = format!("{} (scroll {scroll}/{max_scroll})", dataset.title);
-    let panel_style = if dataset.is_error {
-        Style::default().fg(Color::Red)
-    } else {
-        Style::default()
-    };
-    let panel = Paragraph::new(body)
-        .style(panel_style)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .scroll((scroll, 0))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(panel, dataset_chunks[1]);
+    if let Some(live) = live {
+        right
+            .spans
+            .insert(0, Span::styled(live.clone(), theme::fg(UP)));
+    }
+    let body = panel(frame, body_area, &title, right);
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
 }
 
-fn render_market_view(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    let hub_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(area);
-
-    render_yahoo_tab(frame, app, hub_chunks[0]);
-    render_finnhub_tab(frame, app, hub_chunks[1]);
+fn render_market_view(frame: &mut Frame, app: &App, area: Rect) {
+    let [charts, data] =
+        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .spacing(1)
+            .areas(area);
+    let live_height = if charts.height >= 22 { 8 } else { 0 };
+    let [price, live] = rows(
+        charts,
+        [Constraint::Min(6), Constraint::Length(live_height)],
+    );
+    render_price_chart(frame, app, price);
+    if live_height > 0 {
+        render_live_chart(frame, app, live);
+    }
+    render_datasets(frame, app, data);
 }
 
-fn render_report_panel(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    let status_text = app
-        .report_status
-        .as_deref()
-        .unwrap_or("Idle. Press Ctrl+E to generate an AI report and send it to Gmail.");
-    let recipient = app
-        .report_last_sent_to
-        .clone()
-        .or_else(|| std::env::var("ROMINALS_REPORT_TO").ok())
-        .or_else(|| std::env::var("ROMINALS_GMAIL_USER").ok())
-        .unwrap_or_else(|| "n/a".to_string());
-    let subject = app.report_last_subject.as_deref().unwrap_or("n/a");
-    let sent_at = app.report_last_sent_at.as_deref().unwrap_or("n/a");
-    let preview = app
-        .report_preview
-        .as_deref()
-        .map(|text| truncate_chars(text, 3_000))
-        .unwrap_or_else(|| "No preview generated yet.".to_string());
+fn summary_status_text(app: &App) -> String {
+    match &app.summary.status {
+        SummaryStatus::Idle => "idle".to_string(),
+        SummaryStatus::Waiting => "macro and micro workers running".to_string(),
+        SummaryStatus::Condensing { worker_title } => {
+            format!("{worker_title} finished first, condensing both")
+        }
+        SummaryStatus::Ready => "ready".to_string(),
+        SummaryStatus::Failed(err) => format!("failed: {err}"),
+    }
+}
 
-    let mut lines = vec![
-        Line::from("Action: Ctrl+E to summarize and email report"),
-        Line::from(format!("Recipient: {recipient}")),
-        Line::from(format!("Last subject: {subject}")),
-        Line::from(format!("Last sent (UTC): {sent_at}")),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Delivery status:",
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(status_text),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Latest preview:",
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
+fn render_summary_tab(frame: &mut Frame, app: &App, area: Rect) {
+    // The two worker outputs sit beside the summary when there is room.
+    let summary_area = if area.width >= 110 {
+        let [summary, workers] =
+            Layout::horizontal([Constraint::Percentage(54), Constraint::Percentage(46)])
+                .spacing(1)
+                .areas(area);
+        let sections =
+            Layout::vertical(vec![Constraint::Fill(1); app.mlx_sections.len()]).split(workers);
+        for (section, section_area) in app.mlx_sections.iter().zip(sections.iter()) {
+            let title = section.title.to_uppercase();
+            let body = panel(frame, *section_area, &title, Line::default());
+            let lines = match &section.content {
+                Some(content) => prose_lines(content, body.width.into()),
+                None if app.analysis_loading => vec![Line::from(dim("Working..."))],
+                None => vec![Line::from(dim("No output yet."))],
+            };
+            frame.render_widget(Paragraph::new(lines), body);
+        }
+        summary
+    } else {
+        area
+    };
+
+    let width = usize::from(summary_area.width.saturating_sub(2));
+    let mut lines = Vec::new();
+    if app.summary.status != SummaryStatus::Ready {
+        let color = match app.summary.status {
+            SummaryStatus::Failed(_) => DOWN,
+            SummaryStatus::Idle => DIM,
+            _ => YELLOW,
+        };
+        let status = match app.summary.status {
+            SummaryStatus::Idle => "Load a ticker to generate a summary.".to_string(),
+            _ => format!("Summary {}", summary_status_text(app)),
+        };
+        lines.extend(
+            wrap(&status, width)
+                .into_iter()
+                .map(|line| Line::styled(line, theme::fg(color))),
+        );
+        lines.push(Line::default());
+    }
+    lines.extend(prose_lines(&app.summary.content, width));
+
+    let height = summary_area.height.saturating_sub(1);
+    let (scroll, hint) = scroll_position(app, app.summary.scroll, lines.len(), height);
+    let title = format!("{} AI SUMMARY", app.active_ticker.as_deref().unwrap_or("-"));
+    let body = panel(frame, summary_area, &title, Line::from(dim(hint)));
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
+}
+
+fn render_command_line(frame: &mut Frame, app: &App, area: Rect) {
+    let mut spans = vec![
+        Span::styled(
+            format!(" {} ", app.active_ticker.as_deref().unwrap_or("ROMINALS")),
+            theme::block(AMBER),
+        ),
+        label(" > "),
+        Span::styled(app.input.clone(), theme::bold(YELLOW)),
+        Span::styled(
+            if app.input_cursor_visible { "█" } else { " " },
+            theme::fg(YELLOW),
+        ),
     ];
-    lines.extend(preview.lines().map(Line::from));
+    if app.input.is_empty() {
+        spans.push(dim(" Type a ticker"));
+    }
+    let clock = Local::now().format("%d %b %Y  %H:%M:%S ").to_string();
+    let [command, time] = Layout::horizontal([
+        Constraint::Min(30),
+        Constraint::Length(clock.chars().count() as u16),
+    ])
+    .areas(area);
+    frame.render_widget(Paragraph::new(Line::from(spans)), command);
+    frame.render_widget(
+        Paragraph::new(label(clock.to_uppercase())).alignment(Alignment::Right),
+        time,
+    );
+}
 
-    let panel_style = if app.report_loading {
-        Style::default().fg(Color::Yellow)
-    } else if status_text.contains("failed") || status_text.contains("error") {
-        Style::default().fg(Color::Red)
-    } else {
-        Style::default().fg(Color::Cyan)
+fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let summary_title = match app.summary.status {
+        SummaryStatus::Idle => " AI SUMMARY ",
+        SummaryStatus::Waiting | SummaryStatus::Condensing { .. } => " AI SUMMARY (WORKING) ",
+        SummaryStatus::Ready => " AI SUMMARY (READY) ",
+        SummaryStatus::Failed(_) => " AI SUMMARY (FAILED) ",
     };
+    let tab = |title: &'static str, tab: MainTab| {
+        let style = if app.active_tab == tab {
+            theme::block(VALUE)
+        } else {
+            theme::bold(VALUE)
+        };
+        Span::styled(title, style)
+    };
+    let mut line = Line::from(vec![
+        Span::raw(" "),
+        tab(" MARKET ", MainTab::Market),
+        Span::raw(" "),
+        tab(summary_title, MainTab::Summary),
+    ]);
+    if app.new_movers > 0 {
+        let stories = if app.new_movers == 1 {
+            "STORY"
+        } else {
+            "STORIES"
+        };
+        line.spans.push(Span::raw("  "));
+        line.spans.push(Span::styled(
+            format!(" CTRL+N  {} NEW {stories} ", app.new_movers),
+            theme::block(UP),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(theme::MENU_BAR)),
+        area,
+    );
+}
 
-    let panel = Paragraph::new(lines)
-        .style(panel_style)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Report Mailer"),
-        )
-        .wrap(Wrap { trim: false });
-    frame.render_widget(panel, area);
+fn status_line(app: &App) -> Line<'static> {
+    if app.analysis_loading {
+        return Line::styled(
+            format!(" LOADING  AI summary: {}", summary_status_text(app)),
+            theme::fg(YELLOW),
+        );
+    }
+    if let Some(error) = &app.error {
+        return Line::styled(format!(" ERROR  {error}"), theme::fg(DOWN));
+    }
+    if let Some(status) = app
+        .finnhub_status
+        .as_ref()
+        .filter(|status| status.contains("unavailable"))
+    {
+        return Line::styled(format!(" {status}"), theme::fg(YELLOW));
+    }
+
+    let finnhub_ready = app
+        .finnhub_datasets
+        .iter()
+        .skip(1)
+        .any(|dataset| dataset.content.is_some() && !dataset.is_error);
+    let mut spans = Vec::new();
+    for (name, ready) in [("YAHOO", app.quote.is_some()), ("FINNHUB", finnhub_ready)] {
+        spans.push(label(format!(" {name} ")));
+        spans.push(if ready {
+            Span::styled("ready ", theme::fg(UP))
+        } else {
+            dim("waiting ")
+        });
+    }
+    spans.push(label(" AI SUMMARY "));
+    spans.push(match app.summary.status {
+        SummaryStatus::Ready => Span::styled("ready", theme::fg(UP)),
+        SummaryStatus::Failed(_) => Span::styled(summary_status_text(app), theme::fg(DOWN)),
+        _ => dim(summary_status_text(app)),
+    });
+    Line::from(spans)
+}
+
+fn key_line() -> Line<'static> {
+    let mut spans = vec![Span::styled(" ENTER ", theme::block(UP)), value(" Go  ")];
+    for (key, action) in [
+        ("CTRL+T", "Market / AI"),
+        ("CTRL+R", "Refresh"),
+        ("CTRL+D W M Y A", "Chart range"),
+        ("TAB", "Next data"),
+        ("↑ ↓", "Scroll"),
+    ] {
+        spans.push(Span::styled(format!(" {key} "), theme::block(YELLOW)));
+        spans.push(value(format!(" {action}  ")));
+    }
+    spans.push(Span::styled(" ESC ", theme::block(DOWN)));
+    spans.push(value(" Quit"));
+    Line::from(spans)
 }
 
 pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
-    let outer_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(4),
-            Constraint::Min(10),
-            Constraint::Length(4),
-        ])
-        .split(frame.area());
-
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            "Rominals TUI",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(
-            "  |  Enter fetch  Ctrl+R refresh  Ctrl+E email AI report  Yahoo auto-stream ~2s  Tab/Shift+Tab/←/→/[ ] cycle Finnhub dataset  1-9 jump dataset  Ctrl+D/W/M/Y/A Yahoo range  Esc quit",
-        ),
-    ]))
-    .block(Block::default().borders(Borders::ALL).title("Header"));
-    frame.render_widget(header, outer_chunks[0]);
-
-    let input = Paragraph::new(vec![
-        Line::from(vec![
-            Span::raw("Ticker input: "),
-            Span::styled(
-                app.input.clone(),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if app.input_cursor_visible { "│" } else { " " },
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(format!(
-            "Current symbol: {}",
-            app.active_ticker.as_deref().unwrap_or("n/a")
-        )),
+    frame.render_widget(
+        Block::default().style(theme::fg(VALUE).bg(theme::BACKGROUND)),
+        frame.area(),
+    );
+    let [command, menu, quote, body, status, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Min(10),
+        Constraint::Length(1),
+        Constraint::Length(1),
     ])
-    .block(Block::default().borders(Borders::ALL).title("Input"))
-    .wrap(Wrap { trim: true });
-    frame.render_widget(input, outer_chunks[1]);
+    .areas(frame.area());
 
-    let center_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
-        .split(outer_chunks[2]);
-    render_market_view(frame, app, center_chunks[0]);
-    render_report_panel(frame, app, center_chunks[1]);
-
-    let status = if app.analysis_loading {
-        Paragraph::new("Refreshing market data...")
-            .style(Style::default().fg(Color::Yellow))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Status / Health"),
-            )
-    } else {
-        match &app.error {
-            Some(error) => Paragraph::new(Line::from(vec![
-                Span::styled(
-                    "Error: ",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(error),
-            ]))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Status / Health"),
-            ),
-            None => {
-                let yahoo_health = if app.quote.is_some() {
-                    "ready"
-                } else {
-                    "waiting"
-                };
-                let finnhub_ready = app
-                    .finnhub_datasets
-                    .iter()
-                    .any(|dataset| dataset.content.is_some() && !dataset.is_error);
-                let finnhub_health = if finnhub_ready { "ready" } else { "waiting" };
-                let finnhub_status = app
-                    .finnhub_status
-                    .as_deref()
-                    .unwrap_or("Finnhub datasets idle.");
-
-                let status_lines = vec![
-                    Line::from(format!(
-                        "Sources  Yahoo: {yahoo_health}  |  Finnhub: {finnhub_health}"
-                    )),
-                    Line::from(finnhub_status),
-                    Line::from(format!(
-                        "Report mailer: {}",
-                        app.report_status.as_deref().unwrap_or("idle")
-                    )),
-                ];
-                let style = if finnhub_status.contains("unavailable") {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default().fg(Color::Cyan)
-                };
-                Paragraph::new(status_lines).style(style).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title("Status / Health"),
-                )
-            }
-        }
-    };
-    frame.render_widget(status, outer_chunks[3]);
+    render_command_line(frame, app, command);
+    render_menu_bar(frame, app, menu);
+    render_quote_strip(frame, app, quote);
+    match app.active_tab {
+        MainTab::Market => render_market_view(frame, app, body),
+        MainTab::Summary => render_summary_tab(frame, app, body),
+    }
+    frame.render_widget(Paragraph::new(status_line(app)), status);
+    frame.render_widget(Paragraph::new(key_line()), keys);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::yahoo::Candle;
+
+    fn screen_at(app: &App, width: u16, height: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw_ui(frame, app)).unwrap();
+        terminal.backend().to_string()
+    }
+
+    #[test]
+    fn summary_tab_shows_the_summary_and_market_tab_flags_it_ready() {
+        let mut app = App::default();
+        app.active_ticker = Some("AAPL".to_string());
+        app.summary.content = "BOTTOM LINE: steady".to_string();
+        app.summary.status = SummaryStatus::Ready;
+        app.mlx_sections[0].content = Some("macro view".to_string());
+
+        let market = screen_at(&app, 160, 40);
+        assert!(market.contains("AI SUMMARY (READY)"));
+        assert!(market.contains("COMPANY DATA"));
+        assert!(!market.contains("steady"));
+
+        app.toggle_tab();
+        let summary = screen_at(&app, 160, 40);
+        assert!(summary.contains("AAPL AI SUMMARY"));
+        assert!(summary.contains("steady") && summary.contains("macro view"));
+        assert!(!summary.contains("COMPANY DATA"));
+        assert!(!screen_at(&app, 90, 30).contains("macro view"));
+    }
+
+    #[test]
+    fn every_dataset_is_listed_and_the_chart_shows_prices() {
+        let mut app = App::default();
+        app.active_ticker = Some("AAPL".to_string());
+        app.quote = Some(sample_meta());
+        app.yahoo_candles = flat_candles(&[100.0, 110.0, 104.0]);
+
+        let market = screen_at(&app, 140, 40);
+        for dataset in &app.finnhub_datasets {
+            assert!(market.contains(short_title(&dataset.title)));
+        }
+        assert!(market.contains("AAPL PRICE  DAILY  1 MIN CANDLES") && market.contains("99.50"));
+    }
+
+    #[test]
+    fn draws_at_any_size_without_panicking() {
+        let mut app = App::default();
+        app.quote = Some(sample_meta());
+        app.yahoo_candles = flat_candles(&[100.0, 110.0]);
+        for _ in 0..2 {
+            for (width, height) in [(1, 1), (12, 5), (40, 12), (80, 24), (240, 70)] {
+                screen_at(&app, width, height);
+            }
+            app.toggle_tab();
+        }
+    }
+
+    #[test]
+    fn change_is_labelled_when_it_covers_more_than_a_day() {
+        let headline = |range| quote_strip_columns(&sample_meta(), range)[0][0].to_string();
+        assert!(!headline(CandleRange::Day).contains("DAILY"));
+        assert!(headline(CandleRange::Month).contains("MONTHLY"));
+    }
+
+    #[test]
+    fn scroll_position_stops_at_the_last_line() {
+        let app = App::default();
+        let at_end = scroll_position(&app, 99, 30, 10);
+        assert_eq!(at_end, (20, "30/30 ↑↓ ".to_string()));
+        assert_eq!(scroll_position(&app, 5, 8, 10), (0, String::new()));
+    }
+
+    #[test]
+    fn new_stories_go_on_top_with_a_button_until_opened() {
+        use crate::api::google_news::{Impact, Story};
+        let story = |headline: &str| Story {
+            topic: "EXPORT CURBS".to_string(),
+            datetime: 1_797_981_189,
+            headline: headline.to_string(),
+            source: "Reuters".to_string(),
+            url: String::new(),
+            impact: Impact::Down,
+            reason: String::new(),
+        };
+        let mut app = App::default();
+        app.add_market_mover(&story("Older story"), false);
+        assert!(!screen_at(&app, 160, 50).contains("CTRL+N"));
+
+        app.add_market_mover(&story("Fresh story"), true);
+        app.add_market_mover(&story("Fresh story"), true);
+        app.active_tab = MainTab::Summary;
+        assert!(screen_at(&app, 160, 50).contains("CTRL+N  1 NEW STORY"));
+
+        app.open_new_movers();
+        let screen = screen_at(&app, 160, 50);
+        assert!(!screen.contains("CTRL+N") && screen.matches(" NEW ").count() == 1);
+        assert!(screen.find("Fresh story") < screen.find("Older story"));
+
+        app.add_market_mover(&story("Third story"), true);
+        assert_eq!(app.new_movers, 1);
+        let rows = app.finnhub_datasets[0].content.clone().unwrap();
+        assert_eq!(rows.matches("\"new\":true").count(), 1);
+    }
+
+    #[test]
+    fn scrolling_back_up_works_after_pressing_down_past_the_end() {
+        for tab in [MainTab::Market, MainTab::Summary] {
+            let mut app = App {
+                active_tab: tab,
+                ..App::default()
+            };
+            let long = "word ".repeat(3_000);
+            app.finnhub_datasets[0].is_error = true;
+            app.finnhub_datasets[0].content = Some(long.clone());
+            app.summary.content = long;
+            screen_at(&app, 160, 50);
+            for _ in 0..500 {
+                app.scroll_by(1);
+            }
+            let end = screen_at(&app, 160, 50);
+            app.scroll_by(-1);
+            assert_ne!(screen_at(&app, 160, 50), end);
+
+            // A list that fits on screen has nowhere to go.
+            app.finnhub_datasets[0].content = Some("short".to_string());
+            app.summary.content = "short".to_string();
+            screen_at(&app, 160, 50);
+            app.scroll_by(5);
+            assert_eq!(app.active_scroll_mut().copied(), Some(0));
+        }
+    }
+
+    fn flat_candles(closes: &[f64]) -> Vec<Candle> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(index, close)| Candle {
+                timestamp: 1_700_000_000 + index as i64 * 60,
+                open: *close,
+                high: *close,
+                low: *close,
+                close: *close,
+            })
+            .collect()
+    }
 
     fn sample_meta() -> Meta {
         Meta {
@@ -918,47 +934,6 @@ mod tests {
     }
 
     #[test]
-    fn insider_sentiment_renders_latest_first() {
-        let json = r#"{
-            "symbol": "AAPL",
-            "data": [
-                {"year": 2024, "month": 2, "mspr": 1.2, "change": 0.1},
-                {"year": 2024, "month": 3, "mspr": 1.1, "change": -0.2}
-            ]
-        }"#;
-
-        let table = format_insider_sentiment_table(json).unwrap();
-        let march_index = table.find("2024 | 03").unwrap();
-        let feb_index = table.find("2024 | 02").unwrap();
-        assert!(march_index < feb_index);
-    }
-
-    #[test]
-    fn historical_flow_points_are_percent_change_series() {
-        let candles = vec![
-            Candle {
-                timestamp: 1,
-                open: 10.0,
-                high: 11.0,
-                low: 9.0,
-                close: 10.5,
-            },
-            Candle {
-                timestamp: 2,
-                open: 10.5,
-                high: 11.2,
-                low: 9.7,
-                close: 10.0,
-            },
-        ];
-
-        let points = historical_flow_points(&candles, 8);
-        assert_eq!(points.len(), 2);
-        assert_eq!(points[0], (0.0, 0.0));
-        assert!((points[1].1 + 4.7619).abs() < 0.001);
-    }
-
-    #[test]
     fn live_price_points_anchor_latest_as_now() {
         let points = vec![
             YahooLivePoint {
@@ -986,5 +961,47 @@ mod tests {
         let bounds = padded_bounds(&[100.0, 100.0, 100.0]).unwrap();
         assert!(bounds.0 < 100.0);
         assert!(bounds.1 > 100.0);
+    }
+
+    #[test]
+    fn range_marker_places_price_and_handles_unusable_ranges() {
+        let last = RANGE_BAR_CELLS - 1;
+        assert_eq!(range_marker(Some(10.0), Some(20.0), Some(10.0)), Some(0));
+        assert_eq!(range_marker(Some(10.0), Some(20.0), Some(20.0)), Some(last));
+        assert_eq!(range_marker(Some(10.0), Some(20.0), Some(99.0)), Some(last));
+        assert_eq!(range_marker(Some(10.0), Some(10.0), Some(10.0)), None);
+        assert_eq!(range_marker(None, Some(20.0), Some(15.0)), None);
+    }
+
+    #[test]
+    fn compact_count_scales_units() {
+        assert_eq!(compact_count(Some(950)), "950");
+        assert_eq!(compact_count(Some(48_210_334)), "48.2M");
+        assert_eq!(compact_count(None), "n/a");
+    }
+
+    #[test]
+    fn quote_strip_drops_columns_when_narrow() {
+        let mut app = App::default();
+        app.active_ticker = Some("AAPL".to_string());
+        app.quote = Some(sample_meta());
+        let strip = |width: u16| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 4)).unwrap();
+            terminal
+                .draw(|frame| render_quote_strip(frame, &app, frame.area()))
+                .unwrap();
+            terminal.backend().to_string()
+        };
+
+        let wide = strip(160);
+        assert!(wide.contains("AAPL  100.00  ▲ +5.00 (+5.26%)"));
+        assert!(wide.contains("52 WK") && wide.contains("PREV CLOSE"));
+
+        let medium = strip(80);
+        assert!(medium.contains("52 WK") && !medium.contains("PREV CLOSE"));
+
+        let narrow = strip(40);
+        assert!(narrow.contains("+5.00 (+5.26%)") && !narrow.contains("52 WK"));
     }
 }

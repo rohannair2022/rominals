@@ -19,7 +19,9 @@ rominals/
 │   │   │   ├── mod.rs             # app loop, event handling, threading, orchestration
 │   │   │   ├── state.rs           # central App state model
 │   │   │   ├── controls.rs        # keyboard controls and ticker normalization
-│   │   │   └── view.rs            # ratatui rendering (Yahoo/Finnhub)
+│   │   │   ├── datasets.rs        # Finnhub JSON to readable tables
+│   │   │   ├── theme.rs           # colours
+│   │   │   └── view.rs            # ratatui rendering
 │   │   └── api/
 │   │       ├── yahoo.rs           # Yahoo fetch + candle parsing + analysis context
 │   │       ├── finnhub.rs         # Finnhub client + 12 datasets + scoped context
@@ -59,6 +61,8 @@ flowchart LR
     AC --> WP[run_parallel_workers: N threads]
     WP -->|HTTP streaming| MS
 
+    WP -->|first to finish condenses both| SU[AI summary]
+    SU --> CH
     WP --> CH[Worker events channel]
     QA --> AE[AnalysisEvent channel to main thread]
     CH --> AE
@@ -109,7 +113,9 @@ sequenceDiagram
     AT->>MW: analyze_company_workers(contexts)
     MW->>MS: stream generation requests (parallel workers)
     MS-->>MW: SSE token chunks
-    MW-->>AT: StreamChunk + SectionComplete events
+    MW-->>AT: StreamChunk + Section events
+    MW->>MS: first worker to finish condenses macro + micro
+    MW-->>AT: Summary events
     AT-->>UI: AnalysisEvent(s) over mpsc channel
     UI->>UI: apply request_id guard, update App state, redraw
 ```
@@ -119,9 +125,11 @@ sequenceDiagram
 - `App` in `tui/state.rs` is the single UI state store (ticker, quote, candles, Finnhub datasets, statuses, errors, live 10s points).
 - `analysis_request_id` prevents stale/background thread events from older requests from mutating current UI state.
 - Yahoo live stream points are pruned to a rolling 10-second window.
+- The macro and micro workers share one model server. With llama.cpp, `ROMINALS_LLAMA_INSTANCES=2` gives each its own (ports 8080 and 8081).
 - Finnhub dataset errors are preserved per dataset (`is_error`) so partial failures still render.
 
 ## Current UI surface vs internal pipeline
 
-- Visible tabs are **Yahoo** and **Finnhub**.
-- MLX worker output is still produced in the pipeline and tracked in app state, but the tab selector currently renders only Yahoo/Finnhub in the visible tab bar.
+- Visible tabs are **Market** (Yahoo + Finnhub side by side) and **AI Summary**; `Ctrl+T` switches between them.
+- The AI Summary tab shows the condensed macro + micro summary. On terminals at least 110 columns wide, the macro and micro worker outputs sit beside it.
+- `tui/theme.rs` holds every colour; `tui/datasets.rs` turns Finnhub JSON into tables.

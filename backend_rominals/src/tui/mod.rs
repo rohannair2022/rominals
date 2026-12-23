@@ -1,36 +1,39 @@
+mod candles;
 pub(crate) mod controls;
+mod datasets;
 mod state;
+mod theme;
 mod view;
 
-use crate::api::finnhub::{FinnhubSnapshot, fetch_finnhub_snapshot};
+use crate::api::finnhub::{FinnhubClient, FinnhubSnapshot, fetch_finnhub_snapshot};
+use crate::api::google_news;
 use crate::api::mlx::{
-    WorkerSectionChunk, WorkerSectionOutput, analyze_company_workers, preload_mlx_model,
-    shutdown_mlx_server, summarize_terminal_report,
+    AnalysisUpdate, SummaryUpdate, analyze_company_workers, llm_backend_label,
+    preload_worker_models, shutdown_mlx_server,
 };
-use crate::api::report::{ReportEmailConfig, send_report_email};
+use crate::api::news;
 use crate::api::yahoo::{CandleRange, QuoteSnapshot, build_analysis_context, fetch_quote_snapshot};
-use chrono::Utc;
+use chrono::{Local, Utc};
 use crossterm::cursor;
 use crossterm::event::{self};
 use crossterm::execute;
 use crossterm::terminal;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use state::App;
+use state::{App, SummaryStatus};
 use std::error::Error;
 use std::io;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 use view::draw_ui;
 
 const YAHOO_STREAM_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const REPORT_EMAIL_SUBJECT_PREFIX: &str = "[Rominals AI Report]";
-const REPORT_SECTION_CHAR_LIMIT: usize = 1_400;
-const REPORT_DATASET_CHAR_LIMIT: usize = 700;
-const REPORT_EMAIL_MIN_WORDS: usize = 300;
-const REPORT_EMAIL_MAX_WORDS: usize = 400;
-const REPORT_PREVIEW_CHAR_LIMIT: usize = 4_000;
+
+/// The newest ticker load; news watchers for older ones stop.
+static LATEST_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 struct MlxShutdownGuard;
 
@@ -40,24 +43,12 @@ impl Drop for MlxShutdownGuard {
     }
 }
 
-#[derive(Clone, Debug)]
-struct ReportDeliveryReceipt {
-    recipient: String,
-    subject: String,
-    sent_at_utc: String,
-}
-
 enum AnalysisEvent {
     PreloadStatus {
         text: String,
     },
     PreloadComplete {
         result: Result<(), String>,
-    },
-    Status {
-        request_id: u64,
-        ticker: String,
-        text: String,
     },
     FinnhubStatus {
         request_id: u64,
@@ -74,34 +65,48 @@ enum AnalysisEvent {
         ticker: String,
         result: Result<QuoteSnapshot, String>,
     },
-    SectionStream {
+    /// One story the model judged important. `live` ones came out after the
+    /// ticker was loaded.
+    MoverFound {
         request_id: u64,
         ticker: String,
-        section: WorkerSectionChunk,
+        story: google_news::Story,
+        live: bool,
     },
-    SectionComplete {
+    /// Replaces Market Movers, as JSON: when nothing was found or judged.
+    MoversComplete {
         request_id: u64,
         ticker: String,
-        section: WorkerSectionOutput,
+        result: Result<String, String>,
+    },
+    /// Google News stories for the Market News panel, from the first load.
+    HeadlinesFound {
+        request_id: u64,
+        ticker: String,
+        stories: Vec<google_news::Story>,
+    },
+    /// A live check has finished, with new stories for the Market News panel.
+    MoversChecked {
+        request_id: u64,
+        ticker: String,
+        result: Result<Vec<google_news::Story>, String>,
+    },
+    /// One live check of the Finnhub news panels, by panel title. `None`
+    /// means the request failed.
+    NewsChecked {
+        request_id: u64,
+        ticker: String,
+        panels: [(&'static str, Option<Vec<serde_json::Value>>); 2],
+    },
+    Analysis {
+        request_id: u64,
+        ticker: String,
+        update: AnalysisUpdate,
     },
     Complete {
         request_id: u64,
         ticker: String,
         result: Result<(), String>,
-    },
-    ReportStatus {
-        request_id: u64,
-        text: String,
-    },
-    ReportPreview {
-        request_id: u64,
-        recipient: String,
-        subject: String,
-        preview: String,
-    },
-    ReportComplete {
-        request_id: u64,
-        result: Result<ReportDeliveryReceipt, String>,
     },
 }
 
@@ -110,7 +115,7 @@ fn queue_model_preload(analysis_tx: &Sender<AnalysisEvent>) {
 
     thread::spawn(move || {
         let tx_for_status = tx.clone();
-        let result = preload_mlx_model(|status_text| {
+        let result = preload_worker_models(|status_text| {
             let _ = tx_for_status.send(AnalysisEvent::PreloadStatus {
                 text: status_text.to_string(),
             });
@@ -119,6 +124,120 @@ fn queue_model_preload(analysis_tx: &Sender<AnalysisEvent>) {
 
         let _ = tx.send(AnalysisEvent::PreloadComplete { result });
     });
+}
+
+/// Collects Google News stories and has the model pick the ones that matter,
+/// passing each on as it is picked. Returns the strongest, or the unjudged
+/// ones if the model fails, and a watch for stories that come out later.
+fn gather_market_movers(
+    ticker: &str,
+    company: Option<&str>,
+    topic_stories: Result<Vec<google_news::Story>, String>,
+    on_headlines: impl Fn(Vec<google_news::Story>),
+    on_pick: impl Fn(&google_news::Story) + Sync,
+    on_update: impl Fn(Result<String, String>),
+) -> (Vec<google_news::Story>, google_news::Watch) {
+    let company_stories = google_news::fetch_company_stories(ticker, company);
+    let stories = match (topic_stories, company_stories) {
+        (Err(err), Err(_)) => {
+            on_update(Err(err));
+            return (Vec::new(), google_news::Watch::new(ticker, company, &[]));
+        }
+        (topics, company) => {
+            let mut stories = company.unwrap_or_default();
+            stories.extend(topics.unwrap_or_default());
+            stories
+        }
+    };
+    let to_json = |stories: &[google_news::Story]| {
+        serde_json::to_string(stories).map_err(|err| err.to_string())
+    };
+
+    let now = Utc::now().timestamp();
+    on_headlines(google_news::latest_headlines(&stories, now));
+    let watch = google_news::Watch::new(ticker, company, &stories);
+    let candidates = google_news::select_candidates(stories, now);
+    let shown = Mutex::new(Vec::new());
+    let result = google_news::screen(ticker, company, &candidates, |story| {
+        on_pick(story);
+        shown
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(story.clone());
+    });
+    let shown = shown
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let movers = match result {
+        Ok(picks) => picks,
+        // The model stopped part-way: keep what it had picked.
+        Err(_) if !shown.is_empty() => shown,
+        Err(_) => candidates,
+    };
+    if movers.is_empty() || movers[0].impact == google_news::Impact::Unrated {
+        on_update(to_json(&movers));
+    }
+    (movers, watch)
+}
+
+/// Checks for new stories until another ticker is loaded or the app closes.
+fn watch_market_movers(
+    mut watch: google_news::Watch,
+    request_id: u64,
+    ticker: &str,
+    tx: &Sender<AnalysisEvent>,
+) {
+    let mut wait = google_news::CHECK_INTERVAL;
+    let mut last_check = Instant::now();
+    loop {
+        // Counted from the start of the last check, so slow ones don't add up.
+        thread::sleep(wait.saturating_sub(last_check.elapsed()));
+        if LATEST_REQUEST.load(Ordering::Relaxed) != request_id {
+            return;
+        }
+        last_check = Instant::now();
+        let result = watch.check(|story| {
+            let _ = tx.send(AnalysisEvent::MoverFound {
+                request_id,
+                ticker: ticker.to_string(),
+                story: story.clone(),
+                live: true,
+            });
+        });
+        wait = google_news::wait_after(&result);
+        let event = AnalysisEvent::MoversChecked {
+            request_id,
+            ticker: ticker.to_string(),
+            result,
+        };
+        if tx.send(event).is_err() {
+            return;
+        }
+    }
+}
+
+/// Refreshes the Finnhub news panels until another ticker is loaded or the
+/// app closes.
+fn watch_finnhub_news(request_id: u64, ticker: &str, tx: &Sender<AnalysisEvent>) {
+    let Ok(client) = FinnhubClient::from_env() else {
+        return;
+    };
+    let mut last_check = Instant::now();
+    loop {
+        thread::sleep(news::CHECK_INTERVAL.saturating_sub(last_check.elapsed()));
+        if LATEST_REQUEST.load(Ordering::Relaxed) != request_id {
+            return;
+        }
+        last_check = Instant::now();
+        let event = AnalysisEvent::NewsChecked {
+            request_id,
+            ticker: ticker.to_string(),
+            panels: news::fetch_latest_rows(&client, ticker),
+        };
+        if tx.send(event).is_err() {
+            return;
+        }
+    }
 }
 
 fn queue_analysis_request(
@@ -132,21 +251,17 @@ fn queue_analysis_request(
     app.analysis_error = None;
     app.mlx_status = Some("Bootstrapping worker pipeline...".to_string());
     app.reset_mlx_sections();
+    app.reset_summary();
     app.finnhub_status = Some("Preparing Finnhub dataset fetch...".to_string());
     app.reset_finnhub_datasets();
 
     let request_id = app.analysis_request_id;
+    LATEST_REQUEST.store(request_id, Ordering::Relaxed);
     let ticker_for_thread = ticker.to_string();
     let comparison_ticker = app.comparison_ticker.clone();
     let tx = analysis_tx.clone();
 
     thread::spawn(move || {
-        let tx_for_status = tx.clone();
-        let ticker_for_status = ticker_for_thread.clone();
-        let tx_for_stream = tx.clone();
-        let ticker_for_stream = ticker_for_thread.clone();
-        let tx_for_section = tx.clone();
-        let ticker_for_section = ticker_for_thread.clone();
         let tx_for_finnhub = tx.clone();
         let ticker_for_finnhub = ticker_for_thread.clone();
         let tx_for_yahoo = tx.clone();
@@ -154,11 +269,16 @@ fn queue_analysis_request(
         let ticker_for_yahoo_fetch = ticker_for_thread.clone();
         let mut macro_context = String::new();
         let mut finnhub_micro_context = String::new();
+        let mut company = None;
+        let topics_handle =
+            google_news::enabled().then(|| thread::spawn(google_news::fetch_topic_stories));
 
-        let _ = tx_for_status.send(AnalysisEvent::Status {
+        let _ = tx.send(AnalysisEvent::Analysis {
             request_id,
-            ticker: ticker_for_status.clone(),
-            text: "Fetching Yahoo snapshot + Finnhub datasets...".to_string(),
+            ticker: ticker_for_thread.clone(),
+            update: AnalysisUpdate::Status(
+                "Fetching Yahoo snapshot + Finnhub datasets...".to_string(),
+            ),
         });
         let yahoo_handle = thread::spawn(move || {
             fetch_quote_snapshot(&ticker_for_yahoo_fetch, yahoo_range)
@@ -182,6 +302,9 @@ fn queue_analysis_request(
                     ticker: ticker_for_finnhub.clone(),
                     result: Ok(snapshot),
                 });
+                let tx = tx.clone();
+                let ticker = ticker_for_thread.clone();
+                thread::spawn(move || watch_finnhub_news(request_id, &ticker, &tx));
             }
             Err(err) => {
                 let _ = tx_for_finnhub.send(AnalysisEvent::FinnhubComplete {
@@ -201,6 +324,11 @@ fn queue_analysis_request(
         match yahoo_result {
             Ok(snapshot) => {
                 micro_context = build_analysis_context(&snapshot.meta);
+                company = snapshot
+                    .meta
+                    .long_name
+                    .clone()
+                    .or_else(|| snapshot.meta.short_name.clone());
                 let _ = tx_for_yahoo.send(AnalysisEvent::YahooComplete {
                     request_id,
                     ticker: ticker_for_yahoo_event.clone(),
@@ -223,6 +351,56 @@ fn queue_analysis_request(
             micro_context.push_str(&finnhub_micro_context);
         }
 
+        if let Some(topics) = topics_handle {
+            let _ = tx.send(AnalysisEvent::Analysis {
+                request_id,
+                ticker: ticker_for_thread.clone(),
+                update: AnalysisUpdate::Status("Screening market-moving headlines...".to_string()),
+            });
+            let topics = topics
+                .join()
+                .unwrap_or_else(|_| Err("Google News fetch panicked.".to_string()));
+            let (movers, watch) = gather_market_movers(
+                &ticker_for_thread,
+                company.as_deref(),
+                topics,
+                |stories| {
+                    let _ = tx.send(AnalysisEvent::HeadlinesFound {
+                        request_id,
+                        ticker: ticker_for_thread.clone(),
+                        stories,
+                    });
+                },
+                |story| {
+                    let _ = tx.send(AnalysisEvent::MoverFound {
+                        request_id,
+                        ticker: ticker_for_thread.clone(),
+                        story: story.clone(),
+                        live: false,
+                    });
+                },
+                |result| {
+                    let _ = tx.send(AnalysisEvent::MoversComplete {
+                        request_id,
+                        ticker: ticker_for_thread.clone(),
+                        result,
+                    });
+                },
+            );
+            // On its own thread, so checks don't wait for the analysis.
+            let watch_tx = tx.clone();
+            let ticker = ticker_for_thread.clone();
+            thread::spawn(move || watch_market_movers(watch, request_id, &ticker, &watch_tx));
+            // Ahead of the Finnhub data, which is long and cut off.
+            for (context, about_company) in
+                [(&mut macro_context, false), (&mut micro_context, true)]
+            {
+                if let Some(block) = google_news::context_block(&movers, about_company) {
+                    *context = format!("{block}\n\n{context}").trim_end().to_string();
+                }
+            }
+        }
+
         let macro_prompt_context = if macro_context.trim().is_empty() {
             None
         } else {
@@ -239,410 +417,20 @@ fn queue_analysis_request(
             comparison_ticker.as_deref(),
             macro_prompt_context.as_deref(),
             micro_prompt_context.as_deref(),
-            |status_text| {
-                let _ = tx_for_status.send(AnalysisEvent::Status {
+            |update| {
+                let _ = tx.send(AnalysisEvent::Analysis {
                     request_id,
-                    ticker: ticker_for_status.clone(),
-                    text: status_text.to_string(),
-                });
-            },
-            |section_chunk| {
-                let _ = tx_for_stream.send(AnalysisEvent::SectionStream {
-                    request_id,
-                    ticker: ticker_for_stream.clone(),
-                    section: section_chunk.clone(),
-                });
-            },
-            |section| {
-                let _ = tx_for_section.send(AnalysisEvent::SectionComplete {
-                    request_id,
-                    ticker: ticker_for_section.clone(),
-                    section: section.clone(),
+                    ticker: ticker_for_thread.clone(),
+                    update,
                 });
             },
         )
-        .map(|_| ())
         .map_err(|err| err.to_string());
         let _ = tx.send(AnalysisEvent::Complete {
             request_id,
-            ticker: ticker_for_thread,
+            ticker: ticker_for_thread.clone(),
             result,
         });
-    });
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let char_count = text.chars().count();
-    if char_count <= max_chars {
-        return text.to_string();
-    }
-    let clipped: String = text.chars().take(max_chars).collect();
-    format!(
-        "{clipped}\n...[truncated {} chars]",
-        char_count.saturating_sub(max_chars)
-    )
-}
-
-fn sanitize_worker_output(text: &str) -> String {
-    let no_tags = text.replace("<think>", "").replace("</think>", "");
-    let filtered = no_tags
-        .lines()
-        .filter(|line| !(line.contains("tokens generated in") && line.contains("tokens/sec")))
-        .collect::<Vec<_>>()
-        .join("\n");
-    filtered.trim().to_string()
-}
-
-fn safe_ratio(numerator: f64, denominator: f64) -> Option<f64> {
-    if denominator.abs() <= f64::EPSILON {
-        None
-    } else {
-        Some(numerator / denominator)
-    }
-}
-
-fn format_opt_price(value: Option<f64>) -> String {
-    value
-        .map(|value| format!("{value:.2}"))
-        .unwrap_or_else(|| "n/a".to_string())
-}
-
-fn format_opt_percent(value: Option<f64>) -> String {
-    value
-        .map(|value| format!("{value:+.2} percent"))
-        .unwrap_or_else(|| "n/a".to_string())
-}
-
-fn word_count(text: &str) -> usize {
-    text.split_whitespace().count()
-}
-
-fn take_first_words(text: &str, max_words: usize) -> String {
-    if max_words == 0 {
-        return String::new();
-    }
-    text.split_whitespace()
-        .take(max_words)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn normalize_report_text(text: &str) -> String {
-    let mut lines = Vec::new();
-
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            if lines.last().is_some_and(String::is_empty) {
-                continue;
-            }
-            lines.push(String::new());
-            continue;
-        }
-
-        let line = trimmed
-            .trim_start_matches(|ch: char| matches!(ch, '*' | '#' | '•' | '>' | '`'))
-            .trim_start_matches("- ")
-            .replace("TL;DR", "TLDR")
-            .replace('%', " percent")
-            .replace('|', " ")
-            .replace("  ", " ");
-        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !collapsed.is_empty() {
-            lines.push(collapsed);
-        }
-    }
-
-    lines.join("\n").trim().to_string()
-}
-
-fn enforce_email_word_range(base_text: &str, supplemental_text: &str) -> String {
-    let mut output = normalize_report_text(base_text);
-    if output.is_empty() {
-        return output;
-    }
-
-    if word_count(&output) > REPORT_EMAIL_MAX_WORDS {
-        output = take_first_words(&output, REPORT_EMAIL_MAX_WORDS);
-    }
-
-    let current_words = word_count(&output);
-    if current_words < REPORT_EMAIL_MIN_WORDS {
-        let extra_needed = REPORT_EMAIL_MIN_WORDS.saturating_sub(current_words);
-        let supplemental = normalize_report_text(supplemental_text);
-        if !supplemental.is_empty() {
-            let supplemental_clip = take_first_words(&supplemental, extra_needed + 20);
-            if !supplemental_clip.is_empty() {
-                output.push_str("\n\nAdditional data context\n");
-                output.push_str(&supplemental_clip);
-            }
-        }
-    }
-
-    if word_count(&output) > REPORT_EMAIL_MAX_WORDS {
-        output = take_first_words(&output, REPORT_EMAIL_MAX_WORDS);
-    }
-
-    output
-}
-
-fn format_key_value_table(rows: &[(&str, String)]) -> String {
-    let width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0);
-    rows.iter()
-        .map(|(label, value)| format!("{label:<width$} : {value}", width = width))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn build_report_data_snapshot(app: &App, ticker: &str) -> String {
-    let mut rows: Vec<(&str, String)> = vec![("Ticker", ticker.to_string())];
-    let ready_count = app
-        .finnhub_datasets
-        .iter()
-        .filter(|dataset| dataset.content.is_some() && !dataset.is_error)
-        .count();
-    let error_count = app
-        .finnhub_datasets
-        .iter()
-        .filter(|dataset| dataset.is_error)
-        .count();
-
-    if let Some(meta) = &app.quote {
-        let day_change_pct = match (meta.regular_market_price, meta.chart_previous_close) {
-            (Some(price), Some(prev)) => safe_ratio(price - prev, prev).map(|value| value * 100.0),
-            _ => None,
-        };
-        let yearly_position_pct = match (
-            meta.regular_market_price,
-            meta.fifty_two_week_low,
-            meta.fifty_two_week_high,
-        ) {
-            (Some(price), Some(low), Some(high)) => safe_ratio(price - low, high - low)
-                .map(|value| value * 100.0)
-                .filter(|value| value.is_finite()),
-            _ => None,
-        };
-
-        rows.extend([
-            ("Current price", format_opt_price(meta.regular_market_price)),
-            (
-                "Previous close",
-                format_opt_price(meta.chart_previous_close),
-            ),
-            ("Day move", format_opt_percent(day_change_pct)),
-            (
-                "Intraday range",
-                format!(
-                    "{} to {}",
-                    format_opt_price(meta.regular_market_day_low),
-                    format_opt_price(meta.regular_market_day_high)
-                ),
-            ),
-            (
-                "52 week range",
-                format!(
-                    "{} to {}",
-                    format_opt_price(meta.fifty_two_week_low),
-                    format_opt_price(meta.fifty_two_week_high)
-                ),
-            ),
-            (
-                "52 week position",
-                format_opt_percent(yearly_position_pct.map(|value| value.abs())),
-            ),
-            (
-                "Volume",
-                meta.regular_market_volume
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "n/a".to_string()),
-            ),
-        ]);
-    } else {
-        rows.push(("Yahoo quote", "not loaded yet".to_string()));
-    }
-
-    rows.push((
-        "Finnhub datasets ready",
-        format!("{ready_count} of {}", app.finnhub_datasets.len()),
-    ));
-    rows.push(("Finnhub datasets error", error_count.to_string()));
-
-    if let Some(dataset) = app.finnhub_datasets.get(app.active_finnhub_dataset_index) {
-        let focus_status = if dataset.content.is_some() && !dataset.is_error {
-            "ready"
-        } else if dataset.is_error {
-            "error"
-        } else {
-            "waiting"
-        };
-        rows.push((
-            "Primary dataset focus",
-            format!("{} ({focus_status})", dataset.title),
-        ));
-    }
-
-    format_key_value_table(&rows)
-}
-
-fn build_report_prompt_context(app: &App, ticker: &str, data_snapshot: &str) -> String {
-    let mut sections = vec![format!(
-        "Session timestamp UTC: {}\nTicker: {ticker}\n\nFormatted data snapshot\n{data_snapshot}",
-        Utc::now().to_rfc3339()
-    )];
-
-    if let Some(dataset) = app.finnhub_datasets.get(app.active_finnhub_dataset_index) {
-        let excerpt = dataset
-            .content
-            .as_deref()
-            .map(|value| truncate_chars(value, REPORT_DATASET_CHAR_LIMIT))
-            .unwrap_or_else(|| "No dataset content available.".to_string());
-        sections.push(format!(
-            "Active Finnhub dataset\nTitle: {}\nContent excerpt:\n{}",
-            dataset.title, excerpt
-        ));
-    }
-
-    if let Some(section) = app
-        .mlx_sections
-        .first()
-        .and_then(|value| value.content.as_deref())
-    {
-        sections.push(format!(
-            "Macro worker output\n{}",
-            truncate_chars(&sanitize_worker_output(section), REPORT_SECTION_CHAR_LIMIT)
-        ));
-    }
-    if let Some(section) = app
-        .mlx_sections
-        .get(1)
-        .and_then(|value| value.content.as_deref())
-    {
-        sections.push(format!(
-            "Micro worker output\n{}",
-            truncate_chars(&sanitize_worker_output(section), REPORT_SECTION_CHAR_LIMIT)
-        ));
-    }
-
-    sections.join("\n\n")
-}
-
-fn queue_report_email_request(app: &mut App, analysis_tx: &Sender<AnalysisEvent>) {
-    app.report_requested = false;
-
-    if app.report_loading {
-        app.report_status = Some("Report delivery is already in progress.".to_string());
-        return;
-    }
-    if app.analysis_loading {
-        app.report_status =
-            Some("Wait for the analysis run to complete, then press Ctrl+E again.".to_string());
-        return;
-    }
-
-    let Some(ticker) = app.active_ticker.clone() else {
-        app.error = Some("Load a ticker before sending a report email.".to_string());
-        return;
-    };
-
-    app.report_request_id = app.report_request_id.saturating_add(1);
-    app.report_loading = true;
-    app.report_status = Some("Preparing report context...".to_string());
-    app.report_preview = None;
-
-    let request_id = app.report_request_id;
-    let data_snapshot = build_report_data_snapshot(app, &ticker);
-    let report_context = build_report_prompt_context(app, &ticker, &data_snapshot);
-    let supplemental_context = format!(
-        "Data snapshot for reference. {}",
-        data_snapshot.replace('\n', ". ")
-    );
-    let tx = analysis_tx.clone();
-
-    thread::spawn(move || {
-        let _ = tx.send(AnalysisEvent::ReportStatus {
-            request_id,
-            text: "Generating AI summary with MLX...".to_string(),
-        });
-
-        let config = match ReportEmailConfig::from_env() {
-            Ok(config) => config,
-            Err(err) => {
-                let _ = tx.send(AnalysisEvent::ReportComplete {
-                    request_id,
-                    result: Err(format!(
-                        "{err}. Required setup: ROMINALS_GMAIL_USER and ROMINALS_GMAIL_APP_PASSWORD (plus optional ROMINALS_REPORT_TO)."
-                    )),
-                });
-                return;
-            }
-        };
-
-        let summary = match summarize_terminal_report(&report_context) {
-            Ok(summary) => summary,
-            Err(err) => {
-                let _ = tx.send(AnalysisEvent::ReportComplete {
-                    request_id,
-                    result: Err(format!("LLM summary generation failed: {err}")),
-                });
-                return;
-            }
-        };
-
-        let generated_at = Utc::now();
-        let subject = format!(
-            "{REPORT_EMAIL_SUBJECT_PREFIX} {ticker} {}",
-            generated_at.format("%Y-%m-%d %H:%M UTC")
-        );
-        let clean_summary = normalize_report_text(&summary);
-        let raw_body = format!(
-            "Rominals AI market report\n\
-Generated at UTC: {}\n\
-\n\
-Market data snapshot\n\
-{data_snapshot}\n\
-\n\
-AI TLDR and insights\n\
-{clean_summary}",
-            generated_at.to_rfc3339()
-        );
-        let body = enforce_email_word_range(&raw_body, &supplemental_context);
-        let preview = truncate_chars(
-            &format!("To: {}\nSubject: {subject}\n\n{body}", config.recipient),
-            REPORT_PREVIEW_CHAR_LIMIT,
-        );
-
-        let _ = tx.send(AnalysisEvent::ReportPreview {
-            request_id,
-            recipient: config.recipient.clone(),
-            subject: subject.clone(),
-            preview,
-        });
-        let _ = tx.send(AnalysisEvent::ReportStatus {
-            request_id,
-            text: "Sending email via Gmail SMTP...".to_string(),
-        });
-
-        match send_report_email(&config, &subject, &body) {
-            Ok(()) => {
-                let _ = tx.send(AnalysisEvent::ReportComplete {
-                    request_id,
-                    result: Ok(ReportDeliveryReceipt {
-                        recipient: config.recipient,
-                        subject,
-                        sent_at_utc: generated_at.to_rfc3339(),
-                    }),
-                });
-            }
-            Err(err) => {
-                let _ = tx.send(AnalysisEvent::ReportComplete {
-                    request_id,
-                    result: Err(format!("Email delivery failed: {err}")),
-                });
-            }
-        }
     });
 }
 
@@ -692,26 +480,15 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
 
             match result {
                 Ok(()) => {
-                    app.mlx_status = Some("MLX model preloaded and ready.".to_string());
+                    app.mlx_status = Some(format!(
+                        "{} model preloaded and ready.",
+                        llm_backend_label()
+                    ));
                 }
                 Err(err) => {
-                    app.error = Some(format!("MLX preload warning: {err}"));
+                    app.error = Some(format!("{} preload warning: {err}", llm_backend_label()));
                 }
             }
-        }
-        AnalysisEvent::Status {
-            request_id,
-            ticker,
-            text,
-        } => {
-            if request_id != app.analysis_request_id
-                || app.active_ticker.as_deref() != Some(ticker.as_str())
-            {
-                return;
-            }
-
-            app.mlx_status = Some(text);
-            app.analysis_error = None;
         }
         AnalysisEvent::FinnhubStatus {
             request_id,
@@ -778,28 +555,87 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
                 }
             }
         }
-        AnalysisEvent::SectionStream {
+        AnalysisEvent::MoverFound {
             request_id,
             ticker,
-            section,
+            story,
+            live,
         } => {
-            if request_id != app.analysis_request_id
-                || app.active_ticker.as_deref() != Some(ticker.as_str())
+            if request_id == app.analysis_request_id
+                && app.active_ticker.as_deref() == Some(ticker.as_str())
             {
-                return;
+                app.add_market_mover(&story, live);
             }
-
-            if let Some(slot) = app.mlx_sections.get_mut(section.index) {
-                slot.title = section.title;
-                let content = slot.content.get_or_insert_with(String::new);
-                content.push_str(&section.chunk);
-            }
-            app.analysis_error = None;
         }
-        AnalysisEvent::SectionComplete {
+        AnalysisEvent::MoversComplete {
             request_id,
             ticker,
-            section,
+            result,
+        } => {
+            if request_id == app.analysis_request_id
+                && app.active_ticker.as_deref() == Some(ticker.as_str())
+            {
+                app.set_market_movers(result);
+            }
+        }
+        AnalysisEvent::HeadlinesFound {
+            request_id,
+            ticker,
+            stories,
+        } => {
+            if request_id == app.analysis_request_id
+                && app.active_ticker.as_deref() == Some(ticker.as_str())
+            {
+                app.add_google_headlines(&stories, false);
+            }
+        }
+        AnalysisEvent::MoversChecked {
+            request_id,
+            ticker,
+            result,
+        } => {
+            if request_id == app.analysis_request_id
+                && app.active_ticker.as_deref() == Some(ticker.as_str())
+            {
+                app.movers_live = Some(match result {
+                    Ok(headlines) => {
+                        app.add_google_headlines(&headlines, true);
+                        format!("LIVE {} ", Local::now().format("%H:%M"))
+                    }
+                    Err(err)
+                        if google_news::wait_after::<()>(&Err(err.clone()))
+                            > google_news::CHECK_INTERVAL =>
+                    {
+                        "PAUSED 15 MIN BY GOOGLE ".to_string()
+                    }
+                    Err(_) => "LAST CHECK FAILED, RETRYING ".to_string(),
+                });
+            }
+        }
+        AnalysisEvent::NewsChecked {
+            request_id,
+            ticker,
+            panels,
+        } => {
+            if request_id == app.analysis_request_id
+                && app.active_ticker.as_deref() == Some(ticker.as_str())
+            {
+                app.news_live = Some(if panels.iter().all(|(_, rows)| rows.is_some()) {
+                    format!("LIVE {} ", Local::now().format("%H:%M"))
+                } else {
+                    "LAST CHECK FAILED, RETRYING ".to_string()
+                });
+                for (title, rows) in panels {
+                    if let Some(rows) = rows {
+                        app.add_news(title, rows, true);
+                    }
+                }
+            }
+        }
+        AnalysisEvent::Analysis {
+            request_id,
+            ticker,
+            update,
         } => {
             if request_id != app.analysis_request_id
                 || app.active_ticker.as_deref() != Some(ticker.as_str())
@@ -807,12 +643,37 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
                 return;
             }
 
-            if let Some(slot) = app.mlx_sections.get_mut(section.index) {
-                slot.title = section.title;
-                slot.content = Some(section.content);
-                slot.scroll = 0;
-            }
             app.analysis_error = None;
+            match update {
+                AnalysisUpdate::Status(text) => app.mlx_status = Some(text),
+                AnalysisUpdate::Chunk(section) => {
+                    if let Some(slot) = app.mlx_sections.get_mut(section.index) {
+                        slot.title = section.title;
+                        let content = slot.content.get_or_insert_with(String::new);
+                        content.push_str(&section.chunk);
+                    }
+                }
+                AnalysisUpdate::Section(section) => {
+                    if let Some(slot) = app.mlx_sections.get_mut(section.index) {
+                        slot.title = section.title;
+                        slot.content = Some(section.content);
+                        slot.scroll = 0;
+                    }
+                }
+                AnalysisUpdate::Summary(SummaryUpdate::Started { worker_title }) => {
+                    app.summary.status = SummaryStatus::Condensing { worker_title };
+                }
+                AnalysisUpdate::Summary(SummaryUpdate::Chunk(chunk)) => {
+                    app.summary.content.push_str(&chunk);
+                }
+                AnalysisUpdate::Summary(SummaryUpdate::Complete(Ok(text))) => {
+                    app.summary.content = text;
+                    app.summary.status = SummaryStatus::Ready;
+                }
+                AnalysisUpdate::Summary(SummaryUpdate::Complete(Err(err))) => {
+                    app.summary.status = SummaryStatus::Failed(err);
+                }
+            }
         }
         AnalysisEvent::Complete {
             request_id,
@@ -833,44 +694,8 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
                 }
                 Err(err) => {
                     app.analysis_error = Some(err.clone());
+                    app.summary.status = SummaryStatus::Failed(err.clone());
                     app.error = Some(format!("Analysis error: {err}"));
-                }
-            }
-        }
-        AnalysisEvent::ReportStatus { request_id, text } => {
-            if request_id != app.report_request_id {
-                return;
-            }
-            app.report_status = Some(text);
-        }
-        AnalysisEvent::ReportPreview {
-            request_id,
-            recipient,
-            subject,
-            preview,
-        } => {
-            if request_id != app.report_request_id {
-                return;
-            }
-            app.report_last_sent_to = Some(recipient);
-            app.report_last_subject = Some(subject);
-            app.report_preview = Some(preview);
-        }
-        AnalysisEvent::ReportComplete { request_id, result } => {
-            if request_id != app.report_request_id {
-                return;
-            }
-            app.report_loading = false;
-            match result {
-                Ok(receipt) => {
-                    app.report_status = Some("Report email sent successfully.".to_string());
-                    app.report_last_sent_to = Some(receipt.recipient);
-                    app.report_last_subject = Some(receipt.subject);
-                    app.report_last_sent_at = Some(receipt.sent_at_utc);
-                }
-                Err(err) => {
-                    app.report_status = Some(format!("Report email failed: {err}"));
-                    app.error = Some(format!("Report error: {err}"));
                 }
             }
         }
@@ -925,10 +750,6 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
                 controls::handle_event(&mut app, event, |app, ticker, run_analysis| {
                     fetch_and_store_quote(app, ticker, &analysis_tx, run_analysis)
                 });
-
-            if app.report_requested {
-                queue_report_email_request(&mut app, &analysis_tx);
-            }
 
             if !keep_running {
                 break;
