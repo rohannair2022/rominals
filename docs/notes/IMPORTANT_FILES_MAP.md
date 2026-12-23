@@ -1,31 +1,54 @@
 # Important Files Map
 
 This is the high-signal map of what each important file actually does.
-Current baseline: **MLX-backed analysis pipeline** (Ollama path removed from runtime).
+Current baseline: **local AI through four backends** (Ollama, MLX, llama.cpp, OpenAI-compatible) and **three modes** (dashboard, ask, alerts).
 
 ## Repository-level
 
 | File | Real purpose |
 |---|---|
-| `README.md` | Canonical runbook for the Yahoo + MLX + Finnhub terminal workflow, controls, and runtime environment variables. |
-| `backend_rominals/Cargo.toml` | Rust crate definition and runtime dependencies (`reqwest`, `serde`, `serde_json`, `ratatui`, `crossterm`, `ureq`, `chrono`). |
-| `backend_rominals/Cargo.lock` | Exact dependency resolution for reproducible builds. |
-| `.gitignore` | Excludes local MLX venv artifacts (such as `.venv-mlx`) from source control. |
+| `README.md` | Short intro, setup and run commands. |
+| `docs/CONFIGURATION.md` | Every environment variable, the AI backends, alert rules, Market Movers and dashboard keys. |
+| `docs/ARCHITECTURE.md` | Components, threads and the timeline of a ticker load. |
+| `backend_rominals/Cargo.toml` | Rust crate definition and dependencies. `windows-sys` is for the job object that stops the model server. |
+| `scripts/setup-windows.ps1` | Installs Rust, Ollama and the default model, and turns on the git hooks. |
+| `scripts/rominals-terminal.ps1` | Opens the dashboard in its own black-and-amber window. |
+| `.github/workflows/ci.yml` | Format, clippy and tests on Linux and Windows. |
+| `.githooks/` | Format check before commits; clippy and tests before pushing `main`. |
 
-## Backend entry and feature modules
+`Cargo.lock` is ignored by git, so dependency versions are not pinned between machines.
+
+## Backend entry and modes
 
 | File | Real purpose |
 |---|---|
-| `backend_rominals/src/main.rs` | CLI entrypoint; validates optional ticker arg and hands off to TUI runtime. |
-| `backend_rominals/src/api/mod.rs` | API module boundary exposing Yahoo, MLX, and Finnhub service integrations. |
-| `backend_rominals/src/api/finnhub.rs` | Finnhub service client + snapshot assembler: fetches supported endpoint datasets per ticker (including `news-sentiment` market sentiment), formats payloads for TUI display, and builds bounded Finnhub context text for MLX prompts. |
-| `backend_rominals/src/api/mlx.rs` | Core MLX runtime: starts/reuses a shared `mlx_lm.server`, defines 2 parallel sections (**Macro Outlook** + **Micro Outlook**) with industry-standard framing, builds Yahoo-first prompts, and controls thinking mode via `ROMINALS_MLX_ENABLE_THINKING` (`chat_template_kwargs.enable_thinking`). |
-| `backend_rominals/src/api/yahoo.rs` | Yahoo Finance HTTP client + `Meta` parser, plus `build_analysis_context` that converts ticker quote/range/volume data into structured context and soft inference cues for MLX prompts. |
-| `backend_rominals/src/tui/mod.rs` | TUI runtime orchestrator: terminal lifecycle, event loop, preload + worker event channel, Finnhub snapshot fetching, and merged Yahoo+Finnhub context handoff into MLX worker execution. |
-| `backend_rominals/src/tui/state.rs` | App state model for top-level tabs (`Yahoo`/`MLX`/`Finnhub`), active ticker, MLX/Finnhub section buffers + scroll state, and analysis lifecycle/status fields. |
-| `backend_rominals/src/tui/controls.rs` | Keyboard bindings: fetch/refresh, three-tab switching (`F1/F2/F3`), shared section navigation (`[`/`]`, `1-9`) for MLX/Finnhub tabs, and per-tab scroll controls. |
-| `backend_rominals/src/tui/view.rs` | `ratatui` renderer for Yahoo quote table, MLX section panels, and Finnhub dataset panels with scrolling, per-endpoint error visibility, plus ASCII table formatting for Market/Insider Sentiment datasets. |
-| `backend_rominals/scripts/mlx_stream_test.py` | Minimal stream-debug utility for directly observing live MLX token output in terminal. |
+| `backend_rominals/src/main.rs` | Parses the arguments and starts the dashboard, ask or alerts mode. |
+| `backend_rominals/src/ask.rs` | Terminal chat with the local model, with quote and headline context for a focused ticker. |
+| `backend_rominals/src/alerts/mod.rs` | Alerts loop: polls Finnhub, skips handled stories, sends and logs. |
+| `backend_rominals/src/alerts/significance.rs` | Decides what gets sent: the scoring prompt, default threshold, and company and sector tags. |
+
+## API clients
+
+| File | Real purpose |
+|---|---|
+| `backend_rominals/src/api/yahoo.rs` | Quotes and candles, plus the quote context given to the model. |
+| `backend_rominals/src/api/finnhub.rs` | 12 datasets per ticker, and the size-limited macro and micro context built from them. |
+| `backend_rominals/src/api/news.rs` | Finnhub news as typed items, for ask, alerts and the live news panels. |
+| `backend_rominals/src/api/google_news.rs` | Market Movers: topics, publishers, filters, model screening and the live watch. |
+| `backend_rominals/src/api/openclaw.rs` | WhatsApp group sends through the OpenClaw CLI, native or in Docker. |
+| `backend_rominals/src/api/mlx.rs` | Model server lifecycle for **all** backends (despite the name), the macro and micro workers, and the condensed summary. |
+
+## Dashboard
+
+| File | Real purpose |
+|---|---|
+| `backend_rominals/src/tui/mod.rs` | Event loop, analysis thread, live news watchers and the event channel. |
+| `backend_rominals/src/tui/state.rs` | App state: tabs (Market, AI Summary), datasets, summary, scroll and status. |
+| `backend_rominals/src/tui/controls.rs` | Keyboard bindings and ticker validation. |
+| `backend_rominals/src/tui/view.rs` | Screen layout and rendering. |
+| `backend_rominals/src/tui/candles.rs` | Candle chart. |
+| `backend_rominals/src/tui/datasets.rs` | Turns dataset JSON into readable, coloured lines. |
+| `backend_rominals/src/tui/theme.rs` | Every colour. |
 
 ## Notes system (your anti-vibe coding support)
 
