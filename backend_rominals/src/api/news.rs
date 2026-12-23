@@ -1,4 +1,4 @@
-//! Finnhub news items in a typed form, for ask mode and alerts.
+//! News items in a typed form, from Finnhub and the RSS feeds.
 
 use super::finnhub::FinnhubClient;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -11,10 +11,11 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 pub const MARKET_NEWS_TITLE: &str = "Market News (General)";
 pub const COMPANY_NEWS_TITLE: &str = "Company News";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NewsItem {
+    /// Finnhub's id, or the news database's for stories read from it.
     pub id: i64,
-    /// Unix seconds.
+    /// When it was published, in UTC Unix seconds. 0 when the feed didn't say.
     pub datetime: i64,
     pub headline: String,
     pub summary: String,
@@ -23,11 +24,36 @@ pub struct NewsItem {
     /// Ticker(s) Finnhub ties the story to; empty for general market news.
     pub related: String,
     pub category: String,
+    /// The RSS or Atom feed it came from; empty for Finnhub.
+    pub feed_url: String,
+    /// When Rominals first saw it, in UTC Unix seconds. 0 until it is saved.
+    pub first_seen_at: i64,
 }
 
 impl NewsItem {
+    /// When it was published or, failing that, first seen.
+    pub fn time(&self) -> i64 {
+        if self.datetime > 0 {
+            self.datetime
+        } else {
+            self.first_seen_at
+        }
+    }
+
     pub fn age_seconds(&self, now_unix: i64) -> i64 {
-        now_unix.saturating_sub(self.datetime)
+        now_unix.saturating_sub(self.time())
+    }
+}
+
+/// How long ago something happened, like `12m ago`. Empty without a time.
+pub fn age(time: i64, now: i64) -> String {
+    let minutes = now.saturating_sub(time).max(0) / 60;
+    match minutes {
+        _ if time <= 0 => String::new(),
+        0 => "just now".to_string(),
+        1..60 => format!("{minutes}m ago"),
+        60..1440 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1440),
     }
 }
 
@@ -60,6 +86,7 @@ pub fn parse_news(value: &Value) -> Vec<NewsItem> {
                         url: text(entry, "url"),
                         related: text(entry, "related"),
                         category: text(entry, "category"),
+                        ..NewsItem::default()
                     })
                 })
                 .collect()
@@ -135,6 +162,16 @@ mod tests {
         assert_eq!(items[0].headline, "Fed holds rates");
         assert_eq!(items[0].source, "Reuters");
         assert_eq!(items[0].age_seconds(1700000060), 60);
+    }
+
+    #[test]
+    fn age_picks_a_readable_unit() {
+        assert_eq!(age(0, 1000), "");
+        assert_eq!(age(1000, 1030), "just now");
+        assert_eq!(age(1000, 1000 + 12 * 60), "12m ago");
+        assert_eq!(age(1000, 1000 + 5 * 3600), "5h ago");
+        assert_eq!(age(1000, 1000 + 3 * 86400), "3d ago");
+        assert_eq!(age(2000, 1000), "just now");
     }
 
     #[test]

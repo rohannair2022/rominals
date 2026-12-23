@@ -16,11 +16,13 @@ enum Mode {
     Ask(Option<String>),
     /// Headless news watcher that sends WhatsApp alerts.
     Alerts,
+    /// Asks every RSS feed once and prints how it went.
+    CheckFeeds,
 }
 
 fn usage_message(binary: &str) -> String {
     format!(
-        "Usage:\n  {binary} [TICKER]        dashboard (e.g. AAPL, MSFT, KRKNF)\n  {binary} ask [TICKER]    ask questions in the terminal\n  {binary} alerts          send significant news to WhatsApp"
+        "Usage:\n  {binary} [TICKER]        dashboard (e.g. AAPL, MSFT, KRKNF)\n  {binary} ask [TICKER]    ask questions in the terminal\n  {binary} alerts          send significant news to WhatsApp\n  {binary} check-feeds     test every feed in feeds.txt"
     )
 }
 
@@ -57,6 +59,10 @@ where
             1 => Ok(Mode::Alerts),
             _ => Err(too_many()),
         },
+        Some("check-feeds") => match rest.len() {
+            1 => Ok(Mode::CheckFeeds),
+            _ => Err(too_many()),
+        },
         Some("-h" | "--help" | "help") => Err(too_many()),
         Some(_) => match rest.len() {
             1 => Ok(Mode::Dashboard(Some(parse_ticker(&rest[0], &binary)?))),
@@ -71,6 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Mode::Dashboard(ticker) => run_tui(ticker),
         Mode::Ask(ticker) => ask::run_ask(ticker),
         Mode::Alerts => alerts::run_alerts(),
+        Mode::CheckFeeds => api::feeds::check_feeds(),
     }
 }
 
@@ -116,6 +123,10 @@ mod tests {
         assert_eq!(
             parse_mode_from_args(args(&["alerts"])).unwrap(),
             Mode::Alerts
+        );
+        assert_eq!(
+            parse_mode_from_args(args(&["check-feeds"])).unwrap(),
+            Mode::CheckFeeds
         );
         assert!(parse_mode_from_args(args(&["alerts", "AAPL"])).is_err());
         assert!(parse_mode_from_args(args(&["ask", "A", "B"])).is_err());

@@ -299,6 +299,7 @@ mod tests {
             url: String::new(),
             related: related.to_string(),
             category: "company".to_string(),
+            ..NewsItem::default()
         }
     }
 

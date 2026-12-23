@@ -462,7 +462,7 @@ fn download(query: &str) -> Result<String, Box<dyn Error>> {
     Ok(feed)
 }
 
-fn parse_feed(topic: &str, feed: &str) -> Vec<Story> {
+pub fn parse_feed(topic: &str, feed: &str) -> Vec<Story> {
     feed.split("<item>")
         .skip(1)
         .filter_map(|item| {
@@ -500,15 +500,17 @@ fn tag_text(item: &str, tag: &str) -> Option<String> {
         .strip_prefix("<![CDATA[")
         .and_then(|text| text.strip_suffix("]]>"))
         .unwrap_or(text);
-    Some(
-        text.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&apos;", "'")
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&"),
-    )
+    Some(decode_named_entities(text))
+}
+
+pub fn decode_named_entities(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
 }
 
 fn publisher_rank(source: &str) -> Option<u8> {
@@ -524,7 +526,7 @@ pub fn is_filler(headline: &str) -> bool {
     FILLER.iter().any(|phrase| headline.contains(phrase))
 }
 
-fn key_words(headline: &str) -> HashSet<String> {
+pub fn key_words(headline: &str) -> HashSet<String> {
     headline
         .to_lowercase()
         .split(|letter: char| !letter.is_alphanumeric())
@@ -534,7 +536,7 @@ fn key_words(headline: &str) -> HashSet<String> {
 }
 
 /// True when two headlines share most of their words.
-fn same_story(left: &HashSet<String>, right: &HashSet<String>) -> bool {
+pub fn same_story(left: &HashSet<String>, right: &HashSet<String>) -> bool {
     let shared = left.intersection(right).count();
     let smaller = left.len().min(right.len());
     smaller > 0 && shared * 10 >= smaller * 6 && shared >= 3

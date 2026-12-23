@@ -429,6 +429,7 @@ mod tests {
             url: "https://example.com/a".to_string(),
             related: String::new(),
             category: "top news".to_string(),
+            ..NewsItem::default()
         };
         let rating = Rating {
             score: 8,
