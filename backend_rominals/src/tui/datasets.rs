@@ -1,8 +1,8 @@
 //! Turns each Finnhub dataset's JSON into readable, coloured lines.
 
-use super::state::MARKET_MOVERS_TITLE;
+use super::state::{MARKET_MOVERS_TITLE, MAX_NEWS_ROWS};
 use super::theme;
-use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE};
+use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE, age};
 use chrono::{Local, TimeZone};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -247,8 +247,9 @@ fn new_badge() -> Span<'static> {
 
 fn news_lines(rows: &[Value], width: usize) -> Vec<Line<'static>> {
     const INDENT: usize = 13;
+    let now = Local::now().timestamp();
     let mut lines = Vec::new();
-    for row in rows.iter().take(MAX_ROWS) {
+    for row in rows.iter().take(MAX_NEWS_ROWS) {
         let when = local_time(row);
         for (index, part) in wrap(&text(row, "headline"), width.saturating_sub(INDENT))
             .into_iter()
@@ -260,9 +261,15 @@ fn news_lines(rows: &[Value], width: usize) -> Vec<Line<'static>> {
                 Span::styled(part, theme::fg(theme::VALUE)),
             ]));
         }
-        let mut source = note(&format!("{:INDENT$}{}", "", text(row, "source")));
+        let age = age(row["datetime"].as_i64().unwrap_or(0), now);
+        let age = match row["undated"] == true {
+            _ if age.is_empty() => age,
+            true => format!("  first seen {age}"),
+            false => format!("  {age}"),
+        };
+        let mut source = note(&format!("{:INDENT$}{}{age}", "", text(row, "source")));
         let added = row["added"].as_i64().unwrap_or(0);
-        if Local::now().timestamp() - added < NEW_FOR_SECONDS {
+        if now - added < NEW_FOR_SECONDS {
             source.spans.push(Span::raw("  "));
             source.spans.push(new_badge());
         }

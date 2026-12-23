@@ -5,6 +5,7 @@ mod state;
 mod theme;
 mod view;
 
+use crate::api::feeds::{self, FeedConfig};
 use crate::api::finnhub::{FinnhubClient, FinnhubSnapshot, fetch_finnhub_snapshot};
 use crate::api::google_news;
 use crate::api::mlx::{
@@ -12,6 +13,7 @@ use crate::api::mlx::{
     preload_worker_models, shutdown_mlx_server,
 };
 use crate::api::news;
+use crate::api::news_store::NewsStore;
 use crate::api::yahoo::{CandleRange, QuoteSnapshot, build_analysis_context, fetch_quote_snapshot};
 use chrono::{Local, Utc};
 use crossterm::cursor;
@@ -20,7 +22,7 @@ use crossterm::execute;
 use crossterm::terminal;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use state::{App, SummaryStatus};
+use state::{App, MAX_NEWS_ROWS, SummaryStatus};
 use std::error::Error;
 use std::io;
 use std::sync::Mutex;
@@ -97,6 +99,12 @@ enum AnalysisEvent {
         request_id: u64,
         ticker: String,
         panels: [(&'static str, Option<Vec<serde_json::Value>>); 2],
+    },
+    /// RSS stories for the Market News panel, whatever ticker is loaded.
+    FeedNews {
+        items: Vec<news::NewsItem>,
+        live: bool,
+        status: String,
     },
     Analysis {
         request_id: u64,
@@ -238,6 +246,55 @@ fn watch_finnhub_news(request_id: u64, ticker: &str, tx: &Sender<AnalysisEvent>)
             return;
         }
     }
+}
+
+/// Shows the saved RSS stories, then polls the feeds until the app closes.
+/// Runs on its own thread, so neither the network nor the database can hold
+/// up drawing.
+fn watch_feeds(tx: &Sender<AnalysisEvent>) -> Result<(), Box<dyn Error>> {
+    let config = FeedConfig::from_env()?;
+    let limit = MAX_NEWS_ROWS as i64;
+    let store = NewsStore::open_default()?;
+    let (mut last_id, saved) = store.totals()?;
+    tx.send(AnalysisEvent::FeedNews {
+        items: store.latest(limit)?,
+        live: false,
+        status: format!("CHECKING FEEDS  {saved} SAVED "),
+    })?;
+    drop(store);
+
+    let mut failed = 0;
+    feeds::run(&config, feeds::log_to_file, |store, round| {
+        if round.asked > 0 {
+            failed = round.failed;
+        }
+        let update = store
+            .totals()
+            .and_then(|totals| Ok((totals, store.since(last_id, limit)?)));
+        let ((newest_id, saved), items) = match update {
+            Ok(update) => update,
+            Err(err) => {
+                feeds::log_to_file(&format!("warning: news database: {err}"));
+                return true;
+            }
+        };
+        // Nothing is new when there was nothing before.
+        let live = last_id > 0;
+        last_id = newest_id;
+        let failures = match failed {
+            0 => String::new(),
+            count => format!("  {count} FAILED"),
+        };
+        tx.send(AnalysisEvent::FeedNews {
+            items,
+            live,
+            status: format!(
+                "LIVE {}  {saved} SAVED{failures} ",
+                Local::now().format("%H:%M")
+            ),
+        })
+        .is_ok()
+    })
 }
 
 fn queue_analysis_request(
@@ -632,6 +689,14 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
                 }
             }
         }
+        AnalysisEvent::FeedNews {
+            items,
+            live,
+            status,
+        } => {
+            app.add_feed_news(&items, live);
+            app.feeds_live = Some(status);
+        }
         AnalysisEvent::Analysis {
             request_id,
             ticker,
@@ -721,11 +786,19 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let (analysis_tx, analysis_rx) = mpsc::channel::<AnalysisEvent>();
         let mut app = App::default();
         let mut last_stream_poll = Instant::now();
+        let feeds_tx = analysis_tx.clone();
+        thread::spawn(move || {
+            if let Err(err) = watch_feeds(&feeds_tx) {
+                feeds::log_to_file(&format!("RSS feeds stopped: {err}"));
+            }
+        });
 
         if let Some(ticker) = initial_ticker {
             fetch_and_store_quote(&mut app, &ticker, &analysis_tx, true);
             last_stream_poll = Instant::now();
         } else {
+            // The one panel with something to show before a ticker is loaded.
+            app.open_market_news();
             queue_model_preload(&analysis_tx);
         }
 

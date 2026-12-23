@@ -1,12 +1,15 @@
 use crate::api::finnhub::{FinnhubSnapshot, finnhub_dataset_titles};
-use crate::api::google_news::{Story, same_headline};
+use crate::api::google_news::{Story, key_words, same_story};
 use crate::api::mlx::worker_section_titles;
-use crate::api::news::MARKET_NEWS_TITLE;
+use crate::api::news::{MARKET_NEWS_TITLE, NewsItem};
+use crate::api::news_store::clean_url;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::cell::Cell;
 
+/// Most stories a news panel keeps, newest first.
+pub(crate) const MAX_NEWS_ROWS: usize = 400;
 /// The first entry in the data menu. It comes from Google News; the rest are
 /// Finnhub datasets.
 pub(crate) const MARKET_MOVERS_TITLE: &str = "Market Movers";
@@ -64,6 +67,10 @@ pub(crate) struct App {
     pub(crate) movers_live: Option<String>,
     /// The same for the two Finnhub news panels.
     pub(crate) news_live: Option<String>,
+    /// The same for the RSS feeds in Market News.
+    pub(crate) feeds_live: Option<String>,
+    /// RSS stories, kept apart so that loading a ticker doesn't lose them.
+    pub(crate) feed_rows: Vec<Value>,
     /// Furthest the visible panel can scroll, set each time it is drawn.
     pub(crate) scroll_max: Cell<u16>,
     pub(crate) summary: SummaryState,
@@ -116,6 +123,8 @@ impl Default for App {
             new_movers: 0,
             movers_live: None,
             news_live: None,
+            feeds_live: None,
+            feed_rows: Vec::new(),
             scroll_max: Cell::new(u16::MAX),
             yahoo_range: CandleRange::default(),
             analysis_loading: false,
@@ -273,6 +282,7 @@ impl App {
             dataset.scroll = 0;
             dataset.is_error = false;
         }
+        self.add_news(MARKET_NEWS_TITLE, self.feed_rows.clone(), false);
     }
 
     pub(crate) fn set_market_movers(&mut self, result: Result<String, String>) {
@@ -332,26 +342,84 @@ impl App {
         // After a failed first load everything is unseen, so nothing is marked.
         let mark = live && loaded.is_some();
         let mut rows = loaded.unwrap_or_default();
-        // Finnhub stories have ids; Google ones are compared by headline.
-        let same = |left: &Value, right: &Value| match (left["id"].as_i64(), right["id"].as_i64()) {
-            (Some(left), Some(right)) => left == right,
-            _ => same_headline(
-                left["headline"].as_str().unwrap_or_default(),
-                right["headline"].as_str().unwrap_or_default(),
-            ),
+        // Finnhub stories have ids, and feed stories have negative ones. Within
+        // a source those decide; across sources the link or headline does.
+        let key = |row: &Value| {
+            (
+                row["id"].as_i64().unwrap_or(0),
+                clean_url(row["url"].as_str().unwrap_or_default()),
+                key_words(row["headline"].as_str().unwrap_or_default()),
+            )
         };
+        let mut known: Vec<_> = rows.iter().map(key).collect();
         let before = rows.len();
         for mut row in latest {
-            if row["headline"].is_string() && !rows.iter().any(|other| same(other, &row)) {
-                if mark {
-                    row["added"] = Utc::now().timestamp().into();
-                }
-                rows.push(row);
+            if !row["headline"].is_string() {
+                continue;
             }
+            let (id, url, words) = key(&row);
+            let same_id = |other: i64| id != 0 && other == id;
+            let same_url = |other: &str| !url.is_empty() && other == url;
+            if known
+                .iter()
+                .any(|(other_id, other_url, _)| same_id(*other_id) || same_url(other_url))
+                || known.iter().any(|(other_id, _, other_words)| {
+                    id.signum() * other_id.signum() != 1 && same_story(other_words, &words)
+                })
+            {
+                continue;
+            }
+            if mark {
+                row["added"] = Utc::now().timestamp().into();
+            }
+            rows.push(row);
+            known.push((id, url, words));
         }
         if rows.len() > before {
+            if rows.len() > MAX_NEWS_ROWS {
+                rows.sort_by_key(|row| std::cmp::Reverse(row["datetime"].as_i64().unwrap_or(0)));
+                rows.truncate(MAX_NEWS_ROWS);
+            }
             slot.content = Some(Value::Array(rows).to_string());
             slot.is_error = false;
+        }
+    }
+
+    /// Adds RSS stories to the Market News panel. They don't belong to a
+    /// ticker, so they are kept when another one is loaded.
+    pub(crate) fn add_feed_news(&mut self, items: &[NewsItem], live: bool) {
+        let now = Utc::now().timestamp();
+        let rows: Vec<Value> = items
+            .iter()
+            .map(|item| {
+                let mut row = json!({
+                    "id": -item.id,
+                    "datetime": item.time(),
+                    "undated": item.datetime == 0,
+                    "headline": item.headline,
+                    "source": item.source,
+                    "url": item.url,
+                });
+                if live {
+                    row["added"] = now.into();
+                }
+                row
+            })
+            .collect();
+        self.feed_rows.extend(rows.iter().cloned());
+        self.feed_rows
+            .sort_by_key(|row| std::cmp::Reverse(row["datetime"].as_i64().unwrap_or(0)));
+        self.feed_rows.truncate(MAX_NEWS_ROWS);
+        self.add_news(MARKET_NEWS_TITLE, rows, false);
+    }
+
+    pub(crate) fn open_market_news(&mut self) {
+        if let Some(index) = self
+            .finnhub_datasets
+            .iter()
+            .position(|slot| slot.title == MARKET_NEWS_TITLE)
+        {
+            self.active_finnhub_dataset_index = index;
         }
     }
 
@@ -391,6 +459,7 @@ impl App {
             slot.content = Some(data.content);
             slot.is_error = data.is_error;
         }
+        self.add_news(MARKET_NEWS_TITLE, self.feed_rows.clone(), false);
     }
 
     pub(crate) fn set_active_finnhub_dataset_index(&mut self, index: usize) {
@@ -431,6 +500,52 @@ impl App {
 mod tests {
     use super::*;
     use crate::api::google_news::Impact;
+
+    #[test]
+    fn feed_news_joins_market_news_and_survives_a_ticker_change() {
+        let item = |id: i64, headline: &str, datetime: i64| NewsItem {
+            id,
+            headline: headline.to_string(),
+            url: format!("https://a.com/{id}"),
+            datetime,
+            first_seen_at: 500,
+            ..NewsItem::default()
+        };
+        let headlines = |app: &App| -> Vec<String> {
+            let slot = app
+                .finnhub_datasets
+                .iter()
+                .find(|slot| slot.title == MARKET_NEWS_TITLE)
+                .unwrap();
+            let mut rows: Vec<Value> =
+                serde_json::from_str(slot.content.as_ref().unwrap()).unwrap();
+            rows.sort_by_key(|row| std::cmp::Reverse(row["datetime"].as_i64()));
+            rows.iter()
+                .map(|row| row["headline"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut app = App::default();
+        app.add_feed_news(&[item(1, "Oil prices jump on supply fears", 100)], false);
+        app.add_feed_news(&[item(2, "Undated story", 0)], true);
+        assert_eq!(
+            headlines(&app),
+            ["Undated story", "Oil prices jump on supply fears"]
+        );
+        app.reset_finnhub_datasets();
+        assert_eq!(headlines(&app).len(), 2);
+        // Another source's version of a story, by link or by headline.
+        app.add_news(
+            MARKET_NEWS_TITLE,
+            vec![
+                json!({"id": 7, "headline": "Oil prices jump on new supply fears", "datetime": 90}),
+                json!({"id": 8, "headline": "Renamed", "url": "https://a.com/2?mod=rss"}),
+                json!({"id": 1, "headline": "Same number, other source", "datetime": 900}),
+            ],
+            true,
+        );
+        assert_eq!(headlines(&app).len(), 3);
+        assert_eq!(headlines(&app)[0], "Same number, other source");
+    }
 
     #[test]
     fn market_news_combines_finnhub_and_google_without_repeats() {

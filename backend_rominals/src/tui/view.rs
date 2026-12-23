@@ -495,6 +495,7 @@ fn render_datasets(frame: &mut Frame, app: &App, area: Rect) {
     let mut right = Line::from(dim(hint));
     let live = match dataset.title.as_str() {
         MARKET_MOVERS_TITLE => &app.movers_live,
+        MARKET_NEWS_TITLE if app.feeds_live.is_some() => &app.feeds_live,
         MARKET_NEWS_TITLE | COMPANY_NEWS_TITLE => &app.news_live,
         _ => &None,
     };
