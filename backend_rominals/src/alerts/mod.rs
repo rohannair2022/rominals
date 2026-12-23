@@ -1,14 +1,16 @@
-//! Alert mode: watches Finnhub news, scores each story's impact on the AI
+//! Alert mode: watches Finnhub news and the RSS feeds, scores each story's impact on the AI
 //! cycle, and sends the high scorers, tagged with the companies and sectors
 //! they can affect, to a WhatsApp group through OpenClaw. Runs without the dashboard; the local
 //! model server it uses starts with it and stops when it exits.
 
 mod significance;
 
+use crate::api::feeds::{self, FeedConfig};
 use crate::api::finnhub::FinnhubClient;
 use crate::api::google_news::{is_filler, same_headline};
 use crate::api::mlx::{ensure_llm_ready, shutdown_mlx_server};
 use crate::api::news::{NewsItem, fetch_company_news, fetch_market_news};
+use crate::api::news_store::{NewsStore, state_dir};
 use crate::api::openclaw::{OpenClawSender, SendOutcome};
 use crate::tui::controls::normalize_ticker;
 use chrono::{Local, TimeZone, Utc};
@@ -18,9 +20,10 @@ use std::collections::{HashSet, VecDeque};
 use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_INTERVAL_MINUTES: u64 = 5;
 const DEFAULT_MAX_AGE_HOURS: i64 = 6;
@@ -55,18 +58,6 @@ fn parse_watchlist(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn default_state_dir() -> PathBuf {
-    if let Some(dir) = env_value("ROMINALS_STATE_DIR") {
-        return PathBuf::from(dir);
-    }
-    let base = env_value("LOCALAPPDATA")
-        .or_else(|| env_value("XDG_STATE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| env_value("HOME").map(|home| Path::new(&home).join(".local/state")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("rominals")
-}
-
 impl AlertsConfig {
     fn from_env() -> Self {
         let watchlist = env_value("ROMINALS_ALERTS_WATCHLIST")
@@ -98,7 +89,7 @@ impl AlertsConfig {
             interval: Duration::from_secs(interval_minutes * 60),
             max_age_seconds: max_age_hours * 3600,
             min_score,
-            state_dir: default_state_dir(),
+            state_dir: state_dir(),
         }
     }
 }
@@ -148,6 +139,7 @@ impl SeenStore {
     }
 }
 
+#[derive(Clone)]
 struct Logger {
     path: PathBuf,
 }
@@ -171,7 +163,7 @@ impl Logger {
 
 fn format_alert(item: &NewsItem, rating: &Rating, tags: &Tags) -> String {
     let when = Utc
-        .timestamp_opt(item.datetime, 0)
+        .timestamp_opt(item.time(), 0)
         .single()
         .map(|time| time.with_timezone(&Local).format("%b %d %H:%M").to_string())
         .unwrap_or_default();
@@ -286,103 +278,179 @@ pub fn run_alerts() -> Result<(), Box<dyn Error>> {
     ensure_llm_ready(|status| logger.log(status))?;
     logger.log("Press Ctrl+C to stop. The model server stops with this program.");
 
+    let mut store = NewsStore::open_default()?;
+    // Sent to after every look at the feeds, so new stories don't wait for
+    // the next Finnhub check. Keeping `wake` here keeps the channel open.
+    let (wake, woken) = mpsc::channel();
+    if config.include_market_news {
+        watch_feeds(&logger, wake.clone());
+    }
     let (mut seen, existed) = SeenStore::load(config.state_dir.join("alerts-seen.json"));
     let mut seeding = !existed;
     let mut alerted: VecDeque<String> = VecDeque::new();
+    let mut last_check: Option<Instant> = None;
 
     loop {
-        let (items, complete) = collect_news(&client, &config, &logger);
-        let now = Utc::now().timestamp();
-        let fresh: Vec<&NewsItem> = items
-            .iter()
-            .filter(|item| !seen.contains(item.id))
-            .collect();
+        if last_check.is_none_or(|check| check.elapsed() >= config.interval) {
+            last_check = Some(Instant::now());
+            let (items, complete) = collect_news(&client, &config, &logger);
+            if seeding && !complete {
+                // Recording a partial list would alert on old stories next time.
+                logger.log("First run: could not read every feed, trying again at the next check.");
+            } else if let Err(err) = queue_finnhub(items, &mut seen, &mut store, seeding, &logger) {
+                logger.log(&format!("could not save Finnhub stories: {err}"));
+            } else {
+                seeding = false;
+            }
+        }
+        score_pending(&mut store, &sender, &config, &mut alerted, &logger);
+        let checked = last_check.map_or(Duration::ZERO, |check| check.elapsed());
+        let _ = woken.recv_timeout(config.interval.saturating_sub(checked));
+    }
+}
 
-        if seeding && !complete {
-            // Recording a partial list would alert on old stories next time.
-            logger.log("First run: could not read every feed, trying again at the next check.");
-            thread::sleep(config.interval);
+/// Polls the RSS feeds on a thread of its own. They only add to Finnhub, so a
+/// problem here is logged and alerts carry on.
+fn watch_feeds(logger: &Logger, wake: Sender<()>) {
+    let feeds = match FeedConfig::from_env() {
+        Ok(feeds) => feeds,
+        Err(err) => {
+            logger.log(&format!("RSS feeds are off: {err}"));
+            return;
+        }
+    };
+    logger.log(&format!("Watching {} RSS feeds.", feeds.feeds.len()));
+    let logger = logger.clone();
+    thread::spawn(move || {
+        let result = feeds::run(
+            &feeds,
+            |line| logger.log(line),
+            |_, round| {
+                if round.asked > 0 {
+                    logger.log(&format!(
+                        "RSS: asked {} feeds, {} failed, {} new stories.",
+                        round.asked, round.failed, round.new
+                    ));
+                }
+                wake.send(()).is_ok()
+            },
+        );
+        if let Err(err) = result {
+            logger.log(&format!("RSS feeds stopped: {err}"));
+        }
+    });
+}
+
+/// Saves the Finnhub stories not handled before and, except on the first run,
+/// queues them for scoring. Ones the feeds already had are not queued again.
+fn queue_finnhub(
+    items: Vec<NewsItem>,
+    seen: &mut SeenStore,
+    store: &mut NewsStore,
+    seeding: bool,
+    logger: &Logger,
+) -> Result<(), Box<dyn Error>> {
+    let fresh: Vec<NewsItem> = items
+        .into_iter()
+        .filter(|item| !seen.contains(item.id))
+        .collect();
+    store.save_items(&fresh, !seeding, Utc::now().timestamp())?;
+    for item in &fresh {
+        seen.insert(item.id);
+    }
+    if seeding {
+        logger.log(&format!(
+            "First run: recorded {} existing stories without sending. New stories alert from now on.",
+            fresh.len()
+        ));
+    }
+    seen.save()?;
+    Ok(())
+}
+
+/// Scores every waiting story, from Finnhub and the feeds alike, and sends
+/// the important ones.
+fn score_pending(
+    store: &mut NewsStore,
+    sender: &OpenClawSender,
+    config: &AlertsConfig,
+    alerted: &mut VecDeque<String>,
+    logger: &Logger,
+) {
+    let mut checked = 0usize;
+    let mut sent = 0usize;
+    loop {
+        let article = match store.next_pending() {
+            Ok(Some(article)) => article,
+            Ok(None) => break,
+            Err(err) => {
+                logger.log(&format!("could not read new stories: {err}"));
+                break;
+            }
+        };
+        let item = &article.item;
+        let too_old = item.age_seconds(Utc::now().timestamp()) > config.max_age_seconds;
+        if !article.first_run && (too_old || is_filler(&item.headline)) {
             continue;
         }
-        if seeding {
-            for item in &fresh {
-                seen.insert(item.id);
-            }
-            logger.log(&format!(
-                "First run: recorded {} existing stories without sending. New stories alert from now on.",
-                fresh.len()
-            ));
-            seeding = false;
-        } else {
-            let mut checked = 0usize;
-            let mut sent = 0usize;
-            for item in fresh {
-                // Mark first, so a crash or uncertain send never repeats it.
-                seen.insert(item.id);
-                if let Err(err) = seen.save() {
-                    logger.log(&format!("could not save seen ids: {err}"));
-                }
-                if item.age_seconds(now) > config.max_age_seconds || is_filler(&item.headline) {
-                    continue;
-                }
-                if alerted
-                    .iter()
-                    .any(|headline| same_headline(headline, &item.headline))
-                {
-                    logger.log(&format!("already alerted: {}", item.headline));
-                    continue;
-                }
-                checked += 1;
-                let rating = match significance::rate(item) {
-                    Ok(rating) => rating,
-                    Err(err) => {
-                        logger.log(&format!("scoring failed for '{}': {err}", item.headline));
-                        continue;
-                    }
-                };
-                // Every score is logged, to help choose the threshold.
-                logger.log(&format!(
-                    "{}/10{} {} ({})",
-                    rating.score,
-                    if rating.commentary { " commentary" } else { "" },
-                    item.headline,
-                    rating.reason
-                ));
-                if rating.commentary || rating.score < config.min_score {
-                    continue;
-                }
-                // An alert without tags is still worth sending.
-                let tags = significance::tag(item, &config.watchlist).unwrap_or_else(|err| {
-                    logger.log(&format!("  tagging failed: {err}"));
-                    Tags::default()
-                });
-                alerted.push_back(item.headline.clone());
-                if alerted.len() > RECENT_ALERTS {
-                    alerted.pop_front();
-                }
-                match sender.send(&format_alert(item, &rating, &tags)) {
-                    SendOutcome::Sent { .. } => {
-                        sent += 1;
-                        logger.log("  sent to WhatsApp");
-                    }
-                    SendOutcome::Failed { attempted, detail } => logger.log(&format!(
-                        "  send failed ({}): {}",
-                        if attempted {
-                            "CLI ran, not retried; check the group"
-                        } else {
-                            "CLI did not start"
-                        },
-                        detail.replace('\n', " | ")
-                    )),
-                }
-                thread::sleep(SEND_SPACING);
-            }
-            logger.log(&format!("Checked {checked} new stories, sent {sent}."));
+        if alerted
+            .iter()
+            .any(|headline| same_headline(headline, &item.headline))
+        {
+            logger.log(&format!("already alerted: {}", item.headline));
+            continue;
         }
-        if let Err(err) = seen.save() {
-            logger.log(&format!("could not save seen ids: {err}"));
+        checked += 1;
+        let rating = match significance::rate(item) {
+            Ok(rating) => rating,
+            Err(err) => {
+                logger.log(&format!("scoring failed for '{}': {err}", item.headline));
+                continue;
+            }
+        };
+        // Every score is logged, to help choose the threshold.
+        logger.log(&format!(
+            "{}/10{} {} ({})",
+            rating.score,
+            if rating.commentary { " commentary" } else { "" },
+            item.headline,
+            rating.reason
+        ));
+        if rating.commentary || rating.score < config.min_score {
+            continue;
         }
-        thread::sleep(config.interval);
+        if article.first_run {
+            logger.log("  not sent: it was already out on the first run");
+            continue;
+        }
+        // An alert without tags is still worth sending.
+        let tags = significance::tag(item, &config.watchlist).unwrap_or_else(|err| {
+            logger.log(&format!("  tagging failed: {err}"));
+            Tags::default()
+        });
+        alerted.push_back(item.headline.clone());
+        if alerted.len() > RECENT_ALERTS {
+            alerted.pop_front();
+        }
+        match sender.send(&format_alert(item, &rating, &tags)) {
+            SendOutcome::Sent { .. } => {
+                sent += 1;
+                logger.log("  sent to WhatsApp");
+            }
+            SendOutcome::Failed { attempted, detail } => logger.log(&format!(
+                "  send failed ({}): {}",
+                if attempted {
+                    "CLI ran, not retried; check the group"
+                } else {
+                    "CLI did not start"
+                },
+                detail.replace('\n', " | ")
+            )),
+        }
+        thread::sleep(SEND_SPACING);
+    }
+    if checked > 0 {
+        logger.log(&format!("Checked {checked} new stories, sent {sent}."));
     }
 }
 
