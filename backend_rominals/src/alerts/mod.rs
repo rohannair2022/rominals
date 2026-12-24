@@ -1,10 +1,13 @@
 //! Alert mode: watches Finnhub news and the RSS feeds, scores each story's impact on the AI
 //! cycle, and sends the high scorers, tagged with the companies and sectors
-//! they can affect, to a WhatsApp group through OpenClaw. Runs without the dashboard; the local
-//! model server it uses starts with it and stops when it exits.
+//! they can affect, to a WhatsApp group through OpenClaw.
+//!
+//! It runs in the background of the dashboard, or on its own with the
+//! `alerts` command. The local model server it uses stops with the program.
 
-mod significance;
+pub(crate) mod significance;
 
+use crate::api::edgar::is_any_company;
 use crate::api::feeds::{self, FeedConfig};
 use crate::api::finnhub::FinnhubClient;
 use crate::api::google_news::{is_filler, same_headline};
@@ -33,6 +36,10 @@ const SEEN_CAPACITY: usize = 5000;
 /// Sent headlines remembered, so other publishers' versions are skipped.
 const RECENT_ALERTS: usize = 50;
 const SEND_SPACING: Duration = Duration::from_secs(2);
+/// In the dashboard: how often to look for stories its feed thread has saved,
+/// and how long to wait when WhatsApp or the model isn't ready.
+const BACKGROUND_CHECK: Duration = Duration::from_secs(20);
+const RETRY: Duration = Duration::from_secs(60);
 
 struct AlertsConfig {
     watchlist: Vec<String>,
@@ -44,7 +51,7 @@ struct AlertsConfig {
     state_dir: PathBuf,
 }
 
-fn parse_watchlist(raw: &str) -> Vec<String> {
+pub(crate) fn parse_watchlist(raw: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     raw.split([',', ' ', ';'])
         .filter_map(normalize_ticker)
@@ -136,12 +143,16 @@ impl SeenStore {
 #[derive(Clone)]
 struct Logger {
     path: PathBuf,
+    /// Also print each line. Off in the dashboard, which owns the screen.
+    print: bool,
 }
 
 impl Logger {
     fn log(&self, line: &str) {
         let stamped = format!("{} {line}", Local::now().format("%Y-%m-%d %H:%M:%S"));
-        println!("{stamped}");
+        if self.print {
+            println!("{stamped}");
+        }
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -179,6 +190,15 @@ fn format_alert(item: &NewsItem, rating: &Rating, tags: &Tags) -> String {
         text.push_str(&format!("\n{}", item.url));
     }
     text
+}
+
+/// For the watchlist in the dashboard, which owns the screen.
+pub fn log_to_file(line: &str) {
+    Logger {
+        path: state_dir().join("alerts.log"),
+        print: false,
+    }
+    .log(line);
 }
 
 /// Returns the stories, oldest first, and whether every feed answered.
@@ -237,10 +257,46 @@ pub fn run_alerts() -> Result<(), Box<dyn Error>> {
     let client = FinnhubClient::from_env()?;
     let logger = Logger {
         path: config.state_dir.join("alerts.log"),
+        print: true,
     };
 
+    log_start(&config, &sender, &logger);
+    if !config.include_market_news && config.watchlist.is_empty() {
+        return Err(std::io::Error::other(
+            "Nothing to watch: set ROMINALS_ALERTS_WATCHLIST or enable ROMINALS_ALERTS_MARKET_NEWS.",
+        )
+        .into());
+    }
+    sender.preflight()?;
+    ensure_llm_ready(|status| logger.log(status))?;
+    logger.log("Press Ctrl+C to stop. The model server stops with this program.");
+
+    // Sent to after every look at the feeds, so new stories don't wait for
+    // the next Finnhub check. Keeping `wake` here keeps the channel open.
+    let (wake, woken) = mpsc::channel();
+    if config.include_market_news {
+        watch_feeds(&logger, wake.clone());
+    }
+    // Dropping `_watchlist` would stop the watchlist.
+    let (_watchlist, woken_by) = mpsc::channel();
+    let watch_logger = logger.clone();
+    thread::spawn(move || {
+        let log_logger = watch_logger.clone();
+        let log = move |line: &str| log_logger.log(line);
+        let send = crate::watch::sending_enabled();
+        if let Err(err) = crate::watch::run(woken_by, send, log, |_| true) {
+            watch_logger.log(&format!("watchlist stopped: {err}"));
+        }
+    });
+    watch(&client, &sender, &config, &logger, |wait| {
+        let _ = woken.recv_timeout(wait);
+        true
+    })
+}
+
+fn log_start(config: &AlertsConfig, sender: &OpenClawSender, logger: &Logger) {
     logger.log(&format!(
-        "Rominals alert mode. Watching {}{}{} every {} min. Sending stories that score {}/10 or more via {} to {}{}.",
+        "Watching {}{}{} every {} min. Sending stories that score {}/10 or more via {} to {}{}.",
         if config.include_market_news {
             "market news"
         } else {
@@ -262,23 +318,74 @@ pub fn run_alerts() -> Result<(), Box<dyn Error>> {
         sender.target(),
         if sender.dry_run() { " (dry run)" } else { "" },
     ));
-    if !config.include_market_news && config.watchlist.is_empty() {
-        return Err(std::io::Error::other(
-            "Nothing to watch: set ROMINALS_ALERTS_WATCHLIST or enable ROMINALS_ALERTS_MARKET_NEWS.",
-        )
-        .into());
-    }
-    sender.preflight()?;
-    ensure_llm_ready(|status| logger.log(status))?;
-    logger.log("Press Ctrl+C to stop. The model server stops with this program.");
+}
 
-    let mut store = NewsStore::open_default()?;
-    // Sent to after every look at the feeds, so new stories don't wait for
-    // the next Finnhub check. Keeping `wake` here keeps the channel open.
-    let (wake, woken) = mpsc::channel();
-    if config.include_market_news {
-        watch_feeds(&logger, wake.clone());
+/// Whether the dashboard should send alerts: a WhatsApp group is set and
+/// ROMINALS_ALERTS doesn't turn them off.
+pub fn enabled_in_dashboard() -> bool {
+    let off = env_value("ROMINALS_ALERTS").is_some_and(|raw| {
+        matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    });
+    !off && env_value("ROMINALS_WHATSAPP_GROUP_JID").is_some()
+}
+
+/// Sends alerts for as long as the dashboard is open; give it a thread of its
+/// own. The dashboard polls the feeds and stops the model server, so this does
+/// neither. `on_status` gets `Ok` with the state or `Err` with the problem,
+/// and returns false once the dashboard is gone.
+pub fn run_in_background(on_status: impl Fn(Result<&str, String>) -> bool) {
+    let config = AlertsConfig::from_env();
+    let logger = Logger {
+        path: config.state_dir.join("alerts.log"),
+        print: false,
+    };
+    let mut reported = String::new();
+    loop {
+        let result = (|| -> Result<(), Box<dyn Error>> {
+            let sender = OpenClawSender::from_env()?;
+            let client = FinnhubClient::from_env()?;
+            sender.preflight()?;
+            ensure_llm_ready(|_| {})?;
+            log_start(&config, &sender, &logger);
+            reported.clear();
+            if !on_status(Ok(if sender.dry_run() { "dry run" } else { "on" })) {
+                return Ok(());
+            }
+            watch(&client, &sender, &config, &logger, |wait| {
+                thread::sleep(wait.min(BACKGROUND_CHECK));
+                on_status(Ok(if sender.dry_run() { "dry run" } else { "on" }))
+            })
+        })();
+        let Err(err) = result else {
+            return;
+        };
+        let err = err.to_string();
+        // Docker can be closed for hours; once in the log is enough.
+        if err != reported {
+            logger.log(&format!("alerts are waiting: {err}"));
+            reported = err.clone();
+        }
+        if !on_status(Err(err)) {
+            return;
+        }
+        thread::sleep(RETRY);
     }
+}
+
+/// Checks Finnhub every interval and scores whatever is waiting, until `wait`
+/// returns false. `wait` gets the time left to the next check and may return
+/// sooner.
+fn watch(
+    client: &FinnhubClient,
+    sender: &OpenClawSender,
+    config: &AlertsConfig,
+    logger: &Logger,
+    mut wait: impl FnMut(Duration) -> bool,
+) -> Result<(), Box<dyn Error>> {
+    let mut store = NewsStore::open_default()?;
     let (mut seen, existed) = SeenStore::load(config.state_dir.join("alerts-seen.json"));
     let mut seeding = !existed;
     let mut alerted: VecDeque<String> = VecDeque::new();
@@ -287,19 +394,21 @@ pub fn run_alerts() -> Result<(), Box<dyn Error>> {
     loop {
         if last_check.is_none_or(|check| check.elapsed() >= config.interval) {
             last_check = Some(Instant::now());
-            let (items, complete) = collect_news(&client, &config, &logger);
+            let (items, complete) = collect_news(client, config, logger);
             if seeding && !complete {
                 // Recording a partial list would alert on old stories next time.
                 logger.log("First run: could not read every feed, trying again at the next check.");
-            } else if let Err(err) = queue_finnhub(items, &mut seen, &mut store, seeding, &logger) {
+            } else if let Err(err) = queue_finnhub(items, &mut seen, &mut store, seeding, logger) {
                 logger.log(&format!("could not save Finnhub stories: {err}"));
             } else {
                 seeding = false;
             }
         }
-        score_pending(&mut store, &sender, &config, &mut alerted, &logger);
+        score_pending(&mut store, sender, config, &mut alerted, logger);
         let checked = last_check.map_or(Duration::ZERO, |check| check.elapsed());
-        let _ = woken.recv_timeout(config.interval.saturating_sub(checked));
+        if !wait(config.interval.saturating_sub(checked)) {
+            return Ok(());
+        }
     }
 }
 
@@ -383,6 +492,9 @@ fn score_pending(
             }
         };
         let item = &article.item;
+        if is_any_company(item) {
+            continue;
+        }
         let too_old = item.age_seconds(Utc::now().timestamp()) > config.max_age_seconds;
         if !article.first_run && (too_old || is_filler(&item.headline)) {
             continue;

@@ -1,7 +1,8 @@
 //! The price chart: candles drawn straight into the terminal grid.
 //!
-//! It only uses `│ █ ▀ ▄ ─ └`, which Consolas and other console fonts have.
+//! It only uses `│ █ ▀ ▄ ─ └ •`, which Consolas and other console fonts have.
 
+use super::indicators::Curve;
 use super::theme;
 use crate::api::yahoo::{Candle, CandleRange};
 use chrono::{DateTime, Datelike, Local, TimeZone};
@@ -119,6 +120,32 @@ fn merge(candles: &[Candle], period: Period) -> Vec<Candle> {
     merged
 }
 
+/// The finished candles that entry setups are looked for in, or `None` for
+/// ranges without them. The size is fixed, so that resizing the window can't
+/// change the result. The newest candle is still moving and is left out.
+pub(crate) fn finished(candles: &[Candle], range: CandleRange) -> Option<Vec<Candle>> {
+    let period = match range {
+        CandleRange::Day => Period::Minutes(2),
+        CandleRange::Year => Period::Day,
+        CandleRange::Week | CandleRange::Month | CandleRange::All => return None,
+    };
+    let mut merged = merge(candles, period);
+    merged.pop();
+    Some(merged)
+}
+
+/// Candles of a fixed size to look for sudden moves in, or `None` for ranges
+/// without news notes.
+pub(crate) fn for_notes(candles: &[Candle], range: CandleRange) -> Option<Vec<Candle>> {
+    let period = match range {
+        CandleRange::Day => Period::Minutes(5),
+        CandleRange::Week => Period::Minutes(30),
+        CandleRange::Month | CandleRange::Year => Period::Day,
+        CandleRange::All => return None,
+    };
+    Some(merge(candles, period))
+}
+
 /// Width of the price labels and the axis line beside them.
 fn axis_width(candles: &[Candle]) -> u16 {
     let widest = candles
@@ -163,8 +190,15 @@ impl Scale {
     }
 }
 
+/// A numbered mark above or below the candle where a move began.
+pub(super) struct Mark {
+    pub(super) timestamp: i64,
+    pub(super) number: usize,
+    pub(super) up: bool,
+}
+
 /// Draws grouped candles with their axes. `previous_close` becomes a dashed
-/// line when it is in view.
+/// line when it is in view. `curves` have one value per candle.
 pub(super) fn draw(
     frame: &mut Frame,
     area: Rect,
@@ -172,6 +206,7 @@ pub(super) fn draw(
     range: CandleRange,
     (low, high): (f64, f64),
     previous_close: Option<f64>,
+    (curves, marks): (&[Curve], &[Mark]),
 ) {
     let axis = axis_width(candles);
     if candles.is_empty() || area.width < axis + 2 || area.height < 4 {
@@ -216,6 +251,19 @@ pub(super) fn draw(
     for (index, candle) in candles.iter().enumerate() {
         draw_candle(buffer, plot, &scale, candle, center(index), body_width);
     }
+    for curve in curves {
+        draw_curve(buffer, plot, &scale, curve, center);
+    }
+    for mark in marks {
+        // The candle that the time falls in, whatever their size on screen.
+        let Some(index) = candles
+            .iter()
+            .rposition(|candle| candle.timestamp <= mark.timestamp)
+        else {
+            continue;
+        };
+        draw_mark(buffer, plot, &scale, &candles[index], center(index), mark);
+    }
 
     let last = candles.len() - 1;
     let mut next_free = area.x;
@@ -230,6 +278,25 @@ pub(super) fn draw(
             next_free = x + width + 1;
         }
     }
+}
+
+/// Above the candle for a rise and below it for a fall, moved further out if
+/// another mark is there already.
+fn draw_mark(buffer: &mut Buffer, plot: Rect, scale: &Scale, candle: &Candle, x: u16, mark: &Mark) {
+    let (color, first, step) = if mark.up {
+        (theme::UP, scale.step(candle.high) / 2, -1)
+    } else {
+        (theme::DOWN, scale.step(candle.low) / 2, 1)
+    };
+    let style = theme::block(color);
+    let (top, bottom) = (i32::from(plot.top()), i32::from(plot.bottom()) - 1);
+    let mut y = (i32::from(plot.y + first) + step).clamp(top, bottom);
+    while buffer[(x, y as u16)].bg == color && (top..=bottom).contains(&(y + step)) {
+        y += step;
+    }
+    buffer[(x, y as u16)]
+        .set_symbol(&mark.number.to_string())
+        .set_style(style);
 }
 
 fn draw_axes(buffer: &mut Buffer, area: Rect, plot: Rect, scale: &Scale) {
@@ -259,6 +326,42 @@ fn draw_axes(buffer: &mut Buffer, area: Rect, plot: Rect, scale: &Scale) {
             width,
             theme::fg(theme::VALUE),
         );
+    }
+}
+
+/// Dots a line through the candles' centres. It passes behind them, so that
+/// their shapes stay readable.
+fn draw_curve(
+    buffer: &mut Buffer,
+    plot: Rect,
+    scale: &Scale,
+    curve: &Curve,
+    center: impl Fn(usize) -> u16,
+) {
+    let mut dot = |x: u16, price: f64| {
+        if !(scale.low..=scale.high).contains(&price) {
+            return;
+        }
+        let cell = &mut buffer[(x, plot.y + scale.step(price) / 2)];
+        if matches!(cell.symbol(), " " | "─") {
+            cell.set_symbol("•").set_style(theme::fg(curve.color));
+        }
+    };
+    let mut previous: Option<(u16, f64)> = None;
+    for (index, value) in curve.values.iter().enumerate() {
+        let Some(price) = *value else {
+            previous = None;
+            continue;
+        };
+        let x = center(index);
+        if let Some((from_x, from_price)) = previous {
+            for between in from_x + 1..x {
+                let part = f64::from(between - from_x) / f64::from(x - from_x);
+                dot(between, from_price + (price - from_price) * part);
+            }
+        }
+        dot(x, price);
+        previous = Some((x, price));
     }
 }
 
@@ -380,6 +483,7 @@ mod tests {
                     CandleRange::Day,
                     (0.0, 10.0),
                     Some(5.0),
+                    (&[], &[]),
                 );
             })
             .unwrap();
@@ -397,5 +501,47 @@ mod tests {
         assert!(count("─", theme::AMBER) > 0);
         let text = terminal.backend().to_string();
         assert!(text.contains("10.00") && text.contains("0.00"));
+    }
+    #[test]
+    fn curves_pass_behind_candles_and_skip_missing_values() {
+        let candles: Vec<Candle> = (0..4)
+            .map(|index| candle(index * 60, 4.0, 6.0, 3.0, 5.0))
+            .collect();
+        let curve = Curve {
+            name: "TEST".to_string(),
+            color: theme::CYAN,
+            // Missing, behind the candles, then outside the chart.
+            values: vec![None, Some(4.5), Some(4.5), Some(99.0)],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        let mut render = |curves: &[Curve]| {
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    let range = CandleRange::Day;
+                    draw(
+                        frame,
+                        area,
+                        &candles,
+                        range,
+                        (0.0, 10.0),
+                        None,
+                        (curves, &[]),
+                    );
+                })
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let (without, with) = (render(&[]), render(&[curve]));
+        let mut dots = 0;
+        for (before, after) in without.content().iter().zip(with.content()) {
+            if after.symbol() == "•" {
+                assert_eq!((before.symbol(), after.fg), (" ", theme::CYAN));
+                dots += 1;
+            } else {
+                assert_eq!(before, after);
+            }
+        }
+        assert!(dots > 0);
     }
 }

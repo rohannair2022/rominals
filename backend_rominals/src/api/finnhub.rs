@@ -1,3 +1,4 @@
+use super::news::without_blocked;
 use crate::env::parse_env_bool;
 use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::Value;
@@ -97,6 +98,7 @@ impl FinnhubClient {
     pub fn news(&self, category: &str) -> Result<Value, Box<dyn Error>> {
         let category = non_empty_param("category", category)?;
         self.get_json("news", vec![("category", category)])
+            .map(without_blocked)
     }
 
     pub fn company_news(
@@ -106,6 +108,7 @@ impl FinnhubClient {
         to: &str,
     ) -> Result<Value, Box<dyn Error>> {
         self.get_json("company-news", symbol_with_date_params(symbol, from, to)?)
+            .map(without_blocked)
     }
 
     pub fn peers(&self, symbol: &str) -> Result<Value, Box<dyn Error>> {

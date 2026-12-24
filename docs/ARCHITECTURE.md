@@ -11,40 +11,45 @@ This project is a **Rust terminal application** (`backend_rominals`) that combin
 `main.rs` starts one of three modes: the dashboard (default), `ask` or `alerts`.
 Most of this page is about the dashboard; the other two are [below](#ask-and-alerts-modes).
 
-It also includes **Python helper scripts** in `backend_rominals/scripts/` for MLX streaming and URL-read experiments.
-
 ## Repository layout
 
 ```text
 rominals/
 ├── backend_rominals/
-│   ├── src/
-│   │   ├── main.rs                # CLI arg parsing, picks the mode
-│   │   ├── ask.rs                 # ask mode: terminal chat
-│   │   ├── env.rs                 # reads settings from environment variables
-│   │   ├── alerts/
-│   │   │   ├── mod.rs             # alerts mode: poll, dedupe, send, log
-│   │   │   └── significance.rs    # story scoring and tagging
-│   │   ├── tui/
-│   │   │   ├── mod.rs             # app loop, event handling, threading, orchestration
-│   │   │   ├── state.rs           # central App state model
-│   │   │   ├── controls.rs        # keyboard controls and ticker normalization
-│   │   │   ├── candles.rs         # candle chart
-│   │   │   ├── datasets.rs        # Finnhub JSON to readable tables
-│   │   │   ├── theme.rs           # colours
-│   │   │   └── view.rs            # ratatui rendering
-│   │   └── api/
-│   │       ├── yahoo.rs           # Yahoo fetch + candle parsing + analysis context
-│   │       ├── finnhub.rs         # Finnhub client + 12 datasets + scoped context
-│   │       ├── news.rs            # typed news items, from Finnhub and the feeds
-│   │       ├── feeds.rs           # RSS/Atom polling and parsing, check-feeds
-│   │       ├── news_store.rs      # SQLite: saved stories, repeats, feed schedule
-│   │       ├── google_news.rs     # topic searches, filters, screening, live watch
-│   │       ├── openclaw.rs        # WhatsApp sends through the OpenClaw CLI
-│   │       └── mlx.rs             # model server lifecycle (all backends) + workers
-│   └── scripts/
-│       ├── mlx_stream_test.py     # direct token streaming test
-│       └── mlx_link_read_test.py  # URL reading behavior check
+│   └── src/
+│       ├── main.rs                # CLI arg parsing, picks the mode
+│       ├── ask.rs                 # ask mode: terminal chat
+│       ├── env.rs                 # reads settings from environment variables
+│       ├── alerts/
+│       │   ├── mod.rs             # alerts: poll, dedupe, send, log
+│       │   └── significance.rs    # story scoring and tagging
+│       ├── watch/
+│       │   ├── mod.rs             # watchlist: list file, quote polling, sending moves
+│       │   ├── moves.rs           # what counts as a massive move
+│       │   ├── cause.rs           # finds the news behind a move
+│       │   ├── funds.rs           # leveraged funds, and holdings behind a fund's move
+│       │   ├── notes.rs           # news notes for the price chart
+│       │   └── store.rs           # moves already reported, in news.db
+│       ├── tui/
+│       │   ├── mod.rs             # app loop, event handling, threading, orchestration
+│       │   ├── state.rs           # central App state model
+│       │   ├── controls.rs        # keyboard controls and ticker normalization
+│       │   ├── candles.rs         # candle chart
+│       │   ├── indicators.rs      # EMA, Bollinger, RSI, MACD, entry setups
+│       │   ├── datasets.rs        # Finnhub JSON to readable tables
+│       │   ├── theme.rs           # colours
+│       │   ├── watchlist.rs       # watchlist tab and panel
+│       │   └── view.rs            # ratatui rendering
+│       └── api/
+│           ├── yahoo.rs           # Yahoo fetch + candle parsing + analysis context
+│           ├── finnhub.rs         # Finnhub client + 12 datasets + scoped context
+│           ├── news.rs            # typed news items, from Finnhub and the feeds
+│           ├── feeds.rs           # RSS/Atom polling and parsing, check-feeds
+│           ├── edgar.rs           # SEC filings of the AI companies
+│           ├── news_store.rs      # SQLite: saved stories, repeats, feed schedule
+│           ├── google_news.rs     # topic searches, filters, screening, live watch
+│           ├── openclaw.rs        # WhatsApp sends through the OpenClaw CLI
+│           └── mlx.rs             # model server lifecycle (all backends) + workers
 ├── feeds.txt                      # RSS and Atom feed list
 ├── scripts/                       # Windows setup and themed launcher
 └── docs/
@@ -128,7 +133,6 @@ sequenceDiagram
     participant MS as Model server
 
     UI->>AT: spawn analysis request (request_id)
-    AT-->>UI: Status("Fetching Yahoo snapshot + Finnhub datasets...")
 
     par Yahoo, Finnhub and Google News topics in parallel
         AT->>GN: spawn topic searches
@@ -165,7 +169,7 @@ sequenceDiagram
 - `App` in `tui/state.rs` is the single UI state store (ticker, quote, candles, Finnhub datasets, statuses, errors, live 10s points).
 - `analysis_request_id` prevents stale/background thread events from older requests from mutating current UI state.
 - `LATEST_REQUEST` holds the newest request id; news watchers for older tickers see it and stop.
-- The regular 2-second Yahoo refresh runs on the main thread, so a slow response can briefly delay input.
+- The regular 2-second Yahoo refresh runs on a thread of its own, one at a time. An answer for a stock or range that is no longer on screen is dropped.
 - A server Rominals starts is stopped on exit. On Windows a job object also stops it if the process is killed. A server that was already running is left alone.
 - Yahoo live stream points are pruned to a rolling 10-second window.
 - The macro and micro workers share one model server. With llama.cpp, `ROMINALS_LLAMA_INSTANCES=2` gives each its own (ports 8080 and 8081).
@@ -173,7 +177,7 @@ sequenceDiagram
 
 ## Current UI surface vs internal pipeline
 
-- Visible tabs are **Market** (Yahoo + Finnhub side by side) and **AI Summary**; `Ctrl+T` switches between them.
+- Visible tabs are **Market** (Yahoo + Finnhub side by side), **Watchlist** (`Ctrl+L`) and **AI Summary** (`Ctrl+T`).
 - The AI Summary tab shows the condensed macro + micro summary. On terminals at least 110 columns wide, the macro and micro worker outputs sit beside it.
 - `tui/theme.rs` holds every colour; `tui/datasets.rs` turns Finnhub JSON into tables.
 
@@ -186,9 +190,19 @@ the new stories in one transaction.
 - **Dashboard:** the feed thread sends saved and new stories to the TUI as `FeedNews` events. `App` keeps them apart from the ticker's data and merges them into Market News.
 - **Alerts:** Finnhub's stories are saved in the same table, and `score_pending` takes every waiting story from there, whichever source it came from.
 
+## Watchlist and chart notes
+
+`watch::run` polls the watchlist's quotes, and `moves.rs` compares them with
+the limits. A new move is claimed in `news.db`, so only one copy of Rominals
+reports it, and handed to a second thread that finds its cause and sends it.
+`notes::run` does the same search for the moves on the chart on screen. Both
+use `cause.rs`: stories from the time of the move, each judged by the model.
+
 ## Ask and alerts modes
 
-Both run without the dashboard and use the same model server code in `api/mlx.rs`.
+Both use the same model server code in `api/mlx.rs`. Alerts also run on a thread
+of the dashboard (`alerts::run_in_background`), which leaves polling the feeds
+and stopping the model server to it.
 
 - **Ask** (`ask.rs`) reads questions from the terminal and streams answers. Focusing a ticker adds its Yahoo quote and recent Finnhub headlines to the context. It keeps the last six question and answer pairs.
 - **Alerts** (`alerts/`) polls Finnhub and the RSS feeds every five minutes by default. New stories go through `significance.rs`, which has the model score them from 0 to 10. Those at or above the threshold are tagged with companies and sectors and sent by `api/openclaw.rs`. Handled story ids are saved, so a restart doesn't send them again.

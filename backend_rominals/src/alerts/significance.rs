@@ -78,6 +78,12 @@ const COMPANIES: [(&str, &str); 39] = [
     ("GEV", "GE Vernova"),
 ];
 
+/// Short name of an AI company by ticker.
+pub fn ai_company(ticker: &str) -> Option<&'static str> {
+    let (_, names) = COMPANIES.iter().find(|(tag, _)| *tag == ticker)?;
+    names.split(", ").next()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rating {
     /// 0 to 10.

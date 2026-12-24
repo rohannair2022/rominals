@@ -4,8 +4,10 @@
 //! Each site is asked for one feed at a time, and a 403 or 429 pauses all of
 //! that site's feeds.
 
+use super::edgar;
+use super::finance::is_finance;
 use super::google_news;
-use super::news::NewsItem;
+use super::news::{NewsItem, is_blocked};
 use super::news_store::{DueFeed, FeedBatch, NewsStore, state_dir};
 use crate::env::env_value;
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
@@ -16,7 +18,7 @@ use std::error::Error;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
@@ -26,8 +28,17 @@ const MIN_INTERVAL_SECONDS: u64 = 60;
 /// How often to look for feeds that are due and for articles that another
 /// copy of Rominals has saved.
 const LONGEST_TICK: Duration = Duration::from_secs(30);
+/// How long a claimed feed is held while it is fetched. If Rominals is closed
+/// before the round is over, the feed is due again after this, rather than
+/// after a whole interval.
+const CLAIM_HOLD: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT: usize = 8;
 const FEED_TIMEOUT: Duration = Duration::from_secs(20);
+/// A site with many feeds gets this long per round, so that a slow one can't
+/// hold up the news from the others. The rest wait for the next round.
+const SITE_TIME: Duration = Duration::from_secs(40);
+/// Between two requests to one site. The SEC allows ten a second.
+const SITE_PAUSE: Duration = Duration::from_millis(120);
 const MAX_SUMMARY_CHARS: usize = 500;
 /// A story dated further ahead than this has a wrong date.
 const MAX_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
@@ -100,7 +111,8 @@ fn feeds_file() -> io::Result<PathBuf> {
 }
 
 /// One URL per line, `#` for comments. A watchlist replaces the tickers in
-/// the Yahoo Finance feed.
+/// the Yahoo Finance feed, and `{AI}` stands for each AI company's SEC
+/// number.
 fn parse_feed_list(text: &str, watchlist: &[String]) -> Vec<String> {
     let mut feeds: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -122,8 +134,10 @@ fn parse_feed_list(text: &str, watchlist: &[String]) -> Vec<String> {
                 .collect();
             url = format!("{base}?{}", pairs.join("&"));
         }
-        if !feeds.contains(&url) {
-            feeds.push(url);
+        for url in edgar::expand(&url) {
+            if !feeds.contains(&url) {
+                feeds.push(url);
+            }
         }
     }
     feeds
@@ -142,10 +156,12 @@ fn host(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Reads RSS or Atom into news items. Entries without a headline or a link
+/// Reads RSS, Atom or the SEC's filing lists into news items. Entries without a headline or a link
 /// are skipped; a missing or impossible date becomes 0.
 pub fn parse_feed(feed_url: &str, body: &[u8], now: i64) -> Result<Vec<NewsItem>, String> {
-    let mut items: Vec<NewsItem> = if host(feed_url) == "news.google.com" {
+    let mut items: Vec<NewsItem> = if edgar::is_filing_list(feed_url) {
+        edgar::parse_filings(body, now)?
+    } else if host(feed_url) == "news.google.com" {
         // Google puts the real publisher in a tag of its own.
         let text = String::from_utf8_lossy(body);
         if !text.contains("<rss") {
@@ -194,7 +210,11 @@ pub fn parse_feed(feed_url: &str, body: &[u8], now: i64) -> Result<Vec<NewsItem>
             })
             .collect()
     };
-    items.retain(|item| !item.headline.is_empty() && item.url.starts_with("http"));
+    items.retain(|item| {
+        !item.headline.is_empty()
+            && item.url.starts_with("http")
+            && !is_blocked(&item.source, &item.url)
+    });
     for item in &mut items {
         if item.datetime < 0 || item.datetime > now + MAX_CLOCK_SKEW_SECONDS {
             item.datetime = 0;
@@ -205,7 +225,7 @@ pub fn parse_feed(feed_url: &str, body: &[u8], now: i64) -> Result<Vec<NewsItem>
     Ok(items)
 }
 
-/// Investing.com writes `2026-12-23 16:05:01`, in UTC but without saying so,
+/// Some feeds write `2026-12-23 16:05:01`, in UTC but without saying so,
 /// which the parser would drop. This adds the zone.
 fn zoned_dates(body: &[u8]) -> Cow<'_, [u8]> {
     const TAG: &str = "<pubDate>";
@@ -234,20 +254,15 @@ fn zoned_dates(body: &[u8]) -> Cow<'_, [u8]> {
 
 /// Short publisher name for the news panel.
 fn source_name(host: &str, title: Option<&str>) -> String {
-    const NAMES: [(&str, &str); 20] = [
+    const NAMES: [(&str, &str); 15] = [
         ("finance.yahoo.com", "Yahoo Finance"),
         ("cnbc.com", "CNBC"),
-        ("marketwatch.com", "MarketWatch"),
-        ("seekingalpha.com", "Seeking Alpha"),
-        ("investing.com", "Investing.com"),
         ("ft.com", "Financial Times"),
         ("financialpost.com", "Financial Post"),
-        ("fool.ca", "Motley Fool Canada"),
         ("bloomberg.com", "Bloomberg"),
         ("nytimes.com", "New York Times"),
         ("theguardian.com", "The Guardian"),
         ("fortune.com", "Fortune"),
-        ("oilprice.com", "OilPrice"),
         ("coindesk.com", "CoinDesk"),
         ("federalreserve.gov", "Federal Reserve"),
         ("ecb.europa.eu", "ECB"),
@@ -407,9 +422,9 @@ fn retry_after(headers: &HeaderMap) -> Option<i64> {
 type Outcome = (String, Result<FeedBatch, FeedError>);
 
 /// Fetches every feed: up to eight sites at once, and one feed at a time from
-/// each site. With `stop_when_refused`, a refusal ends that site's turn, and
-/// the feeds not asked are missing from the result.
-async fn fetch_all(client: &Client, feeds: Vec<DueFeed>, stop_when_refused: bool) -> Vec<Outcome> {
+/// each site. With `stop_early`, a refusal or running out of time ends that
+/// site's turn, and the feeds not asked are missing from the result.
+async fn fetch_all(client: &Client, feeds: Vec<DueFeed>, stop_early: bool) -> Vec<Outcome> {
     let mut sites: Vec<(String, Vec<DueFeed>)> = Vec::new();
     for feed in feeds {
         let host = host(&feed.url);
@@ -425,14 +440,16 @@ async fn fetch_all(client: &Client, feeds: Vec<DueFeed>, stop_when_refused: bool
         let slots = Arc::clone(&slots);
         tasks.spawn(async move {
             let mut outcomes: Vec<Outcome> = Vec::new();
+            let started = Instant::now();
             for feed in feeds {
                 let _slot = slots.acquire().await;
                 let result = fetch(&client, &feed).await;
                 let refused = matches!(result, Err(FeedError::Refused { .. }));
                 outcomes.push((feed.url, result));
-                if refused && stop_when_refused {
+                if stop_early && (refused || started.elapsed() > SITE_TIME) {
                     break;
                 }
+                tokio::time::sleep(SITE_PAUSE).await;
             }
             outcomes
         });
@@ -460,7 +477,8 @@ async fn poll_once(
     store: &mut NewsStore,
     warn: &impl Fn(&str),
 ) -> rusqlite::Result<Round> {
-    let due = store.claim_due(&config.feeds, config.interval, Utc::now().timestamp())?;
+    let started = Utc::now().timestamp();
+    let due = store.claim_due(&config.feeds, CLAIM_HOLD, started)?;
     if due.is_empty() {
         return Ok(Round::default());
     }
@@ -468,10 +486,17 @@ async fn poll_once(
         asked: due.len(),
         ..Round::default()
     };
+    let asked: Vec<String> = due.iter().map(|feed| feed.url.clone()).collect();
+    let outcomes = fetch_all(client, due, true).await;
+    // Before the refusals below, which set later times.
+    store.set_next_poll(&asked, started + config.interval.as_secs() as i64)?;
     let mut batches = Vec::new();
-    for (url, result) in fetch_all(client, due, true).await {
+    for (url, result) in outcomes {
         match result {
-            Ok(batch) => batches.push(batch),
+            Ok(mut batch) => {
+                batch.items.retain(is_finance);
+                batches.push(batch);
+            }
             Err(err) => {
                 round.failed += 1;
                 warn(&format!("warning: feed {url}: {err}"));
@@ -736,8 +761,22 @@ mod tests {
         assert_eq!((round.asked, round.failed, round.new), (3, 2, 5));
         assert_eq!(warnings.len(), 2);
         assert!(warnings.iter().any(|line| line.contains(&broken)));
-        // Not due again yet.
+        // Not due again yet, not even the ones that failed.
         assert_eq!(poll(&config, &mut store).0, Round::default());
+        let later = Utc::now().timestamp() + 120;
+        let due = store.claim_due(&config.feeds, CLAIM_HOLD, later).unwrap();
+        assert!(due.is_empty());
+    }
+
+    #[test]
+    fn a_round_cut_short_is_retried_after_a_minute() {
+        let (site, _) = serve("200 OK", RSS);
+        let config = config(vec![site]);
+        let mut store = NewsStore::open(Path::new(":memory:")).unwrap();
+        // Rominals closed 61 seconds ago, after claiming but before saving.
+        let closed = Utc::now().timestamp() - 61;
+        store.claim_due(&config.feeds, CLAIM_HOLD, closed).unwrap();
+        assert_eq!(poll(&config, &mut store).0.new, 5);
     }
 
     #[test]

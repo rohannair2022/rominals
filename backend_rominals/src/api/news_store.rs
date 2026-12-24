@@ -4,7 +4,9 @@
 //! The dashboard and alerts mode can run together. They share this file: each
 //! feed is claimed by whichever asks first, and both read new articles here.
 
-use super::news::NewsItem;
+use super::edgar::is_any_company;
+use super::finance::is_finance;
+use super::news::{NewsItem, is_blocked};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -126,15 +128,16 @@ impl NewsStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
     }
 
-    /// The feeds whose turn it is. Their next turn is set right away, so
-    /// another copy of Rominals doesn't fetch them as well.
+    /// The feeds whose turn it is. They are held for `hold`, so another copy
+    /// of Rominals doesn't fetch them as well. `set_next_poll` ends the hold;
+    /// if this copy is closed first, they are simply due again after it.
     pub fn claim_due(
         &mut self,
         feeds: &[String],
-        interval: Duration,
+        hold: Duration,
         now: i64,
     ) -> rusqlite::Result<Vec<DueFeed>> {
-        let next = now + interval.as_secs() as i64;
+        let next = now + hold.as_secs() as i64;
         let tx = self.write()?;
         let mut due = Vec::new();
         for url in feeds {
@@ -157,6 +160,18 @@ impl NewsStore {
         }
         tx.commit()?;
         Ok(due)
+    }
+
+    /// Sets when these feeds are next due, once they have been asked.
+    pub fn set_next_poll(&mut self, feeds: &[String], next: i64) -> rusqlite::Result<()> {
+        let tx = self.write()?;
+        for url in feeds {
+            tx.execute(
+                "UPDATE feeds SET next_poll_at = ?2 WHERE url = ?1",
+                params![url, next],
+            )?;
+        }
+        tx.commit()
     }
 
     /// Records a 403 or 429 for these feeds of one site and returns how many
@@ -290,7 +305,7 @@ impl NewsStore {
     /// The newest articles from the feeds, newest first.
     pub fn latest(&self, limit: i64) -> rusqlite::Result<Vec<NewsItem>> {
         self.feed_items(
-            "id > ?1 ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT ?2",
+            "id > ?1 ORDER BY COALESCE(published_at, first_seen_at) DESC",
             0,
             limit,
         )
@@ -298,15 +313,33 @@ impl NewsStore {
 
     /// Feed articles saved after the one with this id.
     pub fn since(&self, id: i64, limit: i64) -> rusqlite::Result<Vec<NewsItem>> {
-        self.feed_items("id > ?1 ORDER BY id DESC LIMIT ?2", id, limit)
+        self.feed_items("id > ?1 ORDER BY id DESC", id, limit)
     }
 
+    /// Leaves out stories saved before their site or subject was filtered out.
     fn feed_items(&self, rest: &str, id: i64, limit: i64) -> rusqlite::Result<Vec<NewsItem>> {
         self.db
             .prepare(&format!(
                 "SELECT {ITEM_COLUMNS} FROM articles WHERE feed_url <> '' AND {rest}"
             ))?
-            .query_map(params![id, limit], read_item)?
+            .query_map([id], read_item)?
+            .filter(|item| {
+                !item.as_ref().is_ok_and(|item| {
+                    is_blocked(&item.source, &item.url) || is_any_company(item) || !is_finance(item)
+                })
+            })
+            .take(limit.max(0) as usize)
+            .collect()
+    }
+
+    /// Every article from a stretch of time, whichever source it came from.
+    pub fn between(&self, from: i64, until: i64) -> rusqlite::Result<Vec<NewsItem>> {
+        self.db
+            .prepare(&format!(
+                "SELECT {ITEM_COLUMNS} FROM articles WHERE published_at IS NOT NULL
+                 AND COALESCE(published_at, first_seen_at) BETWEEN ?1 AND ?2"
+            ))?
+            .query_map([from, until], read_item)?
             .collect()
     }
 
@@ -711,6 +744,21 @@ mod tests {
             store.claim_due(&feeds, MINUTES, NOW + 300).unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn blocked_stories_already_saved_are_not_shown() {
+        let mut store = memory();
+        let blocked = NewsItem {
+            source: "Seeking Alpha".to_string(),
+            ..item("https://news.google.com/1", "Buy this stock", NOW)
+        };
+        let kept = item("https://a.com/1", "Fed holds rates", NOW - 60);
+        store.save_items(&[blocked, kept], false, NOW).unwrap();
+        for items in [store.latest(1).unwrap(), store.since(0, 1).unwrap()] {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].headline, "Fed holds rates");
+        }
     }
 
     #[test]

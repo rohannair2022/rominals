@@ -88,18 +88,6 @@ impl CandleRange {
         }
     }
 
-    pub fn from_index(index: usize) -> Self {
-        Self::ORDERED.get(index).copied().unwrap_or(Self::Day)
-    }
-
-    pub fn next(self) -> Self {
-        Self::from_index((self.index() + 1) % Self::ORDERED.len())
-    }
-
-    pub fn prev(self) -> Self {
-        Self::from_index((self.index() + Self::ORDERED.len() - 1) % Self::ORDERED.len())
-    }
-
     pub fn tab_label(self) -> &'static str {
         match self {
             Self::Day => "D",
@@ -163,7 +151,7 @@ fn safe_ratio(numerator: f64, denominator: f64) -> Option<f64> {
     }
 }
 
-fn percent_change(current: Option<f64>, baseline: Option<f64>) -> Option<f64> {
+pub fn percent_change(current: Option<f64>, baseline: Option<f64>) -> Option<f64> {
     let (current, baseline) = (current?, baseline?);
     safe_ratio(current - baseline, baseline).map(|value| value * 100.0)
 }

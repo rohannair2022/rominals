@@ -73,6 +73,12 @@ The first request after a start is slow while the Vulkan build compiles shaders.
 
 ## Alerts
 
+Alerts run in the background whenever the dashboard is open, once
+`ROMINALS_WHATSAPP_GROUP_JID` is set, and stop when it closes. The bottom line
+shows `ALERTS on`, or what they are waiting for, such as Docker; they try again
+every minute. `ROMINALS_ALERTS=off` turns this off. `cargo run --release --
+alerts` still runs them without the dashboard.
+
 | Score | Meaning |
 |---|---|
 | 9-10 | Changes the outlook for the whole AI trade |
@@ -100,6 +106,7 @@ news without sending anything:
 
 | Variable | Purpose |
 |---|---|
+| `ROMINALS_ALERTS` | `off` stops the dashboard from sending alerts in the background |
 | `ROMINALS_WHATSAPP_GROUP_JID` | Target group ID, ending in `@g.us` (an invite link is not the ID). Find it with `openclaw directory groups list --channel whatsapp --json` |
 | `ROMINALS_OPENCLAW_CONTAINER` | Docker container running the OpenClaw gateway, e.g. `leetcode-openclaw`. Leave unset for a native `openclaw` install |
 | `ROMINALS_OPENCLAW_BIN` | `openclaw` or `docker` executable; defaults to Docker Desktop's CLI when a container is set |
@@ -114,6 +121,65 @@ news without sending anything:
 Alerts need `ROMINALS_FINNHUB_API_KEY`, the OpenClaw gateway running with
 WhatsApp linked, and the linked account to be a member of the group.
 
+## Watchlist and move alerts
+
+Type a ticker and press `+` to follow it; `+` alone adds the stock on screen.
+`Ctrl+L` opens the list: `↑`/`↓` select, `Enter` opens a stock, `Delete`
+removes it. It holds up to 30 stocks and is saved in `watchlist.txt` in the
+state folder. Until you save one, it starts from `ROMINALS_ALERTS_WATCHLIST`.
+The Market tab shows the biggest movers beside the live chart.
+
+Quotes are checked every 30 seconds. These count as a massive move:
+
+| Signal | When |
+|---|---|
+| Day move | 5% from the last close, and again at 10%, 15% and so on |
+| Fast move | 3% within 15 minutes |
+| New 52-week high or low | Only on a day with a move of 2.5% or more |
+| RSI (2-minute candles) at 80 or above, or 20 or below | Only on a day with a move of 2.5% or more |
+
+`ROMINALS_MOVE_PERCENT` changes the 5%, and the others change with it. Each
+signal is reported once a day, and the smaller ones not within an hour of the
+stock's last report.
+
+A move beeps, shows a `Ctrl+L` button in the red bar and goes to the WhatsApp
+group, under the same conditions as other [alerts](#alerts). Stocks that moved
+together share one message. Moves found while the market is closed are shown but
+not sent. If Docker is closed, a move waits up to 30 minutes and is then
+dropped. The `alerts` command watches the same list.
+
+**The reason** comes from Finnhub, Google News and the saved feeds, from the
+last close up to now. The model scores each story by itself, and one is only
+used if it scores high and points the same way as the price. It is a likely
+reason, not a proven one. Without a good match it says so, and looks again
+every 10 minutes for two hours. The S&P 500 and Nasdaq are shown too, since
+they are often the reason.
+
+**Funds:** SOXL and TQQQ aim for three times their index's move, so their limits
+are three times as wide: 15% on the day and 9% in 15 minutes. Moves of SOXL,
+TQQQ, DRAM and CHPX are explained by whichever of their main holdings moved the
+same way, at least as much as the index, and by the news on the three biggest
+of those. Holdings change, so check the list at the top of
+`backend_rominals/src/watch/funds.rs` now and then. Other funds are treated
+like stocks.
+
+Quotes cover regular trading hours, so a jump after hours is reported at the
+next open.
+
+| Variable | Purpose |
+|---|---|
+| `ROMINALS_MOVE_PERCENT` | Day move that counts as massive, `1` to `50`, default `5` |
+| `ROMINALS_MOVE_ALERTS` | `off` keeps moves on screen but out of WhatsApp |
+
+### News on the chart
+
+Moves that stand out on the price chart get a number, and the likely reason is
+listed under the chart. A move has to be at least three times the usual candle,
+and 0.8% (day), 1.5% (week), 2.5% (month) or 4% (year). Up to five are looked
+into, and only those with a convincing story are marked. There are none on the
+`ALL` range, because the news does not go back that far. The notes need a
+window tall enough to fit them.
+
 ## RSS feeds
 
 `feeds.txt` in the repo root lists RSS and Atom feeds, one URL per line, with
@@ -121,6 +187,11 @@ WhatsApp linked, and the linked account to be a member of the group.
 and age, before and after a ticker is loaded. Alerts mode scores the new ones
 like Finnhub's. Only the headline, summary and link in the feed are used.
 
+- The `data.sec.gov` line brings the SEC filings of 35 companies in the AI trade
+  into Market News, from the last 90 days: 8-K, 10-K, 10-Q, 6-K, 20-F, share
+  offerings, mergers and stakes above 5%. Other companies' filings are not
+  shown. `{AI}` stands for each company; the list and the forms are at the top
+  of `backend_rominals/src/api/edgar.rs`.
 - Every feed is asked every 5 minutes, up to 8 sites at a time and one feed at
   a time per site. A failing feed is logged (`feeds.log`, or `alerts.log` in
   alerts mode) and the others carry on.
@@ -129,6 +200,15 @@ like Finnhub's. Only the headline, summary and link in the feed are used.
 - Stories are saved in `news.db` in the state folder, so a restart doesn't
   report them again. The dashboard and alerts share it, and each feed is
   fetched by only one of them.
+- If Rominals is closed in the middle of a check, the feeds it hadn't finished
+  are due again after about a minute.
+- Stories from blocked sites, such as Seeking Alpha, Investing.com, Motley Fool
+  and MarketWatch, are dropped, also when Google News or Finnhub
+  carries them. The list is at the top of `backend_rominals/src/api/news.rs`.
+- Only finance stories are kept from Fortune, Bloomberg, the New York Times, the
+  Guardian, CNBC and Google's business page. Films, sport, travel and the like
+  are dropped, going by the headline, summary and link. The word lists are in
+  `backend_rominals/src/api/finance.rs`. `check-feeds` counts every story.
 - Repeats are dropped by link, without `utm_*`, `.tsrc`, `tsrc`, `mod` and
   `oc`, and by near-identical headline within 24 hours.
 - The very first run saves everything but has the model score only the 20 newest
@@ -183,6 +263,35 @@ Rominals works without them: set `ROMINALS_GOOGLE_NEWS=off` to turn them off.
 | `Tab` / `Shift+Tab`, `←` / `→`, `[` / `]` | Next or previous section |
 | `1`-`9` | Jump to one of the first nine sections |
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
+| `Ctrl+E` | Chart indicators: EMA 9 and 21, Bollinger Bands (20, 2), or off. RSI (14) and MACD (12, 26, 9) are shown with both. All are worked out from the candles on screen |
 | `Ctrl+N` | Open new Market Movers stories |
+| `Ctrl+L` | Open or close the watchlist |
+| `+` | Add the typed ticker, or the stock on screen, to the watchlist |
+| `Delete` | Remove the selected stock, on the watchlist |
 | `↑` / `↓`, `PageUp` / `PageDown`, `Home` | Scroll |
 | `Esc`, `Ctrl+C` or `Ctrl+Q` | Quit |
+
+### TA verdict
+
+The line under the indicator values sums them up. `GOOD`: EMA 9 is above EMA 21,
+MACD is above its signal line and RSI is under 70. `BAD`: both are below and RSI
+is over 30. Anything else is `MIXED`. The day chart uses finished
+2-minute candles and the year chart daily ones, like entry setups; the other
+ranges use the candles on screen.
+
+It describes the chart and does not predict the next move. On a month of
+2-minute prices for 12 US tickers, `GOOD` was not followed by better half hours
+than `BAD`.
+
+### Entry setups
+
+A flashing `TA ENTRY SETUP` badge and one beep mean that MACD has just crossed
+above its signal line while EMA 9 is above EMA 21, the price is above EMA 9 and
+RSI is from 40 to 70. It uses finished 2-minute candles on the day chart (from
+about 70 minutes after the open) and daily candles on the year chart; the other
+ranges have none. It goes away after five candles, or sooner if the trend turns.
+A stock beeps at most once every 10 minutes.
+
+It is a prompt to look, not advice. On a month of prices for 12 US tickers
+it came up about twice a day per stock, and prices half an hour later were no
+better than after a random moment.

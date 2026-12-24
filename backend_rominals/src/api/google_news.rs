@@ -207,7 +207,7 @@ const TOPICS: [Topic; 30] = [
 
 /// Publishers whose news reporting is worth acting on, matched on the whole
 /// name. Lower numbers win when a topic has more stories than it may keep.
-const PUBLISHERS: [(&str, u8); 38] = [
+const PUBLISHERS: [(&str, u8); 34] = [
     ("reuters", 0),
     ("bloomberg", 0),
     ("bloomberg.com", 0),
@@ -217,7 +217,6 @@ const PUBLISHERS: [(&str, u8); 38] = [
     ("ap news", 0),
     ("cnbc", 0),
     ("barron's", 1),
-    ("marketwatch", 1),
     ("the new york times", 1),
     ("the washington post", 1),
     ("bbc", 1),
@@ -231,7 +230,6 @@ const PUBLISHERS: [(&str, u8); 38] = [
     ("the economist", 1),
     ("business insider", 2),
     ("yahoo finance", 2),
-    ("benzinga", 2),
     ("nasdaq", 2),
     ("cnn", 2),
     ("fortune", 2),
@@ -244,8 +242,6 @@ const PUBLISHERS: [(&str, u8); 38] = [
     ("dcd", 2),
     ("utility dive", 2),
     ("manufacturing dive", 2),
-    ("24/7 wall st.", 3),
-    ("investing.com", 3),
 ];
 
 /// Phrases that mark stock tips, listicles and quote pages, not news.
@@ -355,6 +351,14 @@ pub fn fetch_company_stories(ticker: &str, company: Option<&str>) -> Result<Vec<
     search(COMPANY_TOPIC, &company_query(ticker, company))
 }
 
+/// The same without the cache, for when minutes matter.
+pub fn fetch_company_stories_now(
+    ticker: &str,
+    company: Option<&str>,
+) -> Result<Vec<Story>, String> {
+    search_now(COMPANY_TOPIC, &company_query(ticker, company))
+}
+
 fn company_query(ticker: &str, company: Option<&str>) -> String {
     let by_ticker = format!("\"{ticker} stock\"");
     match company.map(short_company_name) {
@@ -365,7 +369,7 @@ fn company_query(ticker: &str, company: Option<&str>) -> String {
 
 /// `Applied Optoelectronics, Inc.` -> `Applied Optoelectronics`, the way
 /// headlines write it.
-fn short_company_name(name: &str) -> String {
+pub fn short_company_name(name: &str) -> String {
     let mut words: Vec<&str> = name
         .split(',')
         .next()
@@ -967,7 +971,7 @@ mod tests {
                 story(
                     "TAIWAN",
                     "Island drills begin near Taipei harbour",
-                    "Benzinga",
+                    "Yahoo Finance",
                     100,
                 ),
                 story(

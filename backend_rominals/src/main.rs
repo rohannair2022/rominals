@@ -3,6 +3,7 @@ mod api;
 mod ask;
 mod env;
 mod tui;
+mod watch;
 
 use std::error::Error;
 use std::io;

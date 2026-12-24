@@ -11,6 +11,77 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 pub const MARKET_NEWS_TITLE: &str = "Market News (General)";
 pub const COMPANY_NEWS_TITLE: &str = "Company News";
 
+/// Sites left out of the news, mostly stock tips and commentary. Their stories are dropped wherever they
+/// come from, since Google News and Finnhub also carry them. Written in lower
+/// case with only letters and digits, because sources spell the names
+/// differently ("SeekingAlpha", "Seeking Alpha").
+const BLOCKED_SOURCES: [&str; 13] = [
+    "seekingalpha",
+    "investingcom",
+    "motleyfool",
+    "oilprice",
+    "benzinga",
+    "247wallst",
+    "zacks",
+    "tipranks",
+    "investorplace",
+    "simplywallst",
+    "gurufocus",
+    "stockstory",
+    "marketwatch",
+];
+const BLOCKED_SITES: [&str; 14] = [
+    "seekingalpha.com",
+    "investing.com",
+    "fool.com",
+    "fool.ca",
+    "oilprice.com",
+    "benzinga.com",
+    "247wallst.com",
+    "zacks.com",
+    "tipranks.com",
+    "investorplace.com",
+    "simplywall.st",
+    "gurufocus.com",
+    "stockstory.org",
+    "marketwatch.com",
+];
+
+/// Whether a story comes from one of the blocked sites, by name or by link.
+pub fn is_blocked(source: &str, url: &str) -> bool {
+    let name: String = source
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    if BLOCKED_SOURCES.iter().any(|site| name.starts_with(site))
+        || name.starts_with("themotleyfool")
+    {
+        return true;
+    }
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_lowercase))
+        .unwrap_or_default();
+    BLOCKED_SITES.iter().any(|site| {
+        host.strip_suffix(site)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
+}
+
+/// Takes the blocked sites' stories out of a Finnhub news response.
+pub fn without_blocked(mut response: Value) -> Value {
+    if let Some(rows) = response.as_array_mut() {
+        rows.retain(|row| {
+            !is_blocked(
+                row["source"].as_str().unwrap_or_default(),
+                row["url"].as_str().unwrap_or_default(),
+            )
+        });
+    }
+    response
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NewsItem {
     /// Finnhub's id, or the news database's for stories read from it.
@@ -162,6 +233,47 @@ mod tests {
         assert_eq!(items[0].headline, "Fed holds rates");
         assert_eq!(items[0].source, "Reuters");
         assert_eq!(items[0].age_seconds(1700000060), 60);
+    }
+
+    #[test]
+    fn blocked_sites_are_matched_by_name_or_link() {
+        for (source, url) in [
+            ("SeekingAlpha", ""),
+            ("Seeking Alpha", ""),
+            ("Investing.com", ""),
+            ("The Motley Fool", ""),
+            ("Motley Fool Canada", ""),
+            ("24/7 Wall St.", ""),
+            ("MarketWatch", ""),
+            ("", "https://www.investing.com/news/1"),
+            ("Yahoo", "https://seekingalpha.com/news/1"),
+        ] {
+            assert!(is_blocked(source, url), "{source} {url}");
+        }
+        for (source, url) in [
+            ("Reuters", "https://www.reuters.com/1"),
+            ("CNBC", "https://www.cnbc.com/investing.com"),
+            ("Bloomberg", "https://notinvesting.com/1"),
+            ("", ""),
+        ] {
+            assert!(!is_blocked(source, url), "{source} {url}");
+        }
+    }
+
+    #[test]
+    fn finnhub_responses_lose_only_blocked_rows() {
+        let rows = json!([
+            {"id": 1, "source": "Reuters", "url": "https://finnhub.io/a"},
+            {"id": 2, "source": "SeekingAlpha", "url": "https://finnhub.io/b"}
+        ]);
+        assert_eq!(
+            without_blocked(rows),
+            json!([{"id": 1, "source": "Reuters", "url": "https://finnhub.io/a"}])
+        );
+        assert_eq!(
+            without_blocked(json!({"error": "x"})),
+            json!({"error": "x"})
+        );
     }
 
     #[test]

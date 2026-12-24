@@ -33,11 +33,16 @@ export ROMINALS_FINNHUB_API_KEY="your_key"
 cd backend_rominals
 cargo run --release -- AAPL        # dashboard
 cargo run --release -- ask AAPL    # chat with the AI about a stock
-cargo run --release -- alerts      # send big AI news to a WhatsApp group
+cargo run --release -- alerts      # send big AI news to WhatsApp without the dashboard
 cargo run --release -- check-feeds # test every RSS feed in feeds.txt
 ```
 
-The dashboard shows its main keys along the bottom. Alerts also need
+Press `+` to add a stock to your watchlist and `Ctrl+L` to open it. Massive
+moves are flagged with the news that likely caused them, there and on the price
+chart; see [move alerts](docs/CONFIGURATION.md#watchlist-and-move-alerts).
+
+The dashboard shows its main keys along the bottom, and sends alerts in the
+background while it is open. Alerts need
 [OpenClaw](https://docs.openclaw.ai/) linked to WhatsApp; see
 [alert settings](docs/CONFIGURATION.md#alerts).
 

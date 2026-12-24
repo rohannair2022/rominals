@@ -1,10 +1,13 @@
-mod candles;
+pub(crate) mod candles;
 pub(crate) mod controls;
 mod datasets;
+pub(crate) mod indicators;
 mod state;
 mod theme;
 mod view;
+mod watchlist;
 
+use crate::alerts;
 use crate::api::feeds::{self, FeedConfig};
 use crate::api::finnhub::{FinnhubClient, FinnhubSnapshot, fetch_finnhub_snapshot};
 use crate::api::google_news;
@@ -15,6 +18,8 @@ use crate::api::mlx::{
 use crate::api::news;
 use crate::api::news_store::NewsStore;
 use crate::api::yahoo::{CandleRange, QuoteSnapshot, build_analysis_context, fetch_quote_snapshot};
+use crate::watch::notes::{self, ChartNote, NotesRequest};
+use crate::watch::{self, WatchEvent};
 use chrono::{Local, Utc};
 use crossterm::cursor;
 use crossterm::event::{self};
@@ -33,6 +38,8 @@ use std::time::{Duration, Instant};
 use view::draw_ui;
 
 const YAHOO_STREAM_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the chart on screen is searched for new moves.
+const NOTES_INTERVAL: Duration = Duration::from_secs(2 * 60);
 
 /// The newest ticker load; news watchers for older ones stop.
 static LATEST_REQUEST: AtomicU64 = AtomicU64::new(0);
@@ -46,9 +53,6 @@ impl Drop for MlxShutdownGuard {
 }
 
 enum AnalysisEvent {
-    PreloadStatus {
-        text: String,
-    },
     PreloadComplete {
         result: Result<(), String>,
     },
@@ -65,7 +69,21 @@ enum AnalysisEvent {
     YahooComplete {
         request_id: u64,
         ticker: String,
+        range: CandleRange,
         result: Result<QuoteSnapshot, String>,
+    },
+    /// The regular refresh of the stock on screen.
+    QuoteRefreshed {
+        ticker: String,
+        range: CandleRange,
+        result: Result<QuoteSnapshot, String>,
+    },
+    Watch(WatchEvent),
+    /// News behind the moves on a chart.
+    ChartNotes {
+        ticker: String,
+        range: CandleRange,
+        notes: Vec<ChartNote>,
     },
     /// One story the model judged important. `live` ones came out after the
     /// ticker was loaded.
@@ -106,6 +124,8 @@ enum AnalysisEvent {
         live: bool,
         status: String,
     },
+    /// Whether the background alerts are running, or what they wait for.
+    Alerts(Result<String, String>),
     Analysis {
         request_id: u64,
         ticker: String,
@@ -122,13 +142,7 @@ fn queue_model_preload(analysis_tx: &Sender<AnalysisEvent>) {
     let tx = analysis_tx.clone();
 
     thread::spawn(move || {
-        let tx_for_status = tx.clone();
-        let result = preload_worker_models(|status_text| {
-            let _ = tx_for_status.send(AnalysisEvent::PreloadStatus {
-                text: status_text.to_string(),
-            });
-        })
-        .map_err(|err| err.to_string());
+        let result = preload_worker_models().map_err(|err| err.to_string());
 
         let _ = tx.send(AnalysisEvent::PreloadComplete { result });
     });
@@ -305,8 +319,6 @@ fn queue_analysis_request(
 ) {
     app.analysis_request_id = app.analysis_request_id.saturating_add(1);
     app.analysis_loading = true;
-    app.analysis_error = None;
-    app.mlx_status = Some("Bootstrapping worker pipeline...".to_string());
     app.reset_mlx_sections();
     app.reset_summary();
     app.finnhub_status = Some("Preparing Finnhub dataset fetch...".to_string());
@@ -330,13 +342,6 @@ fn queue_analysis_request(
         let topics_handle =
             google_news::enabled().then(|| thread::spawn(google_news::fetch_topic_stories));
 
-        let _ = tx.send(AnalysisEvent::Analysis {
-            request_id,
-            ticker: ticker_for_thread.clone(),
-            update: AnalysisUpdate::Status(
-                "Fetching Yahoo snapshot + Finnhub datasets...".to_string(),
-            ),
-        });
         let yahoo_handle = thread::spawn(move || {
             fetch_quote_snapshot(&ticker_for_yahoo_fetch, yahoo_range)
                 .map_err(|err| err.to_string())
@@ -389,6 +394,7 @@ fn queue_analysis_request(
                 let _ = tx_for_yahoo.send(AnalysisEvent::YahooComplete {
                     request_id,
                     ticker: ticker_for_yahoo_event,
+                    range: yahoo_range,
                     result: Ok(snapshot),
                 });
             }
@@ -396,6 +402,7 @@ fn queue_analysis_request(
                 let _ = tx_for_yahoo.send(AnalysisEvent::YahooComplete {
                     request_id,
                     ticker: ticker_for_yahoo_event,
+                    range: yahoo_range,
                     result: Err(err),
                 });
             }
@@ -409,11 +416,6 @@ fn queue_analysis_request(
         }
 
         if let Some(topics) = topics_handle {
-            let _ = tx.send(AnalysisEvent::Analysis {
-                request_id,
-                ticker: ticker_for_thread.clone(),
-                update: AnalysisUpdate::Status("Screening market-moving headlines...".to_string()),
-            });
             let topics = topics
                 .join()
                 .unwrap_or_else(|_| Err("Google News fetch panicked.".to_string()));
@@ -498,10 +500,11 @@ fn fetch_and_store_quote(
     run_analysis: bool,
 ) {
     app.active_ticker = Some(ticker.to_string());
-    app.error = None;
     app.prune_yahoo_live_prices(Utc::now().timestamp_millis());
 
     if run_analysis {
+        app.error = None;
+        app.chart_notes.clear();
         app.quote = None;
         app.yahoo_candles.clear();
         app.yahoo_live_prices.clear();
@@ -509,42 +512,33 @@ fn fetch_and_store_quote(
         return;
     }
 
-    match fetch_quote_snapshot(ticker, app.yahoo_range) {
-        Ok(snapshot) => {
-            if let Some(price) = snapshot.meta.regular_market_price {
-                app.push_yahoo_live_price(Utc::now().timestamp_millis(), price);
-            }
-            app.quote = Some(snapshot.meta);
-            app.yahoo_candles = snapshot.candles;
-        }
-        Err(err) => {
-            app.error = Some(format!("Quote error: {err}"));
-        }
+    // On its own thread, so that a slow answer can't hold up the keys.
+    let (ticker, range) = (ticker.to_string(), app.yahoo_range);
+    let wanted = Some((ticker.clone(), range));
+    if app.quote_in_flight == wanted {
+        return;
     }
+    app.quote_in_flight = wanted;
+    let tx = analysis_tx.clone();
+    thread::spawn(move || {
+        let result = fetch_quote_snapshot(&ticker, range).map_err(|err| err.to_string());
+        let _ = tx.send(AnalysisEvent::QuoteRefreshed {
+            ticker,
+            range,
+            result,
+        });
+    });
 }
 
 fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
     match event {
-        AnalysisEvent::PreloadStatus { text } => {
-            if !app.analysis_loading {
-                app.mlx_status = Some(text);
-            }
-        }
         AnalysisEvent::PreloadComplete { result } => {
             if app.analysis_loading {
                 return;
             }
 
-            match result {
-                Ok(()) => {
-                    app.mlx_status = Some(format!(
-                        "{} model preloaded and ready.",
-                        llm_backend_label()
-                    ));
-                }
-                Err(err) => {
-                    app.error = Some(format!("{} preload warning: {err}", llm_backend_label()));
-                }
+            if let Err(err) = result {
+                app.error = Some(format!("{} preload warning: {err}", llm_backend_label()));
             }
         }
         AnalysisEvent::FinnhubStatus {
@@ -588,9 +582,11 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
         AnalysisEvent::YahooComplete {
             request_id,
             ticker,
+            range,
             result,
         } => {
             if request_id != app.analysis_request_id
+                || range != app.yahoo_range
                 || app.active_ticker.as_deref() != Some(ticker.as_str())
             {
                 return;
@@ -610,6 +606,47 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
                     app.yahoo_candles.clear();
                     app.yahoo_live_prices.clear();
                 }
+            }
+        }
+        AnalysisEvent::QuoteRefreshed {
+            ticker,
+            range,
+            result,
+        } => {
+            let refreshed = Some((ticker, range));
+            if app.quote_in_flight == refreshed {
+                app.quote_in_flight = None;
+            }
+            // Another stock or range may have been chosen in the meantime.
+            if refreshed
+                != app
+                    .active_ticker
+                    .clone()
+                    .map(|active| (active, app.yahoo_range))
+            {
+                return;
+            }
+            match result {
+                Ok(snapshot) => {
+                    if let Some(price) = snapshot.meta.regular_market_price {
+                        app.push_yahoo_live_price(Utc::now().timestamp_millis(), price);
+                    }
+                    app.error = None;
+                    app.quote = Some(snapshot.meta);
+                    app.yahoo_candles = snapshot.candles;
+                }
+                Err(err) => app.error = Some(format!("Quote error: {err}")),
+            }
+        }
+        // The main loop handles these, because they can ring the bell.
+        AnalysisEvent::Watch(_) => {}
+        AnalysisEvent::ChartNotes {
+            ticker,
+            range,
+            notes,
+        } => {
+            if app.active_ticker.as_deref() == Some(ticker.as_str()) && range == app.yahoo_range {
+                app.chart_notes = notes;
             }
         }
         AnalysisEvent::MoverFound {
@@ -697,6 +734,7 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
             app.add_feed_news(&items, live);
             app.feeds_live = Some(status);
         }
+        AnalysisEvent::Alerts(status) => app.alerts = Some(status),
         AnalysisEvent::Analysis {
             request_id,
             ticker,
@@ -708,9 +746,7 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
                 return;
             }
 
-            app.analysis_error = None;
             match update {
-                AnalysisUpdate::Status(text) => app.mlx_status = Some(text),
                 AnalysisUpdate::Chunk(section) => {
                     if let Some(slot) = app.mlx_sections.get_mut(section.index) {
                         slot.title = section.title;
@@ -722,7 +758,6 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
                     if let Some(slot) = app.mlx_sections.get_mut(section.index) {
                         slot.title = section.title;
                         slot.content = Some(section.content);
-                        slot.scroll = 0;
                     }
                 }
                 AnalysisUpdate::Summary(SummaryUpdate::Started { worker_title }) => {
@@ -752,25 +787,57 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
             }
 
             app.analysis_loading = false;
-            match result {
-                Ok(()) => {
-                    app.mlx_status = Some("All worker sections complete.".to_string());
-                    app.analysis_error = None;
-                }
-                Err(err) => {
-                    app.analysis_error = Some(err.clone());
-                    app.summary.status = SummaryStatus::Failed(err.clone());
-                    app.error = Some(format!("Analysis error: {err}"));
-                }
+            if let Err(err) = result {
+                app.summary.status = SummaryStatus::Failed(err.clone());
+                app.error = Some(format!("Analysis error: {err}"));
             }
         }
     }
 }
 
-fn drain_analysis_events(app: &mut App, analysis_rx: &Receiver<AnalysisEvent>) {
+/// Returns true when the bell should ring for a watchlist move.
+fn drain_analysis_events(app: &mut App, analysis_rx: &Receiver<AnalysisEvent>) -> bool {
+    let mut ring = false;
     while let Ok(event) = analysis_rx.try_recv() {
-        apply_analysis_event(app, event);
+        match event {
+            AnalysisEvent::Watch(event) => ring |= app.apply_watch_event(event),
+            event => apply_analysis_event(app, event),
+        }
     }
+    ring
+}
+
+/// Starts watching the watchlist. A message to the returned sender makes it
+/// read the list again.
+fn start_watchlist(tx: &Sender<AnalysisEvent>) -> Sender<()> {
+    let (wake, woken) = mpsc::channel();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        let send = alerts::enabled_in_dashboard() && watch::sending_enabled();
+        let result = watch::run(woken, send, alerts::log_to_file, move |event| {
+            tx.send(AnalysisEvent::Watch(event)).is_ok()
+        });
+        if let Err(err) = result {
+            alerts::log_to_file(&format!("watchlist stopped: {err}"));
+        }
+    });
+    wake
+}
+
+fn start_chart_notes(tx: &Sender<AnalysisEvent>) -> Sender<NotesRequest> {
+    let (ask, requests) = mpsc::channel();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        notes::run(&requests, |ticker, range, notes| {
+            tx.send(AnalysisEvent::ChartNotes {
+                ticker: ticker.to_string(),
+                range,
+                notes,
+            })
+            .is_ok()
+        });
+    });
+    ask
 }
 
 pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Error>> {
@@ -786,12 +853,26 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let (analysis_tx, analysis_rx) = mpsc::channel::<AnalysisEvent>();
         let mut app = App::default();
         let mut last_stream_poll = Instant::now();
+        app.watchlist = watch::load_list();
+        let wake_watchlist = start_watchlist(&analysis_tx);
+        let ask_for_notes = start_chart_notes(&analysis_tx);
+        let mut notes_asked: Option<(String, CandleRange, Instant)> = None;
         let feeds_tx = analysis_tx.clone();
         thread::spawn(move || {
             if let Err(err) = watch_feeds(&feeds_tx) {
                 feeds::log_to_file(&format!("RSS feeds stopped: {err}"));
             }
         });
+
+        if alerts::enabled_in_dashboard() {
+            let alerts_tx = analysis_tx.clone();
+            thread::spawn(move || {
+                alerts::run_in_background(|status| {
+                    let status = status.map(str::to_string);
+                    alerts_tx.send(AnalysisEvent::Alerts(status)).is_ok()
+                });
+            });
+        }
 
         if let Some(ticker) = initial_ticker {
             fetch_and_store_quote(&mut app, &ticker, &analysis_tx, true);
@@ -803,7 +884,32 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         }
 
         loop {
-            drain_analysis_events(&mut app, &analysis_rx);
+            let moved = drain_analysis_events(&mut app, &analysis_rx);
+            if app.update_entry_setup(Utc::now().timestamp()) || moved {
+                execute!(io::stdout(), crossterm::style::Print('\x07'))?;
+            }
+            if app.watchlist_changed {
+                app.watchlist_changed = false;
+                if let Err(err) = watch::save_list(&app.watchlist) {
+                    app.error = Some(format!("The watchlist could not be saved: {err}"));
+                }
+                let _ = wake_watchlist.send(());
+            }
+            if let (Some(ticker), Some(meta)) = (&app.active_ticker, &app.quote)
+                && !app.yahoo_candles.is_empty()
+                && notes_asked.as_ref().is_none_or(|(asked, range, time)| {
+                    asked != ticker || *range != app.yahoo_range || time.elapsed() >= NOTES_INTERVAL
+                })
+            {
+                notes_asked = Some((ticker.clone(), app.yahoo_range, Instant::now()));
+                let _ = ask_for_notes.send(NotesRequest {
+                    ticker: ticker.clone(),
+                    name: meta.long_name.clone().or_else(|| meta.short_name.clone()),
+                    range: app.yahoo_range,
+                    candles: app.yahoo_candles.clone(),
+                    previous_close: meta.chart_previous_close,
+                });
+            }
             terminal.draw(|frame| draw_ui(frame, &app))?;
 
             if last_stream_poll.elapsed() >= YAHOO_STREAM_POLL_INTERVAL
