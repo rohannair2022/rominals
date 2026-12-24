@@ -356,7 +356,7 @@ fn queue_analysis_request(
                 }
                 let _ = tx_for_finnhub.send(AnalysisEvent::FinnhubComplete {
                     request_id,
-                    ticker: ticker_for_finnhub.clone(),
+                    ticker: ticker_for_finnhub,
                     result: Ok(snapshot),
                 });
                 let tx = tx.clone();
@@ -366,7 +366,7 @@ fn queue_analysis_request(
             Err(err) => {
                 let _ = tx_for_finnhub.send(AnalysisEvent::FinnhubComplete {
                     request_id,
-                    ticker: ticker_for_finnhub.clone(),
+                    ticker: ticker_for_finnhub,
                     result: Err(err.to_string()),
                 });
             }
@@ -388,14 +388,14 @@ fn queue_analysis_request(
                     .or_else(|| snapshot.meta.short_name.clone());
                 let _ = tx_for_yahoo.send(AnalysisEvent::YahooComplete {
                     request_id,
-                    ticker: ticker_for_yahoo_event.clone(),
+                    ticker: ticker_for_yahoo_event,
                     result: Ok(snapshot),
                 });
             }
             Err(err) => {
                 let _ = tx_for_yahoo.send(AnalysisEvent::YahooComplete {
                     request_id,
-                    ticker: ticker_for_yahoo_event.clone(),
+                    ticker: ticker_for_yahoo_event,
                     result: Err(err),
                 });
             }
@@ -806,11 +806,11 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
             drain_analysis_events(&mut app, &analysis_rx);
             terminal.draw(|frame| draw_ui(frame, &app))?;
 
-            if let Some(ticker) = app.active_ticker.clone() {
-                if last_stream_poll.elapsed() >= YAHOO_STREAM_POLL_INTERVAL {
-                    fetch_and_store_quote(&mut app, &ticker, &analysis_tx, false);
-                    last_stream_poll = Instant::now();
-                }
+            if last_stream_poll.elapsed() >= YAHOO_STREAM_POLL_INTERVAL
+                && let Some(ticker) = app.active_ticker.clone()
+            {
+                fetch_and_store_quote(&mut app, &ticker, &analysis_tx, false);
+                last_stream_poll = Instant::now();
             }
 
             if !event::poll(Duration::from_millis(50))? {

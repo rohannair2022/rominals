@@ -9,6 +9,7 @@
 //!   WhatsApp may already have received the message, and a retry could post
 //!   it twice.
 
+use crate::env::env_value;
 use std::error::Error;
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
@@ -47,13 +48,6 @@ pub fn is_group_jid(target: &str) -> bool {
         Some(id) => !id.is_empty() && id.chars().all(|c| c.is_ascii_digit() || c == '-'),
         None => false,
     }
-}
-
-fn env_value(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
 }
 
 /// `docker` from PATH, or Docker Desktop's CLI where the installer puts it.

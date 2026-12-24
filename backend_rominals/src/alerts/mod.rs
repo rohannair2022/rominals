@@ -12,6 +12,7 @@ use crate::api::mlx::{ensure_llm_ready, shutdown_mlx_server};
 use crate::api::news::{NewsItem, fetch_company_news, fetch_market_news};
 use crate::api::news_store::{NewsStore, state_dir};
 use crate::api::openclaw::{OpenClawSender, SendOutcome};
+use crate::env::env_value;
 use crate::tui::controls::normalize_ticker;
 use chrono::{Local, TimeZone, Utc};
 use serde_json::{Value, json};
@@ -41,13 +42,6 @@ struct AlertsConfig {
     /// Stories scoring at least this, out of 10, are sent.
     min_score: u8,
     state_dir: PathBuf,
-}
-
-fn env_value(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
 }
 
 fn parse_watchlist(raw: &str) -> Vec<String> {

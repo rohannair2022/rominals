@@ -12,6 +12,7 @@
 //! - `openai`: any OpenAI-compatible server that is already running, such as
 //!   LM Studio.
 
+use crate::env::parse_env_bool;
 use serde_json::{Value, json};
 use std::error::Error;
 use std::io::{self, Read};
@@ -563,15 +564,6 @@ fn model_name_from_path(path: &str) -> Option<String> {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .map(str::to_string)
-}
-
-fn parse_env_bool(raw: &str) -> Option<bool> {
-    let normalized = raw.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
 }
 
 /// Turns a host such as `127.0.0.1:11434`, `0.0.0.0:11434` or
@@ -1344,17 +1336,17 @@ fn parse_sse_line(line: &str) -> Option<SseEvent> {
     let delta = &parsed["choices"][0]["delta"];
 
     for reasoning_key in ["reasoning_content", "reasoning"] {
-        if let Some(text) = delta.get(reasoning_key).and_then(|v| v.as_str()) {
-            if !text.is_empty() {
-                return Some(SseEvent::Reasoning(text.to_string()));
-            }
+        if let Some(text) = delta.get(reasoning_key).and_then(|v| v.as_str())
+            && !text.is_empty()
+        {
+            return Some(SseEvent::Reasoning(text.to_string()));
         }
     }
 
-    if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
-        if !text.is_empty() {
-            return Some(SseEvent::Content(text.to_string()));
-        }
+    if let Some(text) = delta.get("content").and_then(|v| v.as_str())
+        && !text.is_empty()
+    {
+        return Some(SseEvent::Content(text.to_string()));
     }
 
     None
@@ -1552,28 +1544,6 @@ mod tests {
         );
         assert_eq!(effective_parallel_workers(0), 1);
         assert_eq!(effective_parallel_workers(2), 2);
-    }
-
-    #[test]
-    fn parse_env_bool_accepts_common_true_values() {
-        assert_eq!(parse_env_bool("1"), Some(true));
-        assert_eq!(parse_env_bool("true"), Some(true));
-        assert_eq!(parse_env_bool("YES"), Some(true));
-        assert_eq!(parse_env_bool(" on "), Some(true));
-    }
-
-    #[test]
-    fn parse_env_bool_accepts_common_false_values() {
-        assert_eq!(parse_env_bool("0"), Some(false));
-        assert_eq!(parse_env_bool("false"), Some(false));
-        assert_eq!(parse_env_bool("NO"), Some(false));
-        assert_eq!(parse_env_bool(" off "), Some(false));
-    }
-
-    #[test]
-    fn parse_env_bool_rejects_unknown_values() {
-        assert_eq!(parse_env_bool(""), None);
-        assert_eq!(parse_env_bool("maybe"), None);
     }
 
     #[test]

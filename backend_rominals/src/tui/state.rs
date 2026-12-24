@@ -453,7 +453,7 @@ impl App {
             .finnhub_datasets
             .iter_mut()
             .skip(1)
-            .zip(snapshot.datasets.into_iter())
+            .zip(snapshot.datasets)
         {
             slot.title = data.title;
             slot.content = Some(data.content);

@@ -7,6 +7,7 @@
 use super::google_news;
 use super::news::NewsItem;
 use super::news_store::{DueFeed, FeedBatch, NewsStore, state_dir};
+use crate::env::env_value;
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use reqwest::header::{ETAG, HeaderMap, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use reqwest::{Client, StatusCode, Url};
@@ -30,13 +31,6 @@ const FEED_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_SUMMARY_CHARS: usize = 500;
 /// A story dated further ahead than this has a wrong date.
 const MAX_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
-
-fn env_value(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
 
 pub struct FeedConfig {
     pub feeds: Vec<String>,

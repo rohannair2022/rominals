@@ -65,8 +65,9 @@ pub struct Candle {
     pub close: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CandleRange {
+    #[default]
     Day,
     Week,
     Month,
@@ -127,12 +128,6 @@ impl CandleRange {
             Self::Year => ("1y", "1d"),
             Self::All => ("max", "1wk"),
         }
-    }
-}
-
-impl Default for CandleRange {
-    fn default() -> Self {
-        Self::Day
     }
 }
 

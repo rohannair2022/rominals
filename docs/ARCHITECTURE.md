@@ -21,6 +21,7 @@ rominals/
 │   ├── src/
 │   │   ├── main.rs                # CLI arg parsing, picks the mode
 │   │   ├── ask.rs                 # ask mode: terminal chat
+│   │   ├── env.rs                 # reads settings from environment variables
 │   │   ├── alerts/
 │   │   │   ├── mod.rs             # alerts mode: poll, dedupe, send, log
 │   │   │   └── significance.rs    # story scoring and tagging
