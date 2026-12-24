@@ -160,7 +160,7 @@ are three times as wide: 15% on the day and 9% in 15 minutes. Moves of SOXL,
 TQQQ, DRAM and CHPX are explained by whichever of their main holdings moved the
 same way, at least as much as the index, and by the news on the three biggest
 of those. Holdings change, so check the list at the top of
-`backend_rominals/src/watch/funds.rs` now and then. Other funds are treated
+`backend_rominals/src/api/funds.rs` now and then. Other funds are treated
 like stocks.
 
 Quotes cover regular trading hours, so a jump after hours is reported at the
@@ -236,6 +236,10 @@ deals, big tech, Washington, jobs, China and banks. Stories must come from a lis
 are dropped. The local model then scores each one, and the major ones appear
 in the Market Movers section one by one as they are judged. The strongest 12 lead
 the context for the AI summary.
+
+For SOXL, TQQQ, DRAM and CHPX the main holdings are searched too, and the model is
+told what the fund holds. In every topic, stories that name the stock on screen,
+or a fund's holding, are judged first.
 
 While a ticker is open, Rominals checks for new stories every minute: the
 company plus five topics in turn, so each topic comes round about every six

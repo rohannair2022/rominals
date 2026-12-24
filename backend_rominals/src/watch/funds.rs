@@ -1,10 +1,9 @@
-//! Funds on the watchlist. They rarely have news of their own, so a move is
-//! explained by the holdings behind it, and leveraged funds get a wider limit.
+//! Explains a fund's move by the holdings behind it.
 
 use super::cause::{self, Cause, News, Shift};
 use super::{PARALLEL_QUOTES, StockMove, watch_quote};
-use crate::alerts::significance::ai_company;
-use crate::api::google_news::{run_parallel, short_company_name};
+use crate::api::funds::Fund;
+use crate::api::google_news::run_parallel;
 use crate::api::yahoo::{CandleRange, fetch_quote_snapshot};
 use chrono::Utc;
 
@@ -14,59 +13,19 @@ const SHOWN: usize = 4;
 /// Older prices are from an earlier day, such as before a Korean holiday.
 const MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
 
-pub(super) struct Fund {
-    ticker: &'static str,
-    /// How many times the day's move of its index it aims for.
-    pub(super) leverage: f64,
-    /// Main holdings, as Yahoo tickers. Weights change too often to keep, so
-    /// what counts is which of these moved.
-    holdings: &'static [&'static str],
-}
-
-/// Holdings as published in the second half of 2026; DRAM's from April.
-const FUNDS: [Fund; 4] = [
-    Fund {
-        ticker: "SOXL",
-        leverage: 3.0,
-        holdings: &["MU", "AMD", "NVDA", "AVGO", "MRVL", "INTC", "AMAT", "LRCX"],
-    },
-    Fund {
-        ticker: "TQQQ",
-        leverage: 3.0,
-        holdings: &[
-            "AAPL", "NVDA", "MSFT", "GOOGL", "AMZN", "AVGO", "MU", "META", "TSLA", "AMD",
-        ],
-    },
-    Fund {
-        ticker: "DRAM",
-        leverage: 1.0,
-        holdings: &["MU", "000660.KS", "005930.KS", "SNDK"],
-    },
-    Fund {
-        ticker: "CHPX",
-        leverage: 1.0,
-        holdings: &["MU", "TSM", "NVDA", "AVGO", "AMD", "ASML"],
-    },
-];
-
-pub(super) fn find(ticker: &str) -> Option<&'static Fund> {
-    FUNDS.iter().find(|fund| fund.ticker == ticker)
-}
-
 struct Holding {
     ticker: &'static str,
-    name: Option<String>,
+    name: &'static str,
     change_pct: f64,
 }
 
 impl Holding {
     /// `MU -8.1%`. Korean tickers are numbers, so those go by name.
     fn label(&self) -> String {
-        let name = match &self.name {
-            Some(name) if self.ticker.starts_with(|c: char| c.is_ascii_digit()) => {
-                short_company_name(name)
-            }
-            _ => self.ticker.to_string(),
+        let name = if self.ticker.starts_with(|c: char| c.is_ascii_digit()) {
+            self.name
+        } else {
+            self.ticker
         };
         format!("{name} {:+.1}%", self.change_pct)
     }
@@ -90,7 +49,7 @@ pub(super) fn explain(
 ) -> (Option<String>, Result<Option<Cause>, String>) {
     let now = Utc::now().timestamp();
     let holdings = run_parallel(PARALLEL_QUOTES, fund.holdings.len(), |index| {
-        let ticker = fund.holdings[index];
+        let (ticker, name) = fund.holdings[index];
         let snapshot = fetch_quote_snapshot(ticker, CandleRange::Day).ok()?;
         if now - snapshot.candles.last()?.timestamp > MAX_AGE_SECONDS {
             return None;
@@ -98,10 +57,7 @@ pub(super) fn explain(
         Some(Holding {
             ticker,
             change_pct: watch_quote(&snapshot)?.change_pct,
-            name: ai_company(ticker)
-                .map(str::to_string)
-                .or(snapshot.meta.long_name)
-                .or(snapshot.meta.short_name),
+            name,
         })
     });
     let drivers = drivers(
@@ -116,7 +72,7 @@ pub(super) fn explain(
     for holding in drivers.iter().take(SEARCHED) {
         let shift = Shift {
             ticker: holding.ticker.to_string(),
-            name: holding.name.clone(),
+            name: Some(holding.name.to_string()),
             percent: holding.change_pct,
             from: cause::previous_close_time(stock_move.open_at),
             until: now,
@@ -139,11 +95,12 @@ pub(super) fn explain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::funds::FUNDS;
 
     fn holding(ticker: &'static str, change_pct: f64) -> Holding {
         Holding {
             ticker,
-            name: Some("SK hynix Inc.".to_string()),
+            name: "SK Hynix",
             change_pct,
         }
     }
@@ -161,7 +118,7 @@ mod tests {
             .iter()
             .map(Holding::label)
             .collect();
-        assert_eq!(labels, ["SK hynix -9.0%", "MU -5.1%"]);
+        assert_eq!(labels, ["SK Hynix -9.0%", "MU -5.1%"]);
     }
 
     /// Explains the funds' moves so far today, however small:

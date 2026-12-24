@@ -178,7 +178,7 @@ fn gather_market_movers(
     let now = Utc::now().timestamp();
     on_headlines(google_news::latest_headlines(&stories, now));
     let watch = google_news::Watch::new(ticker, company, &stories);
-    let candidates = google_news::select_candidates(stories, now);
+    let candidates = google_news::select_candidates(ticker, company, stories, now);
     let shown = Mutex::new(Vec::new());
     let result = google_news::screen(ticker, company, &candidates, |story| {
         on_pick(story);

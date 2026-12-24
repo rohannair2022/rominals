@@ -27,7 +27,7 @@ rominals/
 │       │   ├── mod.rs             # watchlist: list file, quote polling, sending moves
 │       │   ├── moves.rs           # what counts as a massive move
 │       │   ├── cause.rs           # finds the news behind a move
-│       │   ├── funds.rs           # leveraged funds, and holdings behind a fund's move
+│       │   ├── funds.rs           # the holdings behind a fund's move
 │       │   ├── notes.rs           # news notes for the price chart
 │       │   └── store.rs           # moves already reported, in news.db
 │       ├── tui/
@@ -47,6 +47,7 @@ rominals/
 │           ├── feeds.rs           # RSS/Atom polling and parsing, check-feeds
 │           ├── edgar.rs           # SEC filings of the AI companies
 │           ├── news_store.rs      # SQLite: saved stories, repeats, feed schedule
+│           ├── funds.rs           # funds: leverage and main holdings
 │           ├── google_news.rs     # topic searches, filters, screening, live watch
 │           ├── openclaw.rs        # WhatsApp sends through the OpenClaw CLI
 │           └── mlx.rs             # model server lifecycle (all backends) + workers

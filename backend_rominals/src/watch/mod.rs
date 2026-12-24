@@ -14,6 +14,7 @@ mod store;
 pub(crate) use store::StockMove;
 
 use crate::alerts::parse_watchlist;
+use crate::api::funds::Fund;
 use crate::api::google_news::run_parallel;
 use crate::api::mlx::ensure_llm_ready;
 use crate::api::news_store::state_dir;
@@ -215,7 +216,7 @@ fn check(
     limits: Limits,
     found: &Sender<StockMove>,
 ) -> rusqlite::Result<bool> {
-    let leverage = funds::find(ticker).map_or(1.0, |fund| fund.leverage);
+    let leverage = Fund::find(ticker).map_or(1.0, |fund| fund.leverage);
     let triggers = moves::triggers(snapshot, limits.times(leverage));
     let (Some(last), false) = (snapshot.candles.last(), triggers.is_empty()) else {
         return Ok(false);
@@ -291,7 +292,7 @@ impl<L: Fn(&str), E: Fn(WatchEvent) -> bool> Explainer<L, E> {
     }
 
     fn explain(&mut self, mut stock_move: StockMove, queue: bool) {
-        let found = match funds::find(&stock_move.ticker) {
+        let found = match Fund::find(&stock_move.ticker) {
             Some(fund) => ensure_llm_ready(|_| {})
                 .map_err(|err| err.to_string())
                 .and_then(|()| {

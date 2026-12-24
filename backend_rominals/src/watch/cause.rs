@@ -4,9 +4,8 @@
 //! one on its own, and has to agree on the direction: a wrong reason is worse
 //! than no reason, so most moves of ordinary size end without one.
 
-use crate::alerts::significance::ai_company;
 use crate::api::finnhub::FinnhubClient;
-use crate::api::google_news::{self, is_filler, run_parallel, same_headline, short_company_name};
+use crate::api::google_news::{self, is_about, is_filler, run_parallel, same_headline, subject};
 use crate::api::mlx::{answer_field, answer_score, complete_once};
 use crate::api::news::{NewsItem, is_blocked, parse_news};
 use crate::api::news_store::NewsStore;
@@ -89,7 +88,7 @@ impl News {
         stories.extend(
             saved
                 .into_iter()
-                .filter(|item| names(&item.headline, &shift.ticker, shift.name.as_deref())),
+                .filter(|item| is_about(&item.headline, &shift.ticker, shift.name.as_deref())),
         );
         stories
     }
@@ -121,53 +120,6 @@ impl News {
     }
 }
 
-/// Whether a headline names the company, by ticker or by name.
-fn names(headline: &str, ticker: &str, company: Option<&str>) -> bool {
-    /// First words that many companies share.
-    const COMMON: [&str; 14] = [
-        "advanced",
-        "american",
-        "applied",
-        "bank",
-        "first",
-        "general",
-        "global",
-        "international",
-        "national",
-        "super",
-        "taiwan",
-        "texas",
-        "united",
-        "western",
-    ];
-    let spaced = |text: &str| {
-        let words: Vec<&str> = text
-            .split(|letter: char| !letter.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .collect();
-        format!(" {} ", words.join(" "))
-    };
-    let headline = spaced(headline);
-    // "SHOP.TO" and "BTC-USD" are "SHOP" and "BTC" in headlines.
-    let symbol = ticker.split(['.', '-']).next().unwrap_or(ticker);
-    if symbol.len() > 1 && headline.contains(&format!(" {symbol} ")) {
-        return true;
-    }
-    let headline = headline.to_lowercase();
-    let has = |name: &str| {
-        let name = spaced(name).to_lowercase();
-        name.trim().len() > 1 && headline.contains(&name)
-    };
-    if ai_company(ticker).is_some_and(has) {
-        return true;
-    }
-    company.map(short_company_name).is_some_and(|name| {
-        let first = name.split_whitespace().next().unwrap_or_default();
-        let distinct = first.len() > 4 && !COMMON.contains(&first.to_lowercase().as_str());
-        has(&name) || (distinct && has(first))
-    })
-}
-
 /// The stories worth asking the model about, best first, with whether each
 /// names the company.
 fn candidates(shift: &Shift, stories: Vec<NewsItem>) -> Vec<(NewsItem, bool)> {
@@ -179,7 +131,7 @@ fn candidates(shift: &Shift, stories: Vec<NewsItem>) -> Vec<(NewsItem, bool)> {
                 && !is_blocked(&item.source, &item.url)
         })
         .map(|item| {
-            let named = names(&item.headline, &shift.ticker, shift.name.as_deref());
+            let named = is_about(&item.headline, &shift.ticker, shift.name.as_deref());
             (item, named)
         })
         .collect();
@@ -244,10 +196,10 @@ fn best(shift: &Shift, candidates: &[(NewsItem, bool)], answers: &[String]) -> O
 fn prompt(shift: &Shift, item: &NewsItem) -> String {
     let summary: String = item.summary.chars().take(MAX_SUMMARY_CHARS).collect();
     format!(
-        "{ticker}{name} shares {moved} {percent:.1}% {span}. Judge whether the news below is \
+        "{subject} shares {moved} {percent:.1}% {span}. Judge whether the news below is \
 the reason.\n\
 \n\
-9-10: new facts about {ticker} itself, big enough for this move: results, guidance, a large \
+9-10: new facts about {ticker} itself or a company it holds, big enough for this move: results, guidance, a large \
 deal, a ruling, a rating change, a product or legal problem\n\
 7-8: new facts about its sector, customers, rivals or regulation that clearly hit {ticker} too\n\
 3-6: real news, but too small or too indirect for this move\n\
@@ -260,11 +212,7 @@ EFFECT: UP, DOWN or MIXED, what this news alone would do to {ticker}'s share pri
 \n\
 News: {headline} ({source})\n{summary}",
         ticker = shift.ticker,
-        name = shift
-            .name
-            .as_deref()
-            .map(|name| format!(" ({name})"))
-            .unwrap_or_default(),
+        subject = subject(&shift.ticker, shift.name.as_deref()),
         moved = if shift.percent < 0.0 { "fell" } else { "rose" },
         percent = shift.percent.abs(),
         span = shift.span,
@@ -300,7 +248,7 @@ mod tests {
 
     #[test]
     fn headlines_name_companies_by_ticker_or_name() {
-        let named = |headline, ticker, company| names(headline, ticker, Some(company));
+        let named = |headline, ticker, company| is_about(headline, ticker, Some(company));
         assert!(named("Nvidia's chips banned", "NVDA", "NVIDIA Corporation"));
         assert!(named("Buyers pile into NVDA", "NVDA", "NVIDIA Corporation"));
         assert!(named("Google fined", "GOOGL", "Alphabet Inc."));
