@@ -12,6 +12,7 @@
 //! - `openai`: any OpenAI-compatible server that is already running, such as
 //!   LM Studio.
 
+use crate::env::parse_env_bool;
 use serde_json::{Value, json};
 use std::error::Error;
 use std::io::{self, Read};
@@ -154,7 +155,6 @@ pub enum SummaryUpdate {
 /// Everything the analysis pipeline reports while it runs.
 #[derive(Clone, Debug)]
 pub enum AnalysisUpdate {
-    Status(String),
     Chunk(WorkerSectionChunk),
     Section(WorkerSectionOutput),
     Summary(SummaryUpdate),
@@ -234,27 +234,16 @@ pub fn analyze_company_workers<FUpdate>(
     comparison_ticker: Option<&str>,
     macro_context: Option<&str>,
     micro_context: Option<&str>,
-    mut on_update: FUpdate,
+    on_update: FUpdate,
 ) -> Result<(), Box<dyn Error>>
 where
     FUpdate: FnMut(AnalysisUpdate),
 {
     let mut config = mlx_config_from_env();
-    let parallel_workers = effective_parallel_workers(config.parallel_workers);
-    on_update(AnalysisUpdate::Status(format!(
-        "Running {} workers with model {} (parallel: {}, sections: {}, thinking: {})...\n",
-        config.backend.label(),
-        config.model,
-        parallel_workers,
-        SECTION_DEFS.len(),
-        if config.enable_thinking { "on" } else { "off" }
-    )));
 
     // Make sure the server is up before fanning out workers, so the first
     // request doesn't race the model load.
-    config.llama_instances = start_instances(&config, |status| {
-        on_update(AnalysisUpdate::Status(status.to_string()));
-    })?;
+    config.llama_instances = start_instances(&config)?;
 
     run_parallel_workers(
         &config,
@@ -273,10 +262,7 @@ where
 /// Starts every server instance at once and returns how many are usable. The
 /// first one is required; without the others (no GPU memory left, say) the
 /// workers share it.
-fn start_instances(
-    config: &MlxConfig,
-    mut on_status: impl FnMut(&str),
-) -> Result<usize, Box<dyn Error>> {
+fn start_instances(config: &MlxConfig) -> Result<usize, Box<dyn Error>> {
     let results: Vec<Result<(), String>> = thread::scope(|scope| {
         let handles: Vec<_> = (0..config.llama_instances)
             .map(|instance| {
@@ -303,38 +289,16 @@ fn start_instances(
         match result {
             Ok(()) => usable += 1,
             Err(err) if instance == 0 => return Err(io::Error::other(err).into()),
-            Err(err) => {
-                on_status(&format!(
-                    "Model instance {} did not start, sharing {usable}: {err}",
-                    instance + 1
-                ));
-                break;
-            }
+            Err(_) => break,
         }
-    }
-    if config.llama_instances > 1 {
-        on_status(&format!(
-            "{usable} of {} {} model instances ready.",
-            config.llama_instances,
-            config.backend.label()
-        ));
     }
     Ok(usable)
 }
 
 /// Starts every model instance the dashboard's workers use.
-pub fn preload_worker_models<FStatus>(mut on_status: FStatus) -> Result<(), Box<dyn Error>>
-where
-    FStatus: FnMut(&str),
-{
+pub fn preload_worker_models() -> Result<(), Box<dyn Error>> {
     let config = mlx_config_from_env();
-    on_status(&format!(
-        "Starting {} with model {} (instances: {})...",
-        config.backend.label(),
-        config.model,
-        config.llama_instances
-    ));
-    start_instances(&config, on_status)?;
+    start_instances(&config)?;
     Ok(())
 }
 
@@ -563,15 +527,6 @@ fn model_name_from_path(path: &str) -> Option<String> {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .map(str::to_string)
-}
-
-fn parse_env_bool(raw: &str) -> Option<bool> {
-    let normalized = raw.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
 }
 
 /// Turns a host such as `127.0.0.1:11434`, `0.0.0.0:11434` or
@@ -1113,7 +1068,6 @@ fn run_parallel_workers<FGenerate, FUpdate>(
     drop(tx);
     drop(section_tx);
 
-    let mut finished = [false; SECTION_DEFS.len()];
     for event in rx {
         match event {
             WorkerEvent::StreamChunk { index, chunk } => {
@@ -1124,16 +1078,11 @@ fn run_parallel_workers<FGenerate, FUpdate>(
                 }));
             }
             WorkerEvent::Complete(WorkerResult { index, output }) => {
-                finished[index] = true;
                 on_update(AnalysisUpdate::Section(WorkerSectionOutput {
                     index,
                     title: SECTION_DEFS[index].0.to_string(),
                     content: output.unwrap_or_else(|err| format!("Section failed: {err}")),
                 }));
-                on_update(AnalysisUpdate::Status(format_worker_status(
-                    &finished,
-                    parallel_workers,
-                )));
             }
             WorkerEvent::Summary(update) => on_update(AnalysisUpdate::Summary(update)),
         }
@@ -1193,22 +1142,6 @@ fn final_answer(text: &str) -> String {
 fn effective_parallel_workers(requested_workers: usize) -> usize {
     let max_allowed = MAX_MLX_PARALLEL_WORKERS.min(SECTION_DEFS.len().max(1));
     requested_workers.clamp(1, max_allowed)
-}
-
-fn format_worker_status(finished: &[bool], parallel_workers: usize) -> String {
-    let completed = finished.iter().filter(|done| **done).count();
-    let mut status = format!(
-        "Parallel worker progress: {completed}/{} (max {} concurrent)\n",
-        SECTION_DEFS.len(),
-        parallel_workers
-    );
-
-    for (index, (title, _)) in SECTION_DEFS.iter().enumerate() {
-        let marker = if finished[index] { 'x' } else { ' ' };
-        status.push_str(&format!("[{marker}] {title}\n"));
-    }
-
-    status
 }
 
 fn build_section_prompt(
@@ -1344,17 +1277,17 @@ fn parse_sse_line(line: &str) -> Option<SseEvent> {
     let delta = &parsed["choices"][0]["delta"];
 
     for reasoning_key in ["reasoning_content", "reasoning"] {
-        if let Some(text) = delta.get(reasoning_key).and_then(|v| v.as_str()) {
-            if !text.is_empty() {
-                return Some(SseEvent::Reasoning(text.to_string()));
-            }
+        if let Some(text) = delta.get(reasoning_key).and_then(|v| v.as_str())
+            && !text.is_empty()
+        {
+            return Some(SseEvent::Reasoning(text.to_string()));
         }
     }
 
-    if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
-        if !text.is_empty() {
-            return Some(SseEvent::Content(text.to_string()));
-        }
+    if let Some(text) = delta.get("content").and_then(|v| v.as_str())
+        && !text.is_empty()
+    {
+        return Some(SseEvent::Content(text.to_string()));
     }
 
     None
@@ -1552,28 +1485,6 @@ mod tests {
         );
         assert_eq!(effective_parallel_workers(0), 1);
         assert_eq!(effective_parallel_workers(2), 2);
-    }
-
-    #[test]
-    fn parse_env_bool_accepts_common_true_values() {
-        assert_eq!(parse_env_bool("1"), Some(true));
-        assert_eq!(parse_env_bool("true"), Some(true));
-        assert_eq!(parse_env_bool("YES"), Some(true));
-        assert_eq!(parse_env_bool(" on "), Some(true));
-    }
-
-    #[test]
-    fn parse_env_bool_accepts_common_false_values() {
-        assert_eq!(parse_env_bool("0"), Some(false));
-        assert_eq!(parse_env_bool("false"), Some(false));
-        assert_eq!(parse_env_bool("NO"), Some(false));
-        assert_eq!(parse_env_bool(" off "), Some(false));
-    }
-
-    #[test]
-    fn parse_env_bool_rejects_unknown_values() {
-        assert_eq!(parse_env_bool(""), None);
-        assert_eq!(parse_env_bool("maybe"), None);
     }
 
     #[test]

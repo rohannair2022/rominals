@@ -24,6 +24,7 @@ Current baseline: **local AI through four backends** (Ollama, MLX, llama.cpp, Op
 |---|---|
 | `backend_rominals/src/main.rs` | Parses the arguments and starts the dashboard, ask or alerts mode. |
 | `backend_rominals/src/ask.rs` | Terminal chat with the local model, with quote and headline context for a focused ticker. |
+| `backend_rominals/src/env.rs` | Shared helpers for reading settings from environment variables. |
 | `backend_rominals/src/alerts/mod.rs` | Alerts loop: polls Finnhub, skips handled stories, sends and logs. |
 | `backend_rominals/src/alerts/significance.rs` | Decides what gets sent: the scoring prompt, default threshold, and company and sector tags. |
 

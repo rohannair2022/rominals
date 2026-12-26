@@ -10,6 +10,8 @@
 //! Results are cached for `CACHE_TTL`, and ROMINALS_GOOGLE_NEWS=off turns
 //! this off.
 
+use super::funds::Fund;
+use crate::alerts::significance::ai_company;
 use crate::api::mlx::{answer_field, answer_score, complete_once};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -29,7 +31,9 @@ const PARALLEL_SEARCHES: usize = 2;
 const PARALLEL_JUDGES: usize = 4;
 const MAX_AGE_SECONDS: i64 = 48 * 60 * 60;
 const MAX_COMPANY_STORIES: usize = 6;
-const MAX_CANDIDATES: usize = 64;
+/// For a fund, whose stories are about several companies.
+const MAX_FUND_STORIES: usize = 12;
+const MAX_CANDIDATES: usize = 72;
 /// Strongest stories given to the AI summary; the panel shows every pick.
 const MAX_PICKS: usize = 12;
 const SCREEN_MAX_TOKENS: u32 = 80;
@@ -73,8 +77,8 @@ const TOPICS: [Topic; 30] = [
     ),
     topic(
         "EXPORT CURBS",
-        3,
-        r#"("export controls" OR "export curbs") (chip OR chips OR semiconductor)"#,
+        5,
+        r#"("export controls" OR "export curbs" OR "export bill" OR "chip bill" OR "import ban") (chip OR chips OR semiconductor)"#,
     ),
     topic(
         "OPTICS",
@@ -83,8 +87,8 @@ const TOPICS: [Topic; 30] = [
     ),
     topic(
         "MEMORY",
-        2,
-        r#"(HBM OR DRAM) (Micron OR "SK Hynix" OR Samsung)"#,
+        4,
+        r#"("SK Hynix" OR Micron OR Samsung OR SanDisk) (HBM OR DRAM OR "memory chips" OR export OR ban OR license OR curbs OR China)"#,
     ),
     topic(
         "AI SERVERS",
@@ -207,7 +211,7 @@ const TOPICS: [Topic; 30] = [
 
 /// Publishers whose news reporting is worth acting on, matched on the whole
 /// name. Lower numbers win when a topic has more stories than it may keep.
-const PUBLISHERS: [(&str, u8); 38] = [
+const PUBLISHERS: [(&str, u8); 34] = [
     ("reuters", 0),
     ("bloomberg", 0),
     ("bloomberg.com", 0),
@@ -217,7 +221,6 @@ const PUBLISHERS: [(&str, u8); 38] = [
     ("ap news", 0),
     ("cnbc", 0),
     ("barron's", 1),
-    ("marketwatch", 1),
     ("the new york times", 1),
     ("the washington post", 1),
     ("bbc", 1),
@@ -231,7 +234,6 @@ const PUBLISHERS: [(&str, u8); 38] = [
     ("the economist", 1),
     ("business insider", 2),
     ("yahoo finance", 2),
-    ("benzinga", 2),
     ("nasdaq", 2),
     ("cnn", 2),
     ("fortune", 2),
@@ -244,12 +246,16 @@ const PUBLISHERS: [(&str, u8); 38] = [
     ("dcd", 2),
     ("utility dive", 2),
     ("manufacturing dive", 2),
-    ("24/7 wall st.", 3),
-    ("investing.com", 3),
 ];
 
 /// Phrases that mark stock tips, listicles and quote pages, not news.
-const FILLER: [&str; 27] = [
+const FILLER: [&str; 33] = [
+    "prediction:",
+    "i'd buy",
+    "stock a buy",
+    "screaming buy",
+    "price i expect",
+    "set you up for life",
     "should you buy",
     "time to buy",
     "stocks to buy",
@@ -352,7 +358,38 @@ pub fn fetch_topic_stories() -> Result<Vec<Story>, String> {
 }
 
 pub fn fetch_company_stories(ticker: &str, company: Option<&str>) -> Result<Vec<Story>, String> {
-    search(COMPANY_TOPIC, &company_query(ticker, company))
+    company_search(ticker, company, search)
+}
+
+/// Searches for the company or, for a fund, its holdings. Fails only when
+/// every search did.
+fn company_search(
+    ticker: &str,
+    company: Option<&str>,
+    search: impl Fn(&str, &str) -> Result<Vec<Story>, String> + Sync,
+) -> Result<Vec<Story>, String> {
+    let queries = company_queries(ticker, company);
+    let results = run_parallel(PARALLEL_SEARCHES, queries.len(), |index| {
+        search(COMPANY_TOPIC, &queries[index])
+    });
+    if results.iter().all(Result::is_err) {
+        return results.into_iter().next().unwrap_or_else(|| Ok(Vec::new()));
+    }
+    Ok(results.into_iter().flatten().flatten().collect())
+}
+
+fn company_queries(ticker: &str, company: Option<&str>) -> Vec<String> {
+    let mut queries = vec![company_query(ticker, company)];
+    queries.extend(Fund::find(ticker).map(Fund::queries).unwrap_or_default());
+    queries
+}
+
+/// The same without the cache, for when minutes matter.
+pub fn fetch_company_stories_now(
+    ticker: &str,
+    company: Option<&str>,
+) -> Result<Vec<Story>, String> {
+    company_search(ticker, company, search_now)
 }
 
 fn company_query(ticker: &str, company: Option<&str>) -> String {
@@ -363,9 +400,79 @@ fn company_query(ticker: &str, company: Option<&str>) -> String {
     }
 }
 
+/// Whether a headline names the company, by ticker or by name.
+pub fn headline_names(headline: &str, ticker: &str, company: Option<&str>) -> bool {
+    /// First words that many companies share.
+    const COMMON: [&str; 14] = [
+        "advanced",
+        "american",
+        "applied",
+        "bank",
+        "first",
+        "general",
+        "global",
+        "international",
+        "national",
+        "super",
+        "taiwan",
+        "texas",
+        "united",
+        "western",
+    ];
+    let spaced = |text: &str| {
+        let words: Vec<&str> = text
+            .split(|letter: char| !letter.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        format!(" {} ", words.join(" "))
+    };
+    let headline = spaced(headline);
+    // "SHOP.TO" and "BTC-USD" are "SHOP" and "BTC" in headlines.
+    let symbol = ticker.split(['.', '-']).next().unwrap_or(ticker);
+    if symbol.len() > 1 && headline.contains(&format!(" {symbol} ")) {
+        return true;
+    }
+    let headline = headline.to_lowercase();
+    let has = |name: &str| {
+        let name = spaced(name).to_lowercase();
+        name.trim().len() > 1 && headline.contains(&name)
+    };
+    if ai_company(ticker).is_some_and(has) {
+        return true;
+    }
+    company.map(short_company_name).is_some_and(|name| {
+        let first = name.split_whitespace().next().unwrap_or_default();
+        let distinct = first.len() > 4 && !COMMON.contains(&first.to_lowercase().as_str());
+        has(&name) || (distinct && has(first))
+    })
+}
+
+/// Whether a headline is about the stock or, for a fund, one of its holdings.
+pub fn is_about(headline: &str, ticker: &str, company: Option<&str>) -> bool {
+    headline_names(headline, ticker, company)
+        || Fund::find(ticker).is_some_and(|fund| fund.named_in(headline))
+}
+
+/// How prompts introduce a stock: `NVDA (NVIDIA Corporation)`. For a fund it
+/// says what is in it, as the model can't know.
+pub fn subject(ticker: &str, company: Option<&str>) -> String {
+    let holdings =
+        Fund::find(ticker).map(|fund| format!("a fund that mainly holds {}", fund.holding_names()));
+    let details: Vec<String> = company
+        .map(str::to_string)
+        .into_iter()
+        .chain(holdings)
+        .collect();
+    if details.is_empty() {
+        ticker.to_string()
+    } else {
+        format!("{ticker} ({})", details.join(", "))
+    }
+}
+
 /// `Applied Optoelectronics, Inc.` -> `Applied Optoelectronics`, the way
 /// headlines write it.
-fn short_company_name(name: &str) -> String {
+pub fn short_company_name(name: &str) -> String {
     let mut words: Vec<&str> = name
         .split(',')
         .next()
@@ -462,7 +569,7 @@ fn download(query: &str) -> Result<String, Box<dyn Error>> {
     Ok(feed)
 }
 
-fn parse_feed(topic: &str, feed: &str) -> Vec<Story> {
+pub fn parse_feed(topic: &str, feed: &str) -> Vec<Story> {
     feed.split("<item>")
         .skip(1)
         .filter_map(|item| {
@@ -500,15 +607,17 @@ fn tag_text(item: &str, tag: &str) -> Option<String> {
         .strip_prefix("<![CDATA[")
         .and_then(|text| text.strip_suffix("]]>"))
         .unwrap_or(text);
-    Some(
-        text.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&apos;", "'")
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&"),
-    )
+    Some(decode_named_entities(text))
+}
+
+pub fn decode_named_entities(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
 }
 
 fn publisher_rank(source: &str) -> Option<u8> {
@@ -524,7 +633,7 @@ pub fn is_filler(headline: &str) -> bool {
     FILLER.iter().any(|phrase| headline.contains(phrase))
 }
 
-fn key_words(headline: &str) -> HashSet<String> {
+pub fn key_words(headline: &str) -> HashSet<String> {
     headline
         .to_lowercase()
         .split(|letter: char| !letter.is_alphanumeric())
@@ -534,7 +643,7 @@ fn key_words(headline: &str) -> HashSet<String> {
 }
 
 /// True when two headlines share most of their words.
-fn same_story(left: &HashSet<String>, right: &HashSet<String>) -> bool {
+pub fn same_story(left: &HashSet<String>, right: &HashSet<String>) -> bool {
     let shared = left.intersection(right).count();
     let smaller = left.len().min(right.len());
     smaller > 0 && shared * 10 >= smaller * 6 && shared >= 3
@@ -575,8 +684,18 @@ pub fn latest_headlines(stories: &[Story], now: i64) -> Vec<Story> {
 }
 
 /// Applies the publisher, age, headline and duplicate rules, then keeps each
-/// topic's best stories.
-pub fn select_candidates(stories: Vec<Story>, now: i64) -> Vec<Story> {
+/// topic's best stories: those about the stock on screen first, then by
+/// publisher and age.
+pub fn select_candidates(
+    ticker: &str,
+    company: Option<&str>,
+    stories: Vec<Story>,
+    now: i64,
+) -> Vec<Story> {
+    let company_limit = match Fund::find(ticker) {
+        Some(_) => MAX_FUND_STORIES,
+        None => MAX_COMPANY_STORIES,
+    };
     let mut ranked: Vec<(u8, Story)> = stories
         .into_iter()
         .filter(|story| {
@@ -594,6 +713,7 @@ pub fn select_candidates(stories: Vec<Story>, now: i64) -> Vec<Story> {
     ranked.sort_by_key(|(rank, story)| {
         (
             topic_order(&story.topic),
+            !is_about(&story.headline, ticker, company),
             *rank,
             std::cmp::Reverse(story.datetime),
         )
@@ -606,7 +726,7 @@ pub fn select_candidates(stories: Vec<Story>, now: i64) -> Vec<Story> {
         let limit = TOPICS
             .iter()
             .find(|topic| topic.name == story.topic)
-            .map_or(MAX_COMPANY_STORIES, |topic| topic.limit);
+            .map_or(company_limit, |topic| topic.limit);
         let count = kept_per_topic.entry(story.topic.clone()).or_default();
         let words = key_words(&story.headline);
         if *count >= limit || seen.iter().any(|other| same_story(other, &words)) {
@@ -706,10 +826,10 @@ fn screen_prompt(ticker: &str, company: Option<&str>, story: &Story) -> String {
     // The reason comes before the direction so that the two agree, and the
     // headline comes last so the server can reuse the rest from its cache.
     format!(
-        "You score news for a trader who holds {ticker}{company}. How much could the \
+        "You score news for a trader who holds {subject}. How much could the \
 headline move {ticker}'s share price in the next few days?\n\
 \n\
-9-10: major news about {ticker} itself\n\
+9-10: major news about {ticker} itself{holdings}\n\
 6-8: clear effect on {ticker}'s sales, costs, sector or valuation, such as new rules, \
 customer spending, a rival's or supplier's results, or interest rates; or a major \
 event that moves the whole stock market\n\
@@ -723,7 +843,12 @@ EFFECT: UP, DOWN or MIXED, what that reason means for {ticker}'s share price. \
 MIXED when unsure\n\
 \n\
 Headline: {headline} ({source})",
-        company = company.map(|name| format!(" ({name})")).unwrap_or_default(),
+        subject = subject(ticker, company),
+        holdings = if Fund::find(ticker).is_some() {
+            ", or about a company it mainly holds"
+        } else {
+            ""
+        },
         headline = story.headline,
         source = story.source,
     )
@@ -755,6 +880,7 @@ pub struct Watch {
     company: Option<String>,
     seen: HashSet<String>,
     next_topic: usize,
+    next_query: usize,
 }
 
 impl Watch {
@@ -765,6 +891,7 @@ impl Watch {
             company: company.map(str::to_string),
             seen: stories.iter().map(|story| story.headline.clone()).collect(),
             next_topic: 0,
+            next_query: 0,
         }
     }
 
@@ -773,12 +900,16 @@ impl Watch {
     /// Market News panel. After a failed check the same story can come again.
     pub fn check(&mut self, on_pick: impl Fn(&Story) + Sync) -> Result<Vec<Story>, String> {
         let company = self.company.as_deref();
-        let mut found = search_now(COMPANY_TOPIC, &company_query(&self.ticker, company))?;
+        // A fund has several; one at a time keeps the number of searches down.
+        let queries = company_queries(&self.ticker, company);
+        let query = &queries[self.next_query % queries.len()];
+        let mut found = search_now(COMPANY_TOPIC, query)?;
         for step in 0..TOPICS_PER_CHECK {
             let topic = &TOPICS[(self.next_topic + step) % TOPICS.len()];
             found.extend(search_now(topic.name, topic.query)?);
         }
         self.next_topic = (self.next_topic + TOPICS_PER_CHECK) % TOPICS.len();
+        self.next_query += 1;
 
         let now = Utc::now().timestamp();
         let new = self.unseen(&found, now);
@@ -799,7 +930,7 @@ impl Watch {
             })
             .cloned()
             .collect();
-        select_candidates(new, now)
+        select_candidates(&self.ticker, self.company.as_deref(), new, now)
     }
 }
 
@@ -873,6 +1004,8 @@ mod tests {
     fn candidates_drop_untrusted_old_filler_and_repeated_stories() {
         let now = 1_000_000;
         let kept = select_candidates(
+            "AAOI",
+            Some("Applied Optoelectronics, Inc."),
             vec![
                 story(
                     "AI CHIPS",
@@ -961,11 +1094,13 @@ mod tests {
     #[test]
     fn a_topic_keeps_its_best_publishers_up_to_its_limit() {
         let kept = select_candidates(
+            "AAOI",
+            Some("Applied Optoelectronics, Inc."),
             vec![
                 story(
                     "TAIWAN",
                     "Island drills begin near Taipei harbour",
-                    "Benzinga",
+                    "Yahoo Finance",
                     100,
                 ),
                 story(
@@ -1069,5 +1204,45 @@ mod tests {
         assert!(company.contains("AAOI wins order (Reuters, Dec 22)") && !company.contains("Fed"));
         assert!(context_block(&stories, false).unwrap().contains("[FED]"));
         assert!(context_block(&[], false).is_none());
+    }
+
+    #[test]
+    fn a_funds_stories_are_about_its_holdings() {
+        assert_eq!(company_queries("NVDA", None).len(), 1);
+        assert_eq!(company_queries("DRAM", None).len(), 3);
+        assert_eq!(subject("SPY", None), "SPY");
+        assert!(subject("DRAM", Some("Roundhill Memory ETF")).contains("mainly holds Micron, SK"));
+
+        // The newer stories of better publishers don't push out the one that
+        // names a holding.
+        let mut stories: Vec<Story> = ["Rare earths", "Tariff truce", "Dutch tools", "Gulf deal"]
+            .iter()
+            .chain(&["Senate vote", "Lobby spending"])
+            .map(|subject| story("EXPORT CURBS", subject, "Reuters", 100))
+            .collect();
+        let hynix = "SK hynix sinks on China chip bill";
+        stories.push(story("EXPORT CURBS", hynix, "Yahoo Finance", 50));
+        let first = |ticker| select_candidates(ticker, None, stories.clone(), 100)[0].clone();
+        assert_eq!(first("DRAM").headline, hynix);
+        assert_ne!(first("NVDA").headline, hynix);
+    }
+
+    /// Prints what Market Movers shows for a stock:
+    /// `cargo test live_movers -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the network and the local model"]
+    fn live_movers() {
+        let ticker = std::env::var("ROMINALS_TEST_TICKERS").unwrap_or_else(|_| "DRAM".into());
+        crate::api::mlx::ensure_llm_ready(|_| {}).unwrap();
+        let mut stories = fetch_company_stories(&ticker, None).unwrap();
+        stories.extend(fetch_topic_stories().unwrap());
+        let candidates = select_candidates(&ticker, None, stories, Utc::now().timestamp());
+        println!("== {ticker}: {} judged", candidates.len());
+        for story in screen(&ticker, None, &candidates, |_| {}).unwrap() {
+            println!(
+                "{:?} [{}] {} ({})\n     {}",
+                story.impact, story.topic, story.headline, story.source, story.reason
+            );
+        }
     }
 }

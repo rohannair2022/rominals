@@ -1,3 +1,5 @@
+use super::news::without_blocked;
+use crate::env::parse_env_bool;
 use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -96,6 +98,7 @@ impl FinnhubClient {
     pub fn news(&self, category: &str) -> Result<Value, Box<dyn Error>> {
         let category = non_empty_param("category", category)?;
         self.get_json("news", vec![("category", category)])
+            .map(without_blocked)
     }
 
     pub fn company_news(
@@ -105,6 +108,7 @@ impl FinnhubClient {
         to: &str,
     ) -> Result<Value, Box<dyn Error>> {
         self.get_json("company-news", symbol_with_date_params(symbol, from, to)?)
+            .map(without_blocked)
     }
 
     pub fn peers(&self, symbol: &str) -> Result<Value, Box<dyn Error>> {
@@ -445,15 +449,6 @@ fn link_context_config_from_env() -> LinkContextConfig {
         max_chars_per_url,
         max_total_chars_per_scope,
         max_fetch_bytes,
-    }
-}
-
-fn parse_env_bool(raw: &str) -> Option<bool> {
-    let normalized = raw.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
     }
 }
 
@@ -879,13 +874,5 @@ mod tests {
         assert!(context.contains("Source 1: https://one.test"));
         assert!(context.contains("Source 2: https://two.test"));
         assert!(!context.contains("Source 3: https://three.test"));
-    }
-
-    #[test]
-    fn parse_env_bool_accepts_common_values() {
-        assert_eq!(parse_env_bool("true"), Some(true));
-        assert_eq!(parse_env_bool("0"), Some(false));
-        assert_eq!(parse_env_bool("off"), Some(false));
-        assert_eq!(parse_env_bool("nope"), None);
     }
 }

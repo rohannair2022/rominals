@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+  <title>Example Business</title>
+  <link>https://example.com</link>
+  <description>Fixture</description>
+  <item>
+    <title><![CDATA[Nvidia & AMD rise as chip demand grows]]></title>
+    <link>https://example.com/story?id=1&amp;utm_source=rss</link>
+    <description>&lt;p&gt;Shares rose 3% after the bill&amp;#8217;s delay.&lt;/p&gt;</description>
+    <pubDate>Wed, 23 Dec 2026 14:00:00 GMT</pubDate>
+  </item>
+  <item>
+    <title>No date on this one</title>
+    <link>https://example.com/story?id=2&amp;utm_source=rss</link>
+  </item>
+  <item>
+    <title>Dated next year</title>
+    <link>https://example.com/story?id=3</link>
+    <pubDate>Thu, 23 Dec 2027 14:00:00 GMT</pubDate>
+  </item>
+  <item>
+    <title>No link, so the id is used</title>
+    <guid isPermaLink="true">https://example.com/story?id=4</guid>
+    <pubDate>Wed, 23 Dec 2026 13:00:00 GMT</pubDate>
+  </item>
+  <item>
+    <link>https://example.com/no-headline</link>
+  </item>
+  <item>
+    <title>Date without a time zone</title>
+    <link>https://example.com/story?id=5</link>
+    <pubDate>2026-12-23 14:00:00</pubDate>
+  </item>
+</channel>
+</rss>

@@ -65,8 +65,9 @@ pub struct Candle {
     pub close: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CandleRange {
+    #[default]
     Day,
     Week,
     Month,
@@ -85,18 +86,6 @@ impl CandleRange {
             Self::Year => 3,
             Self::All => 4,
         }
-    }
-
-    pub fn from_index(index: usize) -> Self {
-        Self::ORDERED.get(index).copied().unwrap_or(Self::Day)
-    }
-
-    pub fn next(self) -> Self {
-        Self::from_index((self.index() + 1) % Self::ORDERED.len())
-    }
-
-    pub fn prev(self) -> Self {
-        Self::from_index((self.index() + Self::ORDERED.len() - 1) % Self::ORDERED.len())
     }
 
     pub fn tab_label(self) -> &'static str {
@@ -127,12 +116,6 @@ impl CandleRange {
             Self::Year => ("1y", "1d"),
             Self::All => ("max", "1wk"),
         }
-    }
-}
-
-impl Default for CandleRange {
-    fn default() -> Self {
-        Self::Day
     }
 }
 
@@ -168,7 +151,7 @@ fn safe_ratio(numerator: f64, denominator: f64) -> Option<f64> {
     }
 }
 
-fn percent_change(current: Option<f64>, baseline: Option<f64>) -> Option<f64> {
+pub fn percent_change(current: Option<f64>, baseline: Option<f64>) -> Option<f64> {
     let (current, baseline) = (current?, baseline?);
     safe_ratio(current - baseline, baseline).map(|value| value * 100.0)
 }

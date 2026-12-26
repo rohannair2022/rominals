@@ -10,6 +10,8 @@ pub(super) const DIM: Color = Color::Rgb(135, 125, 110);
 pub(super) const UP: Color = Color::Rgb(0, 214, 90);
 pub(super) const DOWN: Color = Color::Rgb(255, 70, 60);
 pub(super) const YELLOW: Color = Color::Rgb(255, 221, 51);
+pub(super) const CYAN: Color = Color::Rgb(80, 200, 255);
+pub(super) const MAGENTA: Color = Color::Rgb(225, 120, 255);
 pub(super) const MENU_BAR: Color = Color::Rgb(140, 14, 20);
 pub(super) const PANEL_BAR: Color = Color::Rgb(44, 44, 48);
 

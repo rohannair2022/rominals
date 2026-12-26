@@ -1,12 +1,20 @@
+use super::candles;
+use super::indicators::{self, EntrySetup, Overlay};
 use crate::api::finnhub::{FinnhubSnapshot, finnhub_dataset_titles};
-use crate::api::google_news::{Story, same_headline};
+use crate::api::google_news::{Story, key_words, same_story};
 use crate::api::mlx::worker_section_titles;
-use crate::api::news::MARKET_NEWS_TITLE;
+use crate::api::news::{MARKET_NEWS_TITLE, NewsItem};
+use crate::api::news_store::clean_url;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
+use crate::watch::notes::ChartNote;
+use crate::watch::{MAX_TICKERS, StockMove, WatchEvent, WatchQuote};
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::cell::Cell;
+use std::collections::HashMap;
 
+/// Most stories a news panel keeps, newest first.
+pub(crate) const MAX_NEWS_ROWS: usize = 400;
 /// The first entry in the data menu. It comes from Google News; the rest are
 /// Finnhub datasets.
 pub(crate) const MARKET_MOVERS_TITLE: &str = "Market Movers";
@@ -14,7 +22,6 @@ pub(crate) const MARKET_MOVERS_TITLE: &str = "Market Movers";
 pub(crate) struct MlxSectionState {
     pub(crate) title: String,
     pub(crate) content: Option<String>,
-    pub(crate) scroll: u16,
 }
 
 pub(crate) struct FinnhubDatasetState {
@@ -33,6 +40,7 @@ pub(crate) struct YahooLivePoint {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MainTab {
     Market,
+    Watchlist,
     Summary,
 }
 
@@ -64,6 +72,12 @@ pub(crate) struct App {
     pub(crate) movers_live: Option<String>,
     /// The same for the two Finnhub news panels.
     pub(crate) news_live: Option<String>,
+    /// The same for the RSS feeds in Market News.
+    pub(crate) feeds_live: Option<String>,
+    /// State of the background alerts, or their problem. None when off.
+    pub(crate) alerts: Option<Result<String, String>>,
+    /// RSS stories, kept apart so that loading a ticker doesn't lose them.
+    pub(crate) feed_rows: Vec<Value>,
     /// Furthest the visible panel can scroll, set each time it is drawn.
     pub(crate) scroll_max: Cell<u16>,
     pub(crate) summary: SummaryState,
@@ -74,16 +88,33 @@ pub(crate) struct App {
     pub(crate) yahoo_candles: Vec<Candle>,
     pub(crate) yahoo_live_prices: Vec<YahooLivePoint>,
     pub(crate) yahoo_range: CandleRange,
+    /// Indicator lines on the price chart.
+    pub(crate) overlay: Overlay,
+    /// Shown in the menu bar while it lasts.
+    pub(crate) entry_setup: Option<EntrySetup>,
+    /// The last setup the bell rang for.
+    pub(crate) rung_setup: Option<(String, i64)>,
     pub(crate) analysis_loading: bool,
     pub(crate) analysis_request_id: u64,
-    pub(crate) analysis_error: Option<String>,
-    pub(crate) mlx_status: Option<String>,
     pub(crate) mlx_sections: Vec<MlxSectionState>,
-    pub(crate) active_mlx_section_index: usize,
     pub(crate) finnhub_status: Option<String>,
     pub(crate) finnhub_datasets: Vec<FinnhubDatasetState>,
     pub(crate) active_finnhub_dataset_index: usize,
     pub(crate) comparison_ticker: Option<String>,
+    /// Tickers the user follows, in the order they were added.
+    pub(crate) watchlist: Vec<String>,
+    /// Set by the keys; the main loop then saves the list.
+    pub(crate) watchlist_changed: bool,
+    pub(crate) watch_selected: usize,
+    pub(crate) watch_quotes: HashMap<String, Result<WatchQuote, String>>,
+    /// Each stock's newest massive move.
+    pub(crate) watch_moves: HashMap<String, StockMove>,
+    /// Stocks with a move the user has not looked at yet.
+    pub(crate) unseen_moves: Vec<String>,
+    /// News behind the moves on the chart, for this ticker and range.
+    pub(crate) chart_notes: Vec<ChartNote>,
+    /// The quote refresh under way, so that slow ones don't pile up.
+    pub(crate) quote_in_flight: Option<(String, CandleRange)>,
     pub(crate) error: Option<String>,
 }
 
@@ -116,21 +147,23 @@ impl Default for App {
             new_movers: 0,
             movers_live: None,
             news_live: None,
+            feeds_live: None,
+            alerts: None,
+            feed_rows: Vec::new(),
             scroll_max: Cell::new(u16::MAX),
             yahoo_range: CandleRange::default(),
+            overlay: Overlay::default(),
+            entry_setup: None,
+            rung_setup: None,
             analysis_loading: false,
             analysis_request_id: 0,
-            analysis_error: None,
-            mlx_status: None,
             mlx_sections: worker_section_titles()
                 .into_iter()
                 .map(|title| MlxSectionState {
                     title,
                     content: None,
-                    scroll: 0,
                 })
                 .collect(),
-            active_mlx_section_index: 0,
             finnhub_status: None,
             finnhub_datasets: std::iter::once(MARKET_MOVERS_TITLE.to_string())
                 .chain(finnhub_dataset_titles())
@@ -143,6 +176,14 @@ impl Default for App {
                 .collect(),
             active_finnhub_dataset_index: 0,
             comparison_ticker,
+            watchlist: Vec::new(),
+            watchlist_changed: false,
+            watch_selected: 0,
+            watch_quotes: HashMap::new(),
+            watch_moves: HashMap::new(),
+            unseen_moves: Vec::new(),
+            chart_notes: Vec::new(),
+            quote_in_flight: None,
             error: None,
         }
     }
@@ -156,19 +197,134 @@ impl App {
             return false;
         }
         self.yahoo_range = range;
+        // The old candles and change belong to the old range.
+        self.quote = None;
+        self.yahoo_candles.clear();
+        self.chart_notes.clear();
+        true
+    }
+
+    /// Adds a ticker to the watchlist and selects it.
+    pub(crate) fn watch(&mut self, ticker: &str) {
+        if let Some(index) = self.watchlist.iter().position(|known| known == ticker) {
+            self.watch_selected = index;
+            return;
+        }
+        if self.watchlist.len() >= MAX_TICKERS {
+            self.error = Some(format!("The watchlist is full ({MAX_TICKERS} stocks)."));
+            return;
+        }
+        self.watchlist.push(ticker.to_string());
+        self.watch_selected = self.watchlist.len() - 1;
+        self.watchlist_changed = true;
+    }
+
+    pub(crate) fn unwatch_selected(&mut self) {
+        if self.watch_selected >= self.watchlist.len() {
+            return;
+        }
+        let ticker = self.watchlist.remove(self.watch_selected);
+        self.watch_quotes.remove(&ticker);
+        self.watch_moves.remove(&ticker);
+        self.unseen_moves.retain(|unseen| *unseen != ticker);
+        self.watch_selected = self
+            .watch_selected
+            .min(self.watchlist.len().saturating_sub(1));
+        self.watchlist_changed = true;
+    }
+
+    /// Opens the watchlist, or goes back to the Market tab.
+    pub(crate) fn toggle_watchlist(&mut self) {
+        if self.active_tab == MainTab::Watchlist {
+            self.active_tab = MainTab::Market;
+            return;
+        }
+        self.active_tab = MainTab::Watchlist;
+        // Go to the newest move, if one brought the user here.
+        if let Some(index) = self
+            .unseen_moves
+            .last()
+            .and_then(|ticker| self.watchlist.iter().position(|known| known == ticker))
+        {
+            self.watch_selected = index;
+        }
+        self.unseen_moves.clear();
+    }
+
+    /// The stock's massive move, unless it is from an earlier trading day.
+    pub(crate) fn move_today(&self, ticker: &str) -> Option<&StockMove> {
+        let Some(Ok(quote)) = self.watch_quotes.get(ticker) else {
+            return None;
+        };
+        self.watch_moves
+            .get(ticker)
+            .filter(|stock_move| stock_move.day == quote.day)
+    }
+
+    /// Returns true when the bell should ring for a new move.
+    pub(crate) fn apply_watch_event(&mut self, event: WatchEvent) -> bool {
+        let ticker = match &event {
+            WatchEvent::Quote { ticker, .. } => ticker,
+            WatchEvent::Move { stock_move, .. } => &stock_move.ticker,
+        };
+        // It may have been removed while its quote was on the way.
+        if !self.watchlist.contains(ticker) {
+            return false;
+        }
+        match event {
+            WatchEvent::Quote { ticker, result } => {
+                self.watch_quotes.insert(ticker, result);
+                false
+            }
+            WatchEvent::Move { stock_move, fresh } => {
+                let ticker = stock_move.ticker.clone();
+                // The search for an older move can end after a newer one began.
+                if self
+                    .watch_moves
+                    .get(&ticker)
+                    .is_none_or(|known| known.id <= stock_move.id)
+                {
+                    self.watch_moves.insert(ticker.clone(), *stock_move);
+                }
+                if fresh && self.active_tab != MainTab::Watchlist {
+                    self.unseen_moves.retain(|unseen| *unseen != ticker);
+                    self.unseen_moves.push(ticker);
+                }
+                fresh
+            }
+        }
+    }
+
+    /// Looks for an entry setup in the loaded candles. Returns true when
+    /// the bell should ring for a new one.
+    pub(crate) fn update_entry_setup(&mut self, now: i64) -> bool {
+        /// Older intraday prices mean the market is closed.
+        const MAX_AGE_SECONDS: i64 = 10 * 60;
+        const QUIET_SECONDS: i64 = 10 * 60;
+        let current = self.yahoo_range != CandleRange::Day
+            || self
+                .yahoo_candles
+                .last()
+                .is_some_and(|candle| now - candle.timestamp <= MAX_AGE_SECONDS);
+        self.entry_setup = candles::finished(&self.yahoo_candles, self.yahoo_range)
+            .filter(|_| current)
+            .and_then(|finished| indicators::entry_setup(&finished));
+        let (Some(setup), Some(ticker)) = (self.entry_setup, &self.active_ticker) else {
+            return false;
+        };
+        // Choppy prices can bring one after another; one beep covers them.
+        let rung = self.rung_setup.as_ref().is_some_and(|(last, time)| {
+            last == ticker && (setup.timestamp - time).abs() < QUIET_SECONDS
+        });
+        if rung {
+            return false;
+        }
+        self.rung_setup = Some((ticker.clone(), setup.timestamp));
         true
     }
 
     pub(crate) fn yahoo_range_index(&self) -> usize {
         self.yahoo_range.index()
-    }
-
-    pub(crate) fn next_yahoo_range(&mut self) -> bool {
-        self.set_yahoo_range(self.yahoo_range.next())
-    }
-
-    pub(crate) fn prev_yahoo_range(&mut self) -> bool {
-        self.set_yahoo_range(self.yahoo_range.prev())
     }
 
     pub(crate) fn push_yahoo_live_price(&mut self, timestamp_ms: i64, price: f64) {
@@ -192,7 +348,7 @@ impl App {
     pub(crate) fn toggle_tab(&mut self) {
         self.active_tab = match self.active_tab {
             MainTab::Market => MainTab::Summary,
-            MainTab::Summary => MainTab::Market,
+            MainTab::Summary | MainTab::Watchlist => MainTab::Market,
         };
     }
 
@@ -208,6 +364,7 @@ impl App {
     pub(crate) fn active_scroll_mut(&mut self) -> Option<&mut u16> {
         match self.active_tab {
             MainTab::Summary => Some(&mut self.summary.scroll),
+            MainTab::Watchlist => None,
             MainTab::Market => self
                 .active_finnhub_dataset_mut()
                 .map(|dataset| &mut dataset.scroll),
@@ -217,6 +374,13 @@ impl App {
     /// Moves the visible panel by `rows`, starting from what is on screen: a
     /// stored position past the end would swallow the first presses back up.
     pub(crate) fn scroll_by(&mut self, rows: i16) {
+        if self.active_tab == MainTab::Watchlist {
+            self.watch_selected = self
+                .watch_selected
+                .saturating_add_signed(rows.into())
+                .min(self.watchlist.len().saturating_sub(1));
+            return;
+        }
         let max = self.scroll_max.get();
         if let Some(scroll) = self.active_scroll_mut() {
             *scroll = (*scroll).min(max).saturating_add_signed(rows).min(max);
@@ -224,43 +388,9 @@ impl App {
     }
 
     pub(crate) fn reset_mlx_sections(&mut self) {
-        self.active_mlx_section_index = 0;
         for section in &mut self.mlx_sections {
             section.content = None;
-            section.scroll = 0;
         }
-    }
-
-    pub(crate) fn set_active_mlx_section_index(&mut self, index: usize) {
-        if self.mlx_sections.is_empty() {
-            self.active_mlx_section_index = 0;
-            return;
-        }
-
-        self.active_mlx_section_index = index.min(self.mlx_sections.len() - 1);
-    }
-
-    pub(crate) fn next_mlx_section(&mut self) {
-        if self.mlx_sections.is_empty() {
-            return;
-        }
-        self.active_mlx_section_index =
-            (self.active_mlx_section_index + 1) % self.mlx_sections.len();
-    }
-
-    pub(crate) fn prev_mlx_section(&mut self) {
-        if self.mlx_sections.is_empty() {
-            return;
-        }
-        if self.active_mlx_section_index == 0 {
-            self.active_mlx_section_index = self.mlx_sections.len() - 1;
-        } else {
-            self.active_mlx_section_index -= 1;
-        }
-    }
-
-    pub(crate) fn active_mlx_section_mut(&mut self) -> Option<&mut MlxSectionState> {
-        self.mlx_sections.get_mut(self.active_mlx_section_index)
     }
 
     pub(crate) fn reset_finnhub_datasets(&mut self) {
@@ -273,6 +403,7 @@ impl App {
             dataset.scroll = 0;
             dataset.is_error = false;
         }
+        self.add_news(MARKET_NEWS_TITLE, self.feed_rows.clone(), false);
     }
 
     pub(crate) fn set_market_movers(&mut self, result: Result<String, String>) {
@@ -332,26 +463,84 @@ impl App {
         // After a failed first load everything is unseen, so nothing is marked.
         let mark = live && loaded.is_some();
         let mut rows = loaded.unwrap_or_default();
-        // Finnhub stories have ids; Google ones are compared by headline.
-        let same = |left: &Value, right: &Value| match (left["id"].as_i64(), right["id"].as_i64()) {
-            (Some(left), Some(right)) => left == right,
-            _ => same_headline(
-                left["headline"].as_str().unwrap_or_default(),
-                right["headline"].as_str().unwrap_or_default(),
-            ),
+        // Finnhub stories have ids, and feed stories have negative ones. Within
+        // a source those decide; across sources the link or headline does.
+        let key = |row: &Value| {
+            (
+                row["id"].as_i64().unwrap_or(0),
+                clean_url(row["url"].as_str().unwrap_or_default()),
+                key_words(row["headline"].as_str().unwrap_or_default()),
+            )
         };
+        let mut known: Vec<_> = rows.iter().map(key).collect();
         let before = rows.len();
         for mut row in latest {
-            if row["headline"].is_string() && !rows.iter().any(|other| same(other, &row)) {
-                if mark {
-                    row["added"] = Utc::now().timestamp().into();
-                }
-                rows.push(row);
+            if !row["headline"].is_string() {
+                continue;
             }
+            let (id, url, words) = key(&row);
+            let same_id = |other: i64| id != 0 && other == id;
+            let same_url = |other: &str| !url.is_empty() && other == url;
+            if known
+                .iter()
+                .any(|(other_id, other_url, _)| same_id(*other_id) || same_url(other_url))
+                || known.iter().any(|(other_id, _, other_words)| {
+                    id.signum() * other_id.signum() != 1 && same_story(other_words, &words)
+                })
+            {
+                continue;
+            }
+            if mark {
+                row["added"] = Utc::now().timestamp().into();
+            }
+            rows.push(row);
+            known.push((id, url, words));
         }
         if rows.len() > before {
+            if rows.len() > MAX_NEWS_ROWS {
+                rows.sort_by_key(|row| std::cmp::Reverse(row["datetime"].as_i64().unwrap_or(0)));
+                rows.truncate(MAX_NEWS_ROWS);
+            }
             slot.content = Some(Value::Array(rows).to_string());
             slot.is_error = false;
+        }
+    }
+
+    /// Adds RSS stories to the Market News panel. They don't belong to a
+    /// ticker, so they are kept when another one is loaded.
+    pub(crate) fn add_feed_news(&mut self, items: &[NewsItem], live: bool) {
+        let now = Utc::now().timestamp();
+        let rows: Vec<Value> = items
+            .iter()
+            .map(|item| {
+                let mut row = json!({
+                    "id": -item.id,
+                    "datetime": item.time(),
+                    "undated": item.datetime == 0,
+                    "headline": item.headline,
+                    "source": item.source,
+                    "url": item.url,
+                });
+                if live {
+                    row["added"] = now.into();
+                }
+                row
+            })
+            .collect();
+        self.feed_rows.extend(rows.iter().cloned());
+        self.feed_rows
+            .sort_by_key(|row| std::cmp::Reverse(row["datetime"].as_i64().unwrap_or(0)));
+        self.feed_rows.truncate(MAX_NEWS_ROWS);
+        self.add_news(MARKET_NEWS_TITLE, rows, false);
+    }
+
+    pub(crate) fn open_market_news(&mut self) {
+        if let Some(index) = self
+            .finnhub_datasets
+            .iter()
+            .position(|slot| slot.title == MARKET_NEWS_TITLE)
+        {
+            self.active_finnhub_dataset_index = index;
         }
     }
 
@@ -385,12 +574,13 @@ impl App {
             .finnhub_datasets
             .iter_mut()
             .skip(1)
-            .zip(snapshot.datasets.into_iter())
+            .zip(snapshot.datasets)
         {
             slot.title = data.title;
             slot.content = Some(data.content);
             slot.is_error = data.is_error;
         }
+        self.add_news(MARKET_NEWS_TITLE, self.feed_rows.clone(), false);
     }
 
     pub(crate) fn set_active_finnhub_dataset_index(&mut self, index: usize) {
@@ -431,6 +621,52 @@ impl App {
 mod tests {
     use super::*;
     use crate::api::google_news::Impact;
+
+    #[test]
+    fn feed_news_joins_market_news_and_survives_a_ticker_change() {
+        let item = |id: i64, headline: &str, datetime: i64| NewsItem {
+            id,
+            headline: headline.to_string(),
+            url: format!("https://a.com/{id}"),
+            datetime,
+            first_seen_at: 500,
+            ..NewsItem::default()
+        };
+        let headlines = |app: &App| -> Vec<String> {
+            let slot = app
+                .finnhub_datasets
+                .iter()
+                .find(|slot| slot.title == MARKET_NEWS_TITLE)
+                .unwrap();
+            let mut rows: Vec<Value> =
+                serde_json::from_str(slot.content.as_ref().unwrap()).unwrap();
+            rows.sort_by_key(|row| std::cmp::Reverse(row["datetime"].as_i64()));
+            rows.iter()
+                .map(|row| row["headline"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut app = App::default();
+        app.add_feed_news(&[item(1, "Oil prices jump on supply fears", 100)], false);
+        app.add_feed_news(&[item(2, "Undated story", 0)], true);
+        assert_eq!(
+            headlines(&app),
+            ["Undated story", "Oil prices jump on supply fears"]
+        );
+        app.reset_finnhub_datasets();
+        assert_eq!(headlines(&app).len(), 2);
+        // Another source's version of a story, by link or by headline.
+        app.add_news(
+            MARKET_NEWS_TITLE,
+            vec![
+                json!({"id": 7, "headline": "Oil prices jump on new supply fears", "datetime": 90}),
+                json!({"id": 8, "headline": "Renamed", "url": "https://a.com/2?mod=rss"}),
+                json!({"id": 1, "headline": "Same number, other source", "datetime": 900}),
+            ],
+            true,
+        );
+        assert_eq!(headlines(&app).len(), 3);
+        assert_eq!(headlines(&app)[0], "Same number, other source");
+    }
 
     #[test]
     fn market_news_combines_finnhub_and_google_without_repeats() {

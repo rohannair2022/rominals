@@ -9,6 +9,7 @@
 //!   WhatsApp may already have received the message, and a retry could post
 //!   it twice.
 
+use crate::env::env_value;
 use std::error::Error;
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
@@ -49,13 +50,6 @@ pub fn is_group_jid(target: &str) -> bool {
     }
 }
 
-fn env_value(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
 /// `docker` from PATH, or Docker Desktop's CLI where the installer puts it.
 fn default_docker_bin() -> String {
     if let Some(local) = env_value("LOCALAPPDATA") {
@@ -65,6 +59,18 @@ fn default_docker_bin() -> String {
         }
     }
     "docker".to_string()
+}
+
+/// Keeps the program away from the console the dashboard is drawn in.
+fn hide_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 impl OpenClawSender {
@@ -151,16 +157,17 @@ impl OpenClawSender {
         let Some(container) = &self.container else {
             return Ok(());
         };
-        let output = Command::new(&self.bin)
+        let mut command = Command::new(&self.bin);
+        command
             .args(["inspect", "-f", "{{.State.Running}}", container])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| {
-                io::Error::other(format!(
-                    "Could not run '{}': {err}. Install or start Docker Desktop.",
-                    self.bin
-                ))
-            })?;
+            .stdin(Stdio::null());
+        hide_window(&mut command);
+        let output = command.output().map_err(|err| {
+            io::Error::other(format!(
+                "Could not run '{}': {err}. Install or start Docker Desktop.",
+                self.bin
+            ))
+        })?;
         if String::from_utf8_lossy(&output.stdout).trim() == "true" {
             Ok(())
         } else {
@@ -197,12 +204,7 @@ impl OpenClawSender {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
+        hide_window(&mut command);
         let mut child = command.spawn()?;
 
         // Drain both pipes on their own threads so a chatty CLI can't block

@@ -1,4 +1,4 @@
-use super::state::App;
+use super::state::{App, MainTab};
 use crate::api::yahoo::CandleRange;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -28,6 +28,18 @@ where
     true
 }
 
+/// Refetches the active ticker when the range really changed.
+fn change_range<F>(app: &mut App, range: CandleRange, fetch_quote: F)
+where
+    F: Fn(&mut App, &str, bool),
+{
+    if app.set_yahoo_range(range)
+        && let Some(ticker) = app.active_ticker.clone()
+    {
+        fetch_quote(app, &ticker, false);
+    }
+}
+
 fn handle_key_event<F>(app: &mut App, key_event: KeyEvent, fetch_quote: F) -> bool
 where
     F: Fn(&mut App, &str, bool),
@@ -49,6 +61,15 @@ where
             true
         }
         (KeyCode::Enter, _) => {
+            // On the watchlist, Enter alone opens the selected stock.
+            let selected = (app.active_tab == MainTab::Watchlist && app.input.is_empty())
+                .then(|| app.watchlist.get(app.watch_selected).cloned())
+                .flatten();
+            if let Some(ticker) = selected {
+                app.active_tab = MainTab::Market;
+                fetch_quote(app, &ticker, true);
+                return true;
+            }
             if let Some(ticker) = normalize_ticker(&app.input) {
                 app.input.clear();
                 fetch_quote(app, &ticker, true);
@@ -61,19 +82,11 @@ where
             app.prev_finnhub_dataset();
             true
         }
-        (KeyCode::BackTab, _) => {
+        (KeyCode::BackTab | KeyCode::Left | KeyCode::Char('['), _) => {
             app.prev_finnhub_dataset();
             true
         }
-        (KeyCode::Tab, _) => {
-            app.next_finnhub_dataset();
-            true
-        }
-        (KeyCode::Left, _) => {
-            app.prev_finnhub_dataset();
-            true
-        }
-        (KeyCode::Right, _) => {
+        (KeyCode::Tab | KeyCode::Right | KeyCode::Char(']'), _) => {
             app.next_finnhub_dataset();
             true
         }
@@ -89,52 +102,28 @@ where
             app.set_active_finnhub_dataset_index(2);
             true
         }
-        (KeyCode::Char('['), _) => {
-            app.prev_finnhub_dataset();
-            true
-        }
-        (KeyCode::Char(']'), _) => {
-            app.next_finnhub_dataset();
-            true
-        }
         (KeyCode::Char('d' | 'D'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            if app.set_yahoo_range(CandleRange::Day) {
-                if let Some(ticker) = app.active_ticker.clone() {
-                    fetch_quote(app, &ticker, false);
-                }
-            }
+            change_range(app, CandleRange::Day, fetch_quote);
             true
         }
         (KeyCode::Char('w' | 'W'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            if app.set_yahoo_range(CandleRange::Week) {
-                if let Some(ticker) = app.active_ticker.clone() {
-                    fetch_quote(app, &ticker, false);
-                }
-            }
+            change_range(app, CandleRange::Week, fetch_quote);
             true
         }
         (KeyCode::Char('m' | 'M'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            if app.set_yahoo_range(CandleRange::Month) {
-                if let Some(ticker) = app.active_ticker.clone() {
-                    fetch_quote(app, &ticker, false);
-                }
-            }
+            change_range(app, CandleRange::Month, fetch_quote);
             true
         }
         (KeyCode::Char('y' | 'Y'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            if app.set_yahoo_range(CandleRange::Year) {
-                if let Some(ticker) = app.active_ticker.clone() {
-                    fetch_quote(app, &ticker, false);
-                }
-            }
+            change_range(app, CandleRange::Year, fetch_quote);
             true
         }
         (KeyCode::Char('a' | 'A'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            if app.set_yahoo_range(CandleRange::All) {
-                if let Some(ticker) = app.active_ticker.clone() {
-                    fetch_quote(app, &ticker, false);
-                }
-            }
+            change_range(app, CandleRange::All, fetch_quote);
+            true
+        }
+        (KeyCode::Char('e' | 'E'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.overlay = app.overlay.next();
             true
         }
         (KeyCode::Char('n' | 'N'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
@@ -166,6 +155,26 @@ where
         }
         (KeyCode::PageDown, _) => {
             app.scroll_by(8);
+            true
+        }
+        (KeyCode::Char('l' | 'L'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.toggle_watchlist();
+            true
+        }
+        (KeyCode::Char('+'), _) => {
+            let typed = normalize_ticker(&app.input);
+            app.input.clear();
+            if let Some(ticker) = typed.or_else(|| app.active_ticker.clone()) {
+                app.watch(&ticker);
+            }
+            true
+        }
+        (KeyCode::Delete, _) if app.active_tab == MainTab::Watchlist => {
+            app.unwatch_selected();
+            true
+        }
+        (KeyCode::Home, _) if app.active_tab == MainTab::Watchlist => {
+            app.watch_selected = 0;
             true
         }
         (KeyCode::Home, _) => {
@@ -407,6 +416,18 @@ mod tests {
         ));
         assert!(called.get());
         assert_eq!(app.yahoo_range, CandleRange::Week);
+    }
+
+    #[test]
+    fn ctrl_e_cycles_the_indicators_without_typing() {
+        let mut app = App::default();
+        let first = app.overlay;
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        for _ in 0..3 {
+            assert!(handle_event(&mut app, key.clone(), |_, _, _| {}));
+            assert!(app.input.is_empty());
+        }
+        assert_eq!(app.overlay, first);
     }
 
     #[test]

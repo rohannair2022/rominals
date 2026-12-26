@@ -1,0 +1,35 @@
+# Yahoo Finance (replace the tickers with my watchlist if the app has one)
+https://feeds.finance.yahoo.com/rss/2.0/headline?s=AAPL,NVDA,SHOP.TO&region=US&lang=en-US
+https://news.google.com/rss/search?q=when:24h+site:finance.yahoo.com/economy&hl=en-US&gl=US&ceid=US:en
+# General business
+https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-US&gl=US&ceid=US:en
+# CNBC: top, finance, investing, economy, earnings, technology, business, market insider
+https://www.cnbc.com/id/100003114/device/rss/rss.html
+https://www.cnbc.com/id/10000664/device/rss/rss.html
+https://www.cnbc.com/id/15839069/device/rss/rss.html
+https://www.cnbc.com/id/20910258/device/rss/rss.html
+https://www.cnbc.com/id/15839135/device/rss/rss.html
+https://www.cnbc.com/id/19854910/device/rss/rss.html
+https://www.cnbc.com/id/10001147/device/rss/rss.html
+https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20409666
+# Financial Times: markets, companies, global economy, commodities
+https://www.ft.com/markets?format=rss
+https://www.ft.com/companies?format=rss
+https://www.ft.com/global-economy?format=rss
+https://www.ft.com/commodities?format=rss
+# Canada
+https://financialpost.com/feed
+# Other news
+https://feeds.bloomberg.com/markets/news.rss
+https://rss.nytimes.com/services/xml/rss/nyt/Business.xml
+https://www.theguardian.com/business/rss
+https://fortune.com/feed
+https://www.coindesk.com/arc/outboundfeeds/rss/
+# Central banks, regulators, filings, data
+https://www.federalreserve.gov/feeds/press_all.xml
+https://www.ecb.europa.eu/rss/press.html
+https://www.bankofengland.co.uk/rss/news
+https://www.sec.gov/news/pressreleases.rss
+# SEC filings of each company in the AI trade; {AI} becomes its SEC number
+https://data.sec.gov/submissions/CIK{AI}.json
+https://apps.bea.gov/rss/rss.xml
