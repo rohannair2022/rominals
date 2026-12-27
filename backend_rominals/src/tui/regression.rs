@@ -346,6 +346,8 @@ fn popups_fit_every_size_and_show_the_real_keys() {
     for popup in [
         Popup::Explain { selected: 0 },
         Popup::Health,
+        Popup::Risk { scroll: 0 },
+        Popup::Risk { scroll: 999 },
         Popup::Explain { selected: 99 },
         Popup::Help { scroll: 0 },
         Popup::Help { scroll: u16::MAX },

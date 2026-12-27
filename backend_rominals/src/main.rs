@@ -7,6 +7,7 @@ mod db;
 mod env;
 mod evalstats;
 mod export;
+mod exposure;
 mod facts;
 mod forecast;
 mod fundamentals;

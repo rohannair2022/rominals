@@ -5,7 +5,7 @@
 //! history. A portfolio is measured as if today's weights had been held all
 //! along and restored every day, which is not what the owner earned.
 
-// Used by the Portfolio tab once it is wired up.
+// The range volatilities and sizes are not on screen yet.
 #![allow(dead_code)]
 
 use crate::api::yahoo::Candle;

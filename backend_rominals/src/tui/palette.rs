@@ -4,6 +4,7 @@ use super::controls::normalize_ticker;
 use super::explain;
 use super::health;
 use super::keymap::{self, BINDINGS, Command, Entry, OTHER_KEYS};
+use super::risk_view;
 use super::state::App;
 use super::theme::{self, AMBER, DIM, VALUE, YELLOW};
 use super::view::{dim, label, panel, rows, scroll_position, value};
@@ -32,6 +33,9 @@ pub(crate) enum Popup {
         selected: usize,
     },
     Health,
+    Risk {
+        scroll: u16,
+    },
 }
 
 /// What a key pressed over a popup comes to.
@@ -58,8 +62,31 @@ pub(crate) fn handle(app: &mut App, key: &KeyEvent) -> Outcome {
         Popup::Explain { .. } => explain::items(app).len(),
         _ => 0,
     };
+    let risk_lines = match app.popup {
+        Popup::Risk { .. } => risk_view::lines(app, 74).len().saturating_sub(18) as u16,
+        _ => 0,
+    };
     match &mut app.popup {
         Popup::None => Outcome::Pass,
+        Popup::Risk { scroll } => {
+            *scroll = match key.code {
+                KeyCode::Up => scroll.saturating_sub(1),
+                KeyCode::Down => scroll.saturating_add(1),
+                KeyCode::PageUp => scroll.saturating_sub(10),
+                KeyCode::PageDown => scroll.saturating_add(10),
+                KeyCode::Home => 0,
+                _ => {
+                    app.popup = Popup::None;
+                    return match key.code {
+                        KeyCode::Esc | KeyCode::Enter => Outcome::Done,
+                        _ => Outcome::Pass,
+                    };
+                }
+            };
+            // Not past the end, which depends on the size of the window.
+            *scroll = (*scroll).min(risk_lines);
+            Outcome::Done
+        }
         Popup::Health => {
             app.popup = Popup::None;
             match key.code {
@@ -165,6 +192,15 @@ pub(super) fn render(frame: &mut Frame, app: &App) {
         Popup::None => {}
         Popup::Palette { query, selected } => render_palette(frame, app, query, *selected),
         Popup::Help { scroll } => render_help(frame, app, *scroll),
+        Popup::Risk { scroll } => {
+            let lines = risk_view::lines(app, 74);
+            let area = window(frame, 78, lines.len() as u16 + 3);
+            let help = dim("↑↓ scroll  ESC close ").into();
+            let body = panel(frame, area, "RISK OF YOUR HOLDINGS", help);
+            let most = (lines.len() as u16).saturating_sub(body.height);
+            let text = Paragraph::new(lines).scroll(((*scroll).min(most), 0));
+            frame.render_widget(text, body);
+        }
         Popup::Health => {
             let area = window(frame, 78, 20);
             let body = panel(frame, area, "HEALTH", dim("ESC close ").into());

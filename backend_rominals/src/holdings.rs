@@ -2,6 +2,7 @@
 //! and US dollars, and how they did against SPY.
 
 use crate::api::yahoo::{self, CandleRange, DailyHistory, percent_change};
+use crate::exposure::{self, Exposure, WhatIf};
 use crate::journal::{self, Draft, Thesis};
 use crate::portfolio::{
     Book, Concentration, Flow, Position, Rate, Trade, concentration, money_weighted, positions,
@@ -12,7 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::Receiver;
 
 pub(crate) const CURRENCIES: [&str; 2] = ["CAD", "USD"];
-const MARKET: &str = "SPY";
+pub(crate) const MARKET: &str = "SPY";
 /// A close may stand in for the days after it over a long weekend, no longer.
 const OLDEST_CLOSE_DAYS: u64 = 7;
 
@@ -20,6 +21,8 @@ const OLDEST_CLOSE_DAYS: u64 = 7;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Change {
     Record(Trade),
+    /// Only works out what the trade would do. Nothing is written.
+    Try(Trade),
     Remove(i64),
     Write(Draft),
     /// Closes the open thesis on a stock, with what happened.
@@ -66,6 +69,8 @@ pub(crate) struct Report {
     pub(crate) rows: Vec<Row>,
     pub(crate) totals: Vec<Total>,
     pub(crate) concentration: Option<Concentration>,
+    pub(crate) exposure: Result<Exposure, String>,
+    pub(crate) what_if: Option<WhatIf>,
     pub(crate) trades: Vec<Trade>,
     pub(crate) problems: Vec<String>,
     /// The last finished day the returns include.
@@ -111,7 +116,7 @@ impl Prices {
         (bar.date + Days::new(OLDEST_CLOSE_DAYS) >= day).then_some(bar.candle.close)
     }
 
-    fn rate(&self, from: &str, to: &str, day: NaiveDate) -> Option<f64> {
+    pub(crate) fn rate(&self, from: &str, to: &str, day: NaiveDate) -> Option<f64> {
         if from == to {
             return Some(1.0);
         }
@@ -287,12 +292,15 @@ pub(crate) fn report(
         .into_iter()
         .map(|currency| total(currency, &rows, &trades, prices, today))
         .unzip();
+    let exposure = exposure::measure(&rows, prices);
     let mut newest_first = trades;
     newest_first.sort_by_key(|trade| std::cmp::Reverse((trade.day, trade.id)));
     Ok(Report {
         rows,
         totals,
         concentration: all.as_deref().and_then(concentration),
+        exposure,
+        what_if: None,
         trades: newest_first,
         problems,
         returns_to: ends.into_iter().flatten().max(),
@@ -360,6 +368,20 @@ fn fetch(trades: &[Trade], theses: &[Thesis]) -> Prices {
     prices
 }
 
+/// What the holdings' risk would be with one more trade.
+fn try_trade(
+    trade: &Trade,
+    with_it: Vec<Trade>,
+    prices: &Prices,
+    today: NaiveDate,
+    at: i64,
+) -> WhatIf {
+    WhatIf {
+        trade: trade.clone(),
+        after: report(with_it, prices, today, at).and_then(|after| after.exposure),
+    }
+}
+
 /// Keeps the book on a thread of its own: does what it is asked to, and sends a
 /// report after each. Ends when either side is gone.
 pub(crate) fn run(asked: &Receiver<Change>, send: impl Fn(Result<Report, String>) -> bool) {
@@ -384,16 +406,24 @@ pub(crate) fn run(asked: &Receiver<Change>, send: impl Fn(Result<Report, String>
                     price_of(ticker),
                     now.timestamp(),
                 )?,
-                Change::Look => {}
+                Change::Try(_) | Change::Look => {}
             }
             let trades = book.trades().map_err(|err| err.to_string())?;
             let theses = journal::load(book.db()).map_err(|err| err.to_string())?;
-            let prices = if trades.is_empty() && theses.is_empty() {
+            let mut tried = trades.clone();
+            if let Change::Try(trade) = &change {
+                tried.push(trade.clone());
+            }
+            let prices = if tried.is_empty() && theses.is_empty() {
                 Prices::default()
             } else {
-                fetch(&trades, &theses)
+                fetch(&tried, &theses)
             };
-            let mut report = report(trades, &prices, now.date_naive(), now.timestamp())?;
+            let (today, at) = (now.date_naive(), now.timestamp());
+            let mut report = report(trades, &prices, today, at)?;
+            if let Change::Try(trade) = &change {
+                report.what_if = Some(try_trade(trade, tried, &prices, today, at));
+            }
             report.theses = theses;
             report.thesis_prices = prices
                 .now
@@ -446,6 +476,69 @@ pub(crate) mod tests {
             day_percent: Some(1.0),
             currency: Some(currency.to_string()),
         }
+    }
+
+    pub(crate) fn sample_trades() -> Vec<Trade> {
+        let today = day("2026-12-24");
+        [
+            "BUY 10 AAPL 100 2026-12-20",
+            "BUY 20 RY.TO 150 2026-12-21",
+            "SELL 5 AAPL 120 2026-12-22",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(index, text)| Trade {
+            id: index as i64 + 1,
+            ..parse_trade(text, today).unwrap()
+        })
+        .collect()
+    }
+
+    /// 300 days on which AAPL moves 1.5 times as much as SPY and RY.TO half.
+    pub(crate) fn long_prices() -> (Prices, NaiveDate) {
+        let path = |times: f64, last: f64| {
+            let mut closes = vec![1.0];
+            for step in 0..299 {
+                let step = f64::from(step);
+                let market = 0.01 * (step * 1.7).sin() + 0.006 * (step * 0.31).cos();
+                closes.push(closes[closes.len() - 1] * (1.0 + times * market));
+            }
+            let scale = last / closes[299];
+            closes.iter().map(|close| close * scale).collect::<Vec<_>>()
+        };
+        let mut prices = Prices::default();
+        for (ticker, times, last) in [
+            ("AAPL", 1.5, 130.0),
+            ("RY.TO", 0.5, 156.0),
+            ("SPY", 1.0, 515.0),
+            ("USDCAD=X", 0.0, 1.5),
+        ] {
+            let closes = history("2026-02-28", &path(times, last));
+            prices.daily.insert(ticker.into(), closes);
+        }
+        prices.now.insert("AAPL".into(), price(130.0, "USD"));
+        prices.now.insert("RY.TO".into(), price(156.0, "CAD"));
+        prices.now.insert("USDCAD=X".into(), price(1.5, "CAD"));
+        (prices, day("2026-12-24"))
+    }
+
+    pub(crate) fn risky_sample() -> Report {
+        let (prices, today) = long_prices();
+        let mut found = report(sample_trades(), &prices, today, 1_798_120_000).unwrap();
+        let trade = parse_trade("BUY 40 AAPL 130", today).unwrap();
+        let mut tried = sample_trades();
+        tried.push(trade.clone());
+        found.what_if = Some(try_trade(&trade, tried, &prices, today, 0));
+        found
+    }
+
+    #[test]
+    fn selling_more_than_is_held_is_refused_when_only_tried() {
+        let (prices, today) = long_prices();
+        let trade = parse_trade("SELL 50 AAPL 130", today).unwrap();
+        let mut tried = sample_trades();
+        tried.push(trade.clone());
+        assert!(try_trade(&trade, tried, &prices, today, 0).after.is_err());
     }
 
     pub(crate) fn sample() -> Report {
