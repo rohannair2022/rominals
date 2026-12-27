@@ -1159,7 +1159,13 @@ fn status_line(app: &App) -> Line<'static> {
 }
 
 fn key_line() -> Line<'static> {
-    let mut spans = vec![Span::styled(" ENTER ", theme::block(UP)), value(" Go  ")];
+    // Quitting and finding the rest come first: a narrow screen cuts the end.
+    let mut spans = vec![
+        Span::styled(" ENTER ", theme::block(UP)),
+        value(" Go  "),
+        Span::styled(" ESC ", theme::block(DOWN)),
+        value(" Quit  "),
+    ];
     let on_every_screen = [
         ("CTRL+D W M Y A", "Range"),
         ("TAB", "Data"),
@@ -1169,8 +1175,6 @@ fn key_line() -> Line<'static> {
         spans.push(Span::styled(format!(" {key} "), theme::block(YELLOW)));
         spans.push(value(format!(" {action}  ")));
     }
-    spans.push(Span::styled(" ESC ", theme::block(DOWN)));
-    spans.push(value(" Quit"));
     Line::from(spans)
 }
 
@@ -1206,7 +1210,7 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn screen_at(app: &App, width: u16, height: u16) -> String {
@@ -1364,7 +1368,7 @@ mod tests {
     }
 
     /// A stock that is trading now: calm, then falling fast if `falling`.
-    fn trading(falling: bool) -> App {
+    pub(in crate::tui) fn trading(falling: bool) -> App {
         let now = Utc::now().timestamp();
         let count = 200_i64;
         let price = |minute: i64| {

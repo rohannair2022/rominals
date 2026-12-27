@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph};
 
 /// Longest thing that can be typed in the palette.
 const MAX_QUERY: usize = 60;
@@ -100,15 +100,24 @@ pub(crate) fn handle(app: &mut App, key: &KeyEvent) -> Outcome {
     }
 }
 
-/// The middle of the screen, or all of a small one.
-fn window(area: Rect, width: u16, height: u16) -> Rect {
+/// Clears a framed window in the middle of the screen, or most of a small one,
+/// and gives the area inside the frame.
+fn window(frame: &mut Frame, width: u16, height: u16) -> Rect {
+    let area = frame.area();
     let (width, height) = (width.min(area.width), height.min(area.height));
-    Rect {
+    let area = Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + (area.height - height) / 3,
         width,
         height,
-    }
+    };
+    let border = Block::bordered()
+        .border_style(theme::fg(AMBER))
+        .style(theme::fg(VALUE).bg(theme::BACKGROUND));
+    let inside = border.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(border, area);
+    inside
 }
 
 pub(super) fn render(frame: &mut Frame, app: &App) {
@@ -120,8 +129,7 @@ pub(super) fn render(frame: &mut Frame, app: &App) {
 }
 
 fn render_palette(frame: &mut Frame, app: &App, query: &str, selected: usize) {
-    let area = window(frame.area(), 76, 20);
-    frame.render_widget(Clear, area);
+    let area = window(frame, 78, 22);
     let body = panel(
         frame,
         area,
@@ -187,8 +195,7 @@ fn help_lines() -> Vec<Line<'static>> {
 
 fn render_help(frame: &mut Frame, app: &App, scroll: u16) {
     let lines = help_lines();
-    let area = window(frame.area(), 80, lines.len() as u16 + 1);
-    frame.render_widget(Clear, area);
+    let area = window(frame, 80, lines.len() as u16 + 3);
     let (scroll, hint) = scroll_position(app, scroll, lines.len(), area.height.saturating_sub(1));
     let body = panel(frame, area, "KEYS", dim(format!("{hint}ESC close ")).into());
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);

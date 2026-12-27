@@ -308,7 +308,7 @@ fn commands(query: &str, ticker: Option<&str>) -> Vec<(i32, Entry)> {
                 command_score(query, binding)?
             };
             let label = match ticker {
-                Some(ticker) => format!("{ticker} {}  {}", binding.words[0], binding.name),
+                Some(ticker) => format!("{ticker} {:<8} {}", binding.words[0], binding.name),
                 None => format!("{:<8} {}", binding.words[0], binding.name),
             };
             Some((

@@ -5,6 +5,8 @@ mod datasets;
 pub(crate) mod indicators;
 mod keymap;
 mod palette;
+#[cfg(test)]
+mod preview;
 mod radar;
 #[cfg(test)]
 mod regression;
