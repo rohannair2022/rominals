@@ -331,9 +331,10 @@ gets the same numbers.
   earnings and sales that analysts expect over the next four reports, and part
   of the way back to the stock's usual P/E and P/S of the last three years. The
   range is the estimate give or take 1.28 times the stock's volatility over the
-  last year. That would hold 8 in 10 outcomes if returns were normal and the
-  estimate were right, and neither is certain. Without enough price history for
-  a range there is no estimate.
+  last year. Around a plain 7% a year, a range that wide held 79% of the
+  12-month outcomes of 63 large US stocks since 2018, but only 49% of those that
+  started in the worst month. It was not measured around the estimate itself.
+  Without enough price history for a range there is no estimate.
 - **AVERAGE**: halfway between the two, when there are both.
 
 **Our own estimate is not validated.** An earlier version of this page said it

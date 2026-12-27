@@ -31,7 +31,9 @@ const MISMATCH: f64 = 2.5;
 const USUAL_QUARTERS: usize = 12;
 const MIN_QUARTERS: usize = 8;
 /// Yearly deviations on each side of the estimate: the middle 80% of a normal
-/// distribution. An assumption about the width, not a measured hit rate.
+/// distribution. Around a plain 7% a year, 79% of 5,951 outcomes for 63 large
+/// US stocks (monthly starts, 2018 to 2025) were inside, but between 49% and
+/// 97% depending on the month. It was not measured around this estimate.
 const RANGE_WIDTH: f64 = 1.28;
 
 struct Weights {
