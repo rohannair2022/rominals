@@ -3,6 +3,7 @@ pub(crate) mod candles;
 pub(crate) mod controls;
 mod datasets;
 pub(crate) mod indicators;
+mod radar;
 mod state;
 mod technical;
 mod theme;
@@ -21,6 +22,7 @@ use crate::api::mlx::{
 };
 use crate::api::news;
 use crate::api::news_store::NewsStore;
+use crate::api::ninjas;
 use crate::api::yahoo::{
     CandleRange, QuoteSnapshot, build_analysis_context, fetch_daily_history, fetch_quote_snapshot,
 };
@@ -36,7 +38,7 @@ use crossterm::execute;
 use crossterm::terminal;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use state::{App, MAX_NEWS_ROWS, SummaryStatus};
+use state::{App, MAX_NEWS_ROWS, MainTab, SummaryStatus};
 use std::error::Error;
 use std::io;
 use std::sync::Mutex;
@@ -106,6 +108,7 @@ enum AnalysisEvent {
     },
     Watch(WatchEvent),
     Analysts(analysts::Update),
+    Radar(Box<ninjas::Panels>),
     /// News behind the moves on a chart.
     ChartNotes {
         ticker: String,
@@ -780,6 +783,10 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
         // The main loop handles these, because they can ring the bell.
         AnalysisEvent::Watch(_) => {}
         AnalysisEvent::Analysts(update) => app.set_analysts(update),
+        AnalysisEvent::Radar(panels) => {
+            app.radar = Some(*panels);
+            app.ninjas_calls_left = ninjas::calls_left();
+        }
         AnalysisEvent::ChartNotes {
             ticker,
             range,
@@ -995,6 +1002,8 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let mut last_stream_poll = Instant::now();
         app.watchlist = watch::load_list();
         app.fmp_calls_left = fmp::calls_left();
+        app.ninjas_calls_left = ninjas::calls_left();
+        let mut radar_asked: Option<Instant> = None;
         let wake_watchlist = start_watchlist(&analysis_tx);
         let ask_for_notes = start_chart_notes(&analysis_tx);
         let mut notes_asked: Option<(String, CandleRange, Instant)> = None;
@@ -1046,6 +1055,18 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
                     app.error = Some(format!("The watchlist could not be saved: {err}"));
                 }
                 let _ = wake_watchlist.send(());
+            }
+            // Only fetched while someone is looking, as calls are few.
+            if app.active_tab == MainTab::Radar
+                && ninjas::enabled()
+                && radar_asked
+                    .is_none_or(|time| time.elapsed() >= radar::refresh_after(app.radar.as_ref()))
+            {
+                radar_asked = Some(Instant::now());
+                let tx = analysis_tx.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(AnalysisEvent::Radar(Box::new(ninjas::radar_panels())));
+                });
             }
             if let (Some(ticker), Some(meta)) = (&app.active_ticker, &app.quote)
                 && !app.yahoo_candles.is_empty()

@@ -2,6 +2,7 @@ use super::analysts_tab;
 use super::candles;
 use super::datasets::{dataset_lines, prose_lines, short_title, wrap};
 use super::indicators::{self, Curve, Overlay, Verdict};
+use super::radar;
 use super::state::{App, MARKET_MOVERS_TITLE, MainTab, SummaryStatus, YahooLivePoint};
 use super::technical;
 use super::theme::{self, AMBER, DIM, DOWN, UP, VALUE, YELLOW};
@@ -9,6 +10,7 @@ use super::watchlist;
 use crate::api::fmp::DAILY_CALLS;
 use crate::api::google_news;
 use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE};
+use crate::api::ninjas;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
 use crate::forecast::Forecast;
 use crate::quant::{Outlook, RANGE_DAYS};
@@ -709,6 +711,9 @@ fn render_datasets(frame: &mut Frame, app: &App, area: Rect) {
     let (scroll, hint) = scroll_position(app, dataset.scroll, lines.len(), height);
     let title = dataset.title.to_uppercase();
     let mut right = Line::from(dim(hint));
+    if ninjas::STOCK_TITLES.contains(&dataset.title.as_str()) {
+        right.spans.push(dim("API NINJAS "));
+    }
     let live = match dataset.title.as_str() {
         MARKET_MOVERS_TITLE => &app.movers_live,
         MARKET_NEWS_TITLE if app.feeds_live.is_some() => &app.feeds_live,
@@ -963,6 +968,8 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
         Span::raw(" "),
         tab(" ANALYSTS ", MainTab::Analysts),
         Span::raw(" "),
+        tab(" RADAR ", MainTab::Radar),
+        Span::raw(" "),
         tab(summary_title, MainTab::Summary),
     ]);
     if let Some(ticker) = app.unseen_moves.last()
@@ -1066,6 +1073,14 @@ fn status_line(app: &App) -> Line<'static> {
             theme::fg(color),
         ));
     }
+    if let Some(left) = app.ninjas_calls_left {
+        spans.push(label("  NINJAS "));
+        let color = if left > 20 { UP } else { YELLOW };
+        spans.push(Span::styled(
+            format!("{left}/{} calls left", ninjas::DAILY_CALLS),
+            theme::fg(color),
+        ));
+    }
     spans.push(label("  ALERTS "));
     spans.push(match &app.alerts {
         Some(Ok(status)) => Span::styled(status.clone(), theme::fg(UP)),
@@ -1081,6 +1096,7 @@ fn key_line() -> Line<'static> {
         ("CTRL+T", "Market / AI"),
         ("CTRL+S", "Technical"),
         ("CTRL+B", "Analysts"),
+        ("CTRL+G", "Radar"),
         ("CTRL+L", "Watchlist"),
         ("CTRL+R", "Refresh"),
         ("CTRL+D W M Y A", "Range"),
@@ -1119,6 +1135,7 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
         MainTab::Watchlist => watchlist::render_tab(frame, app, body),
         MainTab::Technical => technical::render_tab(frame, app, body),
         MainTab::Analysts => analysts_tab::render_tab(frame, app, body),
+        MainTab::Radar => radar::render_tab(frame, app, body),
         MainTab::Summary => render_summary_tab(frame, app, body),
     }
     frame.render_widget(Paragraph::new(status_line(app)), status);

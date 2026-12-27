@@ -8,14 +8,16 @@ summary written by an AI model that runs locally.
 
 ## What it does
 
-- **Market**: live prices, candle charts with indicators, and 15 panels of
-  news, filings, earnings, insider trades and macro data.
+- **Market**: live prices, candle charts with indicators, and 19 panels of
+  news, filings, earnings, insider and Congress trades, short interest and more.
 - **AI Summary**: a 12-month price forecast and a short read on the company and
   the market.
 - **Technical**: trend, momentum, support and resistance, and a swing setup with
   entry, stop and target.
 - **Analysts**: new Wall Street ratings every hour, with the interesting buys
   flagged.
+- **Radar**: commodities, rates, Congress trades, large layoffs and new listings
+  across the market.
 - **Watchlist**: follows up to 30 stocks and looks for the news behind big moves.
 - **Alerts**: sends important AI news and flagged analyst buys to a WhatsApp
   group (optional).
@@ -28,6 +30,12 @@ summary written by an AI model that runs locally.
 Two workers read the macro and company data side by side, then their notes are
 condensed into one summary. The forecast above it is
 [a formula, not the model's guess](docs/CONFIGURATION.md#price-forecast).
+
+### Radar (`Ctrl+G`)
+
+Four market-wide panels: commodities and rates, new listings, Congress trades and
+large layoffs. Data from [API Ninjas](https://api-ninjas.com). See
+[what is free and what it leaves out](docs/CONFIGURATION.md#api-ninjas-data).
 
 ### Technical analysis (`Ctrl+S`)
 
@@ -52,6 +60,7 @@ cd rominals
 powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1
 setx ROMINALS_FINNHUB_API_KEY "your_key"
 setx ROMINALS_FMP_API_KEY "your_key"      # optional
+setx ROMINALS_NINJAS_API_KEY "your_key"   # optional
 ```
 
 Then open a new terminal in the `rominals` folder.
@@ -65,6 +74,7 @@ python3 -m pip install mlx-lm    # Apple Silicon Macs
 ollama pull qwen2.5:3b           # Linux and Intel Macs, needs Ollama
 export ROMINALS_FINNHUB_API_KEY="your_key"
 export ROMINALS_FMP_API_KEY="your_key"    # optional
+export ROMINALS_NINJAS_API_KEY="your_key" # optional
 ```
 
 ## Run
@@ -88,6 +98,7 @@ black-and-amber window, as in the pictures.
 | `Ctrl+T` | Market or AI Summary |
 | `Ctrl+S` | Technical analysis |
 | `Ctrl+B` | Analyst ratings |
+| `Ctrl+G` | Radar |
 | `Ctrl+L` | Watchlist (`+` adds a stock) |
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
 | `Ctrl+E` | Change the chart indicators |

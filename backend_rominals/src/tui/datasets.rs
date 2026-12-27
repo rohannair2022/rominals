@@ -3,6 +3,9 @@
 use super::state::{MARKET_MOVERS_TITLE, MAX_NEWS_ROWS};
 use super::theme;
 use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE, age};
+use crate::api::ninjas::{
+    CONGRESS_TITLE, HOLDERS_TITLE, LAYOFFS_TITLE, LISTINGS_TITLE, PRICES_TITLE, SHORT_TITLE,
+};
 use chrono::{Local, TimeZone};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -49,6 +52,9 @@ pub(super) fn short_title(title: &str) -> &str {
         "Earnings Surprises" => "Earnings",
         "USPTO Patents" => "Patents",
         "Stock Lobbying" => "Lobbying",
+        LAYOFFS_TITLE => "Layoffs",
+        SHORT_TITLE => "Short Sales",
+        CONGRESS_TITLE => "Congress",
         other => other,
     }
 }
@@ -416,6 +422,52 @@ fn financial_lines(filing: &Value, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
+/// Where a price is between its 52-week low and high.
+fn range_bar(row: &Value) -> StyledCell {
+    const CELLS: usize = 12;
+    let (Some(price), Some(low), Some(high)) = (
+        row["price"].as_f64(),
+        row["low"].as_f64(),
+        row["high"].as_f64(),
+    ) else {
+        return dimmed(String::new());
+    };
+    if high <= low {
+        return dimmed(String::new());
+    }
+    let position = ((price - low) / (high - low)).clamp(0.0, 1.0);
+    let marker = (position * (CELLS - 1) as f64).round() as usize;
+    let bar = (0..CELLS).map(|cell| if cell == marker { '●' } else { '─' });
+    (bar.collect(), theme::fg(theme::YELLOW))
+}
+
+fn trade_side(kind: &str) -> StyledCell {
+    match kind {
+        "purchase" => ("BUY".to_string(), theme::fg(theme::UP)),
+        "sale" => ("SELL".to_string(), theme::fg(theme::DOWN)),
+        "sale_partial" => ("SELL PT".to_string(), theme::fg(theme::DOWN)),
+        other => plain(other.to_uppercase()),
+    }
+}
+
+/// `$1,001 - $15,000` -> `1K-15K`.
+fn short_amount(amount: &str) -> String {
+    let parts: Vec<String> = amount
+        .split('-')
+        .map(|part| {
+            let digits: String = part.chars().filter(char::is_ascii_digit).collect();
+            digits.parse::<f64>().map_or_else(
+                |_| part.trim().to_string(),
+                |dollars| match dollars {
+                    dollars if dollars >= 1e6 => format!("{:.0}M", dollars / 1e6),
+                    dollars => format!("{:.0}K", dollars / 1e3),
+                },
+            )
+        })
+        .collect();
+    parts.join("-")
+}
+
 fn transaction_type(code: &str) -> String {
     match code {
         "P" => "BUY",
@@ -488,6 +540,122 @@ pub(super) fn dataset_lines(title: &str, content: &str, width: usize) -> Vec<Lin
                         Some(price) if price > 0.0 => plain(format!("{price:.2}")),
                         _ => dimmed("-".to_string()),
                     },
+                ]
+            }),
+            width,
+        ),
+        CONGRESS_TITLE => {
+            let mut lines = table(
+                &[
+                    left("TRADED", 6),
+                    left("TOLD", 5),
+                    left("MEMBER", 0),
+                    left("PARTY", 5),
+                    left("TICKER", 6),
+                    left("TYPE", 7),
+                    right("DOLLARS", 9),
+                ],
+                cells(&|row| {
+                    vec![
+                        dimmed(date(row, "transaction_date").chars().skip(5).collect()),
+                        dimmed(date(row, "disclosure_date").chars().skip(5).collect()),
+                        plain(text(row, "member")),
+                        plain(text(row, "party")),
+                        (text(row, "ticker"), theme::bold(theme::YELLOW)),
+                        trade_side(&text(row, "transaction_type")),
+                        plain(short_amount(&text(row, "amount"))),
+                    ]
+                }),
+                width,
+            );
+            lines.push(Line::default());
+            lines.push(note("By House members and their families."));
+            lines
+        }
+        HOLDERS_TITLE => {
+            let mut lines = table(
+                &[
+                    left("HOLDER", 0),
+                    right("SHARES", 9),
+                    right("VALUE $", 9),
+                    right("OF FUND", 8),
+                ],
+                cells(&|row| {
+                    vec![
+                        plain(text(row, "manager_name")),
+                        amount(row, "shares"),
+                        amount(row, "market_value"),
+                        plain(
+                            row["percent_of_portfolio"]
+                                .as_f64()
+                                .map_or("-".to_string(), |share| format!("{share:.2}%")),
+                        ),
+                    ]
+                }),
+                width,
+            );
+            lines.push(Line::default());
+            let period = text(&rows[0], "period");
+            lines.push(note(&format!("Held on {period}, from 13F filings.")));
+            lines
+        }
+        LAYOFFS_TITLE => table(
+            &[
+                left("DATE", 10),
+                left("EMPLOYER", 0),
+                left("STATE", 5),
+                left("TYPE", 9),
+                right("WORKERS", 7),
+            ],
+            cells(&|row| {
+                vec![
+                    dimmed(date(row, "date")),
+                    plain(text(row, "employer")),
+                    plain(text(row, "state")),
+                    dimmed(text(row, "event_type")),
+                    amount(row, "workers"),
+                ]
+            }),
+            width,
+        ),
+        PRICES_TITLE => table(
+            &[
+                left("NAME", 0),
+                right("PRICE", 9),
+                left("UNIT", 8),
+                right("DAY", 7),
+                left("52 WEEKS", 12),
+                left("AS OF", 10),
+            ],
+            cells(&|row| {
+                vec![
+                    plain(text(row, "name")),
+                    decimal(row, "price"),
+                    dimmed(text(row, "unit")),
+                    signed(row["change"].as_f64(), |value| format!("{value:+.1}%")),
+                    range_bar(row),
+                    dimmed(date(row, "date")),
+                ]
+            }),
+            width,
+        ),
+        LISTINGS_TITLE => table(
+            &[
+                left("DATE", 10),
+                left("STATUS", 7),
+                left("TICKER", 6),
+                left("COMPANY", 0),
+                left("INDUSTRY", 24),
+            ],
+            cells(&|row| {
+                let listed = row["status"] != "filed";
+                let color = if listed { theme::UP } else { theme::DIM };
+                vec![
+                    dimmed(date(row, "date")),
+                    (text(row, "status"), theme::fg(color)),
+                    (text(row, "ticker"), theme::bold(theme::YELLOW)),
+                    plain(text(row, "name")),
+                    dimmed(text(row, "industry")),
                 ]
             }),
             width,
@@ -685,6 +853,24 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn congress_trades_and_holders_are_listed() {
+        let text = shown(
+            CONGRESS_TITLE,
+            r#"[{"transaction_date":"2026-11-27","disclosure_date":"2026-12-16","member":"David Kustoff","party":"R","state":"TN","ticker":"NFLX","transaction_type":"sale","amount":"$100,001 - $250,000"}]"#,
+        );
+        for part in ["11-27   12-16", "David", "NFLX", "SELL", "100K-250K"] {
+            assert!(text.contains(part), "{part} missing from {text}");
+        }
+        assert_eq!(short_amount("$500,001 - $1,000,000"), "500K-1M");
+        assert_eq!(short_amount("-"), "-");
+        let text = shown(
+            HOLDERS_TITLE,
+            r#"[{"manager_name":"STATE STREET","shares":1025075347,"market_value":234355573846,"percent_of_portfolio":6.82,"period":"2026-09-30"}]"#,
+        );
+        assert!(text.contains("1.03B") && text.contains("6.82%") && text.contains("2026-09-30"));
     }
 
     #[test]

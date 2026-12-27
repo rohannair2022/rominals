@@ -1,5 +1,6 @@
 use super::fmp;
 use super::news::without_blocked;
+use super::ninjas;
 use crate::env::parse_env_bool;
 use crate::forecast::{Prospects, Ratings};
 use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
@@ -20,7 +21,7 @@ const DEFAULT_LINK_CONTEXT_MAX_FETCH_BYTES: usize = 90_000;
 pub const OUTLOOK_TITLE: &str = "Outlook";
 pub const BACKDROP_TITLE: &str = "Rates & Sectors";
 /// In the order `fetch_finnhub_snapshot` fetches them.
-const DATASET_TITLES: [&str; 14] = [
+const DATASET_TITLES: [&str; 18] = [
     "Stock Profile",
     "Market News (General)",
     "Company News",
@@ -35,6 +36,10 @@ const DATASET_TITLES: [&str; 14] = [
     "USPTO Patents",
     "Stock Lobbying",
     "USA Spending",
+    ninjas::SHORT_TITLE,
+    ninjas::CONGRESS_TITLE,
+    ninjas::HOLDERS_TITLE,
+    ninjas::LAYOFFS_TITLE,
 ];
 /// How far ahead to look for earnings reports: the forecast needs the next four.
 const EARNINGS_AHEAD_DAYS: i64 = 366;
@@ -57,6 +62,8 @@ pub struct FinnhubSnapshot {
     pub next_earnings: Option<NaiveDate>,
     /// FMP calls left today, with an FMP key.
     pub fmp_calls_left: Option<u32>,
+    /// API Ninjas calls left today, with a key.
+    pub ninjas_calls_left: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -350,8 +357,10 @@ pub fn fetch_finnhub_snapshot(symbol: &str) -> Result<FinnhubSnapshot, Box<dyn E
     let (from, to) = default_date_window();
     let mut datasets = Vec::with_capacity(DATASET_TITLES.len());
 
-    // On its own thread, as it asks another site.
+    // On threads of their own, as they ask other sites.
     let backdrop = fmp::enabled().then(|| thread::spawn(fmp::market_backdrop));
+    let ticker = symbol.clone();
+    let ninjas_panels = thread::spawn(move || ninjas::stock_panels(&ticker));
 
     push_dataset(&mut datasets, "Stock Profile", || {
         client.stock_profile(&symbol)
@@ -402,6 +411,12 @@ pub fn fetch_finnhub_snapshot(symbol: &str) -> Result<FinnhubSnapshot, Box<dyn E
     push_dataset(&mut datasets, "USA Spending", || {
         client.stock_usa_spending(&symbol, &from, &to)
     });
+    let panels = ninjas_panels
+        .join()
+        .unwrap_or_else(|_| [(); 4].map(|()| Err("the API Ninjas fetch panicked".to_string())));
+    for (title, text) in ninjas::STOCK_TITLES.into_iter().zip(panels) {
+        push_text(&mut datasets, title, text);
+    }
 
     let mut macro_context =
         build_scoped_finnhub_context(&symbol, &from, &to, &datasets, "Macro", is_macro_dataset);
@@ -432,6 +447,7 @@ pub fn fetch_finnhub_snapshot(symbol: &str) -> Result<FinnhubSnapshot, Box<dyn E
         prospects,
         next_earnings,
         fmp_calls_left: fmp::calls_left(),
+        ninjas_calls_left: ninjas::calls_left(),
     })
 }
 
@@ -620,6 +636,7 @@ fn is_micro_dataset(title: &str) -> bool {
             | "USPTO Patents"
             | "Stock Lobbying"
             | "USA Spending"
+            | ninjas::SHORT_TITLE
     )
 }
 

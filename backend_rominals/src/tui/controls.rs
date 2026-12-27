@@ -148,6 +148,10 @@ where
             app.toggle_analysts();
             true
         }
+        (KeyCode::Char('g' | 'G'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.toggle_radar();
+            true
+        }
         (KeyCode::Char(c @ '1'..='9'), _) => {
             let index = (c as usize) - ('1' as usize);
             if index < app.finnhub_datasets.len() {

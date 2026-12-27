@@ -6,6 +6,7 @@ use crate::api::google_news::{Story, key_words, same_story};
 use crate::api::mlx::worker_section_titles;
 use crate::api::news::{MARKET_NEWS_TITLE, NewsItem};
 use crate::api::news_store::clean_url;
+use crate::api::ninjas::Panels;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
 use crate::forecast::Forecast;
 use crate::quant::Outlook;
@@ -47,6 +48,7 @@ pub(crate) enum MainTab {
     Watchlist,
     Technical,
     Analysts,
+    Radar,
     Summary,
 }
 
@@ -121,6 +123,9 @@ pub(crate) struct App {
     pub(crate) finnhub_status: Option<String>,
     /// FMP calls left today; `None` without a key.
     pub(crate) fmp_calls_left: Option<u32>,
+    pub(crate) ninjas_calls_left: Option<u32>,
+    /// The Radar tab's panels, once loaded.
+    pub(crate) radar: Option<Panels>,
     pub(crate) finnhub_datasets: Vec<FinnhubDatasetState>,
     pub(crate) active_finnhub_dataset_index: usize,
     pub(crate) comparison_ticker: Option<String>,
@@ -197,6 +202,8 @@ impl Default for App {
                 .collect(),
             finnhub_status: None,
             fmp_calls_left: None,
+            ninjas_calls_left: None,
+            radar: None,
             finnhub_datasets: std::iter::once(MARKET_MOVERS_TITLE.to_string())
                 .chain(finnhub_dataset_titles())
                 .map(|title| FinnhubDatasetState {
@@ -380,9 +387,7 @@ impl App {
     pub(crate) fn toggle_tab(&mut self) {
         self.active_tab = match self.active_tab {
             MainTab::Market => MainTab::Summary,
-            MainTab::Summary | MainTab::Watchlist | MainTab::Technical | MainTab::Analysts => {
-                MainTab::Market
-            }
+            _ => MainTab::Market,
         };
     }
 
@@ -392,6 +397,15 @@ impl App {
             MainTab::Market
         } else {
             MainTab::Analysts
+        };
+    }
+
+    /// Opens the market-wide Radar tab, or goes back to the Market tab.
+    pub(crate) fn toggle_radar(&mut self) {
+        self.active_tab = if self.active_tab == MainTab::Radar {
+            MainTab::Market
+        } else {
+            MainTab::Radar
         };
     }
 
@@ -439,7 +453,7 @@ impl App {
         match self.active_tab {
             MainTab::Summary => Some(&mut self.summary.scroll),
             MainTab::Technical => Some(&mut self.technical_scroll),
-            MainTab::Watchlist | MainTab::Analysts => None,
+            MainTab::Watchlist | MainTab::Analysts | MainTab::Radar => None,
             MainTab::Market => self
                 .active_finnhub_dataset_mut()
                 .map(|dataset| &mut dataset.scroll),
@@ -653,6 +667,7 @@ impl App {
     pub(crate) fn apply_finnhub_snapshot(&mut self, snapshot: FinnhubSnapshot) {
         self.reset_finnhub_datasets();
         self.fmp_calls_left = snapshot.fmp_calls_left;
+        self.ninjas_calls_left = snapshot.ninjas_calls_left;
         for (slot, data) in self
             .finnhub_datasets
             .iter_mut()

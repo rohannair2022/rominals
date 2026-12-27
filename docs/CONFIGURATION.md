@@ -13,6 +13,7 @@ the [README](../README.md).
 |---|---|
 | `ROMINALS_FINNHUB_API_KEY` (or `FINNHUB_API_KEY`) | Enables Finnhub |
 | `ROMINALS_FMP_API_KEY` (or `FMP_API_KEY`) | Optional [Financial Modeling Prep](https://financialmodelingprep.com) key, for [rates, sectors and price targets](#outlook-and-macro-data) and [analyst ratings](#analyst-ratings) |
+| `ROMINALS_NINJAS_API_KEY` | Optional [API Ninjas](https://api-ninjas.com) key, for the Radar tab and [four panels per stock](#api-ninjas-data) |
 | `ROMINALS_GOOGLE_NEWS` | `off` turns off the Google News searches behind Market Movers |
 | `ROMINALS_COMP_TICKER` | Optional comparison ticker for extra context |
 | `ROMINALS_LLM_BACKEND` | `ollama`, `mlx`, `llamacpp` or `openai` (see [AI backends](#ai-backends)) |
@@ -332,6 +333,35 @@ average in the next 5 trading days (standard error 0.5), against 0.1% from any
 day, and did so 53% of the time. Those stocks were picked knowing they did well,
 and costs are left out.
 
+### API Ninjas data
+
+A free key adds these panels to each US stock:
+
+| Panel | What it shows |
+|---|---|
+| Short Sales | Shares sold short at the latest settlement date, the change since the one before, and the latest day's short volume. The AI summary reads this too |
+| Congress | Up to 10 trades by House members and their families |
+| Big Holders | The 25 largest holders in the latest quarterly 13F filings |
+| Layoffs | Up to 25 notices the company and its subsidiaries gave to US states |
+
+The Radar tab (`Ctrl+G`) covers the whole market: oil, gold, silver, Bitcoin, the
+Fed's rate and mortgage rates; the newest IPOs and filings for one; Congress
+trades; and layoffs of 200 workers or more.
+
+Limits of the free plan:
+
+- It is for personal, non-commercial use and asks for credit, which is why the
+  panels say `API NINJAS`.
+- Its data may not be stored, so nothing is saved and a stock is asked for again
+  each time it is opened. Only the number of calls is kept, in `news.db`.
+- It allows 3,000 calls a month and 100 an hour. Rominals stops at 95 in 24
+  hours; the status line shows how many are left. Opening a stock takes 5 and
+  the Radar 12, so that is about 16 stocks a day with one look at the Radar.
+  The Radar loads when it is opened, and again after three hours on screen.
+- Congress trades appear 7 days after they were disclosed, and members have up
+  to 45 days to disclose. The Senate isn't covered.
+- Commodity prices are the last daily settlement, not live.
+
 ### FMP calls
 
 FMP's free plan allows 250 calls a day. Answers are saved in `news.db` and
@@ -353,6 +383,7 @@ answers are shown instead.
 | `Ctrl+R` | Refresh the current stock and rerun the analysis |
 | `Ctrl+T` | Switch between the Market and AI Summary tabs |
 | `Ctrl+S` | Open or close the Technical tab |
+| `Ctrl+G` | Open or close the Radar tab |
 | `Ctrl+B` | Open or close the Analysts tab. `↑`/`↓` select, `Enter` opens the stock |
 | `Tab` / `Shift+Tab`, `←` / `→`, `[` / `]` | Next or previous section |
 | `1`-`9` | Jump to one of the first nine sections |

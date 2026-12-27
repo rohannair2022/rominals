@@ -39,6 +39,7 @@ rominals/
 │       │   ├── state.rs           # central App state model
 │       │   ├── controls.rs        # keyboard controls and ticker normalization
 │       │   ├── analysts_tab.rs    # Analysts tab
+│       │   ├── radar.rs           # Radar tab
 │       │   ├── candles.rs         # candle chart
 │       │   ├── indicators.rs      # EMA, Bollinger, Kalman, RSI, MACD, entry setups
 │       │   ├── datasets.rs        # Finnhub JSON to readable tables
@@ -50,6 +51,7 @@ rominals/
 │           ├── yahoo.rs           # Yahoo fetch + candle parsing + analysis context
 │           ├── finnhub.rs         # Finnhub client + 14 datasets + scoped context
 │           ├── fmp.rs             # rates, sectors, price targets; saved answers and call counter
+│           ├── ninjas.rs          # API Ninjas: stock panels, Radar data, call counter
 │           ├── news.rs            # typed news items, from Finnhub and the feeds
 │           ├── feeds.rs           # RSS/Atom polling and parsing, check-feeds
 │           ├── edgar.rs           # SEC filings of the AI companies
@@ -185,7 +187,8 @@ sequenceDiagram
 
 ## Current UI surface vs internal pipeline
 
-- Visible tabs are **Market** (Yahoo + Finnhub side by side), **Watchlist** (`Ctrl+L`), **Technical** (`Ctrl+S`), **Analysts** (`Ctrl+B`) and **AI Summary** (`Ctrl+T`).
+- Visible tabs are **Market** (Yahoo + Finnhub side by side), **Watchlist** (`Ctrl+L`), **Technical** (`Ctrl+S`), **Analysts** (`Ctrl+B`),
+**Radar** (`Ctrl+G`) and **AI Summary** (`Ctrl+T`).
 - The AI Summary tab shows the condensed macro + micro summary. On terminals at least 110 columns wide, the macro and micro worker outputs sit beside it.
 - `tui/theme.rs` holds every colour; `tui/datasets.rs` turns Finnhub JSON into tables.
 
