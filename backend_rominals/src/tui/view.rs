@@ -1020,32 +1020,30 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
         SummaryStatus::Ready => " AI SUMMARY (READY) ",
         SummaryStatus::Failed(_) => " AI SUMMARY (FAILED) ",
     };
-    let tab = |title: &'static str, tab: MainTab| {
+    // The full names, and the ones for a screen too narrow for them.
+    let tabs = [
+        (MainTab::Market, " OVERVIEW ", " OV "),
+        (MainTab::Watchlist, " WATCHLIST ", " WL "),
+        (MainTab::Technical, technical::tab_title(app), " TA "),
+        (MainTab::Analysts, " ANALYSTS ", " ANR "),
+        (MainTab::Radar, " RADAR ", " RADAR "),
+        (MainTab::Portfolio, " PORTFOLIO ", " PORT "),
+        (MainTab::Journal, " JOURNAL ", " JRNL "),
+        (MainTab::Summary, summary_title, " AI "),
+    ];
+    let full: usize = tabs.iter().map(|(_, title, _)| title.len() + 1).sum();
+    let mut line = Line::default();
+    for (tab, title, short) in tabs {
         let style = if app.active_tab == tab {
             theme::block(VALUE)
         } else {
             theme::bold(VALUE)
         };
-        Span::styled(title, style)
-    };
-    let mut line = Line::from(vec![
-        Span::raw(" "),
-        tab(" OVERVIEW ", MainTab::Market),
-        Span::raw(" "),
-        tab(" WATCHLIST ", MainTab::Watchlist),
-        Span::raw(" "),
-        tab(technical::tab_title(app), MainTab::Technical),
-        Span::raw(" "),
-        tab(" ANALYSTS ", MainTab::Analysts),
-        Span::raw(" "),
-        tab(" RADAR ", MainTab::Radar),
-        Span::raw(" "),
-        tab(" PORTFOLIO ", MainTab::Portfolio),
-        Span::raw(" "),
-        tab(" JOURNAL ", MainTab::Journal),
-        Span::raw(" "),
-        tab(summary_title, MainTab::Summary),
-    ]);
+        line.spans.push(Span::raw(" "));
+        let fits = full <= usize::from(area.width);
+        line.spans
+            .push(Span::styled(if fits { title } else { short }, style));
+    }
     if let Some(ticker) = app.unseen_moves.last()
         && let Some(stock_move) = app.watch_moves.get(ticker)
     {

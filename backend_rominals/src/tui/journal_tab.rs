@@ -54,7 +54,7 @@ fn thesis_lines(thesis: &Thesis, report: &Report, width: usize) -> Vec<Line<'sta
                 .zip(end)
                 .and_then(|(from, to)| report.market_change(from, to));
             head.push(dim(match market {
-                Some(market) => format!("  SPY {:+.1}% over the same days", market * 100.0),
+                Some(market) => format!("  SPY {:+.1}% meanwhile", market * 100.0),
                 None => "  since".to_string(),
             }));
         }
@@ -62,10 +62,10 @@ fn thesis_lines(thesis: &Thesis, report: &Report, width: usize) -> Vec<Line<'sta
     }
     let mut lines = vec![Line::from(head)];
     let mut add = |name: &str, text: &str, color| {
-        for (index, line) in wrap(text, width.saturating_sub(10)).into_iter().enumerate() {
+        for (index, line) in wrap(text, width.saturating_sub(12)).into_iter().enumerate() {
             let name = if index == 0 { name } else { "" };
             lines.push(Line::from(vec![
-                label(format!("  {name:<8}")),
+                label(format!("  {name:<10}")),
                 Span::styled(line, theme::fg(color)),
             ]));
         }
