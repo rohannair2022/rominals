@@ -38,6 +38,7 @@ use crate::api::ninjas;
 use crate::api::yahoo::{
     CandleRange, DailyHistory, Meta, QuoteSnapshot, fetch_daily_history, fetch_quote_snapshot,
 };
+use crate::env::env_value;
 use crate::facts::{self, Found};
 use crate::forecast::{Forecast, Prospects};
 use crate::guard::Sheet;
@@ -60,6 +61,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
+use theme::Theme;
 use view::draw_ui;
 
 const YAHOO_STREAM_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -1092,6 +1094,11 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let mut app = App::default();
         let mut last_stream_poll = Instant::now();
         app.watchlist = watch::load_list();
+        let no_color = env_value("NO_COLOR").is_some();
+        match Theme::from_settings(env_value("ROMINALS_THEME").as_deref(), no_color) {
+            Ok(theme) => app.theme = theme,
+            Err(problem) => app.error = Some(problem),
+        }
         app.fmp_calls_left = fmp::calls_left();
         app.ninjas_calls_left = ninjas::calls_left();
         let mut radar_asked: Option<Instant> = None;

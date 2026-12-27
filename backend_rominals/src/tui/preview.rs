@@ -26,7 +26,10 @@ pub(super) fn html(app: &App, width: u16, height: u16) -> String {
             } else {
                 "normal"
             };
-            let (fg, bg) = (css(cell.fg, "#fff"), css(cell.bg, "#000"));
+            let (mut fg, mut bg) = (css(cell.fg, "#fff"), css(cell.bg, "#000"));
+            if cell.modifier.contains(Modifier::REVERSED) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
             let symbol = match cell.symbol() {
                 "<" => "&lt;",
                 "&" => "&amp;",
@@ -79,4 +82,9 @@ fn preview_screens() {
     save(&app, "journal");
     app.toggle(super::state::MainTab::Evidence);
     save(&app, "evidence");
+    app.toggle(super::state::MainTab::Market);
+    for name in ["blind", "light", "none"] {
+        app.theme = app.theme.next();
+        save(&app, &format!("theme_{name}"));
+    }
 }

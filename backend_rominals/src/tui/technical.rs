@@ -75,9 +75,10 @@ fn setup_lines(facts: &Facts, width: usize) -> Vec<Line<'static>> {
     };
     let mut lines = vec![Line::from(vec![
         name("SETUP"),
-        Span::styled(" LONG ", theme::block(UP)),
+        Span::styled("LONG", theme::bold(UP)),
+        evidence_tab::tag(Signal::WeekLow),
         value(format!(
-            " reclaimed {:.2} on {}",
+            "  reclaimed {:.2} on {}",
             setup.level,
             setup.date.format("%d %b")
         )),
@@ -417,7 +418,9 @@ fn side_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         name("DAILY CHART"),
         Span::styled(facts.bias.bias(), theme::bold(color(facts.bias))),
         evidence_tab::tag(bias_signal(facts.bias)),
-        dim("  trend "),
+    ]));
+    lines.push(Line::from(vec![
+        name("TREND"),
         Span::styled(trend.trend(), theme::bold(color(trend))),
     ]));
     for reason in &facts.reasons {

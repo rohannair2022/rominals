@@ -1239,6 +1239,7 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
     frame.render_widget(Paragraph::new(status_line(app)), status);
     frame.render_widget(Paragraph::new(key_line()), keys);
     palette::render(frame, app);
+    app.theme.apply(frame.buffer_mut());
 }
 
 #[cfg(test)]

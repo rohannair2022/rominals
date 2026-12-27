@@ -340,6 +340,16 @@ pub(crate) struct Evidence {
     pub(crate) note: &'static str,
 }
 
+impl Evidence {
+    /// The unit, set apart from the number unless it is a percent sign.
+    pub(crate) fn unit_text(&self) -> String {
+        match self.unit.strip_prefix('%') {
+            Some(rest) => format!("%{rest}"),
+            None => format!(" {}", self.unit),
+        }
+    }
+}
+
 /// Something on screen that has been measured, or should be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Signal {

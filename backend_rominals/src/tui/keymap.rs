@@ -23,6 +23,7 @@ pub(crate) enum Command {
     Forward,
     Palette,
     Help,
+    NextTheme,
     Quit,
 }
 
@@ -208,6 +209,14 @@ pub(crate) const BINDINGS: &[Binding] = &[
         "Chart lines: averages, Bollinger, Kalman, off",
         &["LINES", "INDICATORS"],
         Some("Lines"),
+    ),
+    bind(
+        Command::NextTheme,
+        "",
+        None,
+        "Next colours: dark, colour-blind, light, none",
+        &["THEME", "COLOURS", "COLORS"],
+        None,
     ),
     bind(
         Command::NewMovers,

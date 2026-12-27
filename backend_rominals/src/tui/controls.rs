@@ -106,6 +106,7 @@ where
             }
         }
         Command::NextOverlay => app.overlay = app.overlay.next(),
+        Command::NextTheme => app.theme = app.theme.next(),
         Command::NewMovers => app.open_new_movers(),
         Command::Watch => {
             let typed = normalize_ticker(&app.input);

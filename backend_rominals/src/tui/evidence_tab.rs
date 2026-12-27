@@ -4,8 +4,8 @@
 use super::datasets::wrap;
 use super::state::App;
 use super::theme::{self, AMBER, DIM, UP, VALUE, YELLOW};
-use super::view::{dim, label, panel, scroll_position};
-use crate::evalstats::{Grade, Signal, evidence_for};
+use super::view::{dim, panel, scroll_position};
+use crate::evalstats::{Grade, Signal, TRIALS, evidence_for};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
@@ -14,7 +14,8 @@ use ratatui::widgets::Paragraph;
 
 const INTRO: &str = "Each signal was replayed on 63 US stocks from 2015 to 2026: bought at the \
 next open, dividends included, and compared with buying on any day. The errors allow for stocks \
-moving together. NO EDGE means the difference was too small to tell from luck, not that it is \
+moving together, and ± is the 95% interval. All of them still trade today, so failed \
+companies are missing. NO EDGE means the difference was too small to tell from luck, not that it is \
 exactly zero.";
 
 /// What each signal is called on screen.
@@ -46,8 +47,25 @@ pub(super) fn tag(signal: Signal) -> Span<'static> {
     Span::styled(format!("  {}", grade.label()), theme::fg(DIM))
 }
 
+/// Notes that say something about this signal alone. What they all share is in
+/// the introduction.
+fn note(signal: Signal) -> &'static str {
+    let note = evidence_for(signal).note;
+    match signal {
+        Signal::Range | Signal::Intraday => note,
+        _ => note.split_once("; ").map_or(
+            "",
+            |(first, _)| {
+                if first.starts_with("63") { "" } else { first }
+            },
+        ),
+    }
+}
+
 fn lines(width: usize) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line> = wrap(INTRO, width)
+    let intro =
+        format!("{INTRO} {TRIALS} things were tried, so one or two would look good by luck.");
+    let mut lines: Vec<Line> = wrap(&intro, width)
         .into_iter()
         .map(|line| Line::from(dim(line)))
         .collect();
@@ -61,22 +79,22 @@ fn lines(width: usize) -> Vec<Line<'static>> {
             ),
             Span::styled(name, theme::bold(AMBER)),
         ]));
+        let mut text = String::new();
         if found.sample > 0 {
-            let effect = match signal {
-                Signal::Range => format!("{:.1} ± {:.1}", found.effect, found.error * 1.96),
-                _ => format!("{:+.3} ± {:.3}", found.effect, found.error * 1.96),
+            // The 95% interval.
+            let error = found.error * 1.96;
+            text = match signal {
+                Signal::Range => format!("{:.1} ± {error:.1}", found.effect),
+                _ => format!("{:+.2} ± {error:.2}", found.effect),
             };
+            text += &format!("{}, {} cases. ", found.unit_text(), found.sample);
+        }
+        text += note(signal);
+        for line in wrap(&text, width.saturating_sub(11)) {
             lines.push(Line::from(vec![
                 Span::raw(" ".repeat(11)),
-                Span::styled(effect, theme::fg(VALUE)),
-                dim(format!(
-                    " {}, 95% sure; {} cases, {} days ahead",
-                    found.unit, found.sample, found.horizon
-                )),
+                Span::styled(line, theme::fg(VALUE)),
             ]));
-        }
-        for line in wrap(found.note, width.saturating_sub(11)) {
-            lines.push(Line::from(label(format!("{:11}{line}", ""))));
         }
     }
     lines

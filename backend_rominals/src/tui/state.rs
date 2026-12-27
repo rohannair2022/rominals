@@ -1,6 +1,7 @@
 use super::candles;
 use super::indicators::{self, EntrySetup, Overlay};
 use super::palette::Popup;
+use super::theme::Theme;
 use crate::analysts::{Rating, Update};
 use crate::api::finnhub::{FinnhubDatasetSnapshot, finnhub_dataset_titles};
 use crate::api::google_news::{Story, key_words, same_story};
@@ -157,6 +158,7 @@ pub(crate) struct App {
     pub(crate) trade_to_remove: Option<i64>,
     /// Set by the keys; the main loop passes them to the book.
     pub(crate) book_changes: Vec<Change>,
+    pub(crate) theme: Theme,
     /// Stocks looked at, oldest first, and the one on screen among them.
     pub(crate) trail: Vec<String>,
     pub(crate) trail_at: usize,
@@ -248,6 +250,7 @@ impl Default for App {
             evidence_scroll: 0,
             trade_to_remove: None,
             book_changes: Vec::new(),
+            theme: Theme::Dark,
             trail: Vec::new(),
             trail_at: 0,
             popup: Popup::None,

@@ -15,6 +15,7 @@ the [README](../README.md).
 | `ROMINALS_FMP_API_KEY` (or `FMP_API_KEY`) | Optional [Financial Modeling Prep](https://financialmodelingprep.com) key, for [rates, sectors and price targets](#outlook-and-macro-data) and [analyst ratings](#analyst-ratings) |
 | `ROMINALS_NINJAS_API_KEY` | Optional [API Ninjas](https://api-ninjas.com) key, for the Radar tab and [four panels per stock](#api-ninjas-data) |
 | `ROMINALS_GOOGLE_NEWS` | `off` turns off the Google News searches behind Market Movers |
+| `ROMINALS_THEME` | Colours: `dark` (default), `colour-blind` (blue and orange), `light` or `none`. `NO_COLOR` also gives `none`. `THEME` in the `Ctrl+P` line switches while running |
 | `ROMINALS_COMP_TICKER` | Optional ticker whose 3-month change the AI summary compares each stock with |
 | `ROMINALS_LLM_BACKEND` | `ollama`, `mlx`, `llamacpp` or `openai` (see [AI backends](#ai-backends)) |
 | `ROMINALS_LLM_MODEL` | Model name. Defaults: `qwen2.5:3b` (Ollama), `mlx-community/Qwen3.5-4B-MLX-4bit` (MLX) |
