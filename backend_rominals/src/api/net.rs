@@ -1,6 +1,8 @@
-//! What the network code shares: one HTTP client, the limit on Finnhub calls,
+//! What the network code shares: one HTTP client, the limits on Finnhub and
+//! Yahoo calls, pauses after a refusal, the last good answer of each kind,
 //! answers that several threads want at once, and who a call is for.
 
+use chrono::{DateTime, Utc};
 use reqwest::blocking::Client;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -154,6 +156,187 @@ impl Limiter {
     }
 }
 
+/// How a server failed to answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// 429, with the wait it asked for, if any.
+    TooMany(Option<Duration>),
+    /// 5xx, with the same.
+    Broken(Option<Duration>),
+    /// No answer at all.
+    Unreachable,
+}
+
+impl Refusal {
+    /// The first pause and the longest one.
+    fn pauses(self) -> (Duration, Duration) {
+        match self {
+            Self::TooMany(_) => (Duration::from_secs(2), Duration::from_secs(5 * 60)),
+            Self::Broken(_) => (Duration::from_secs(1), Duration::from_secs(60)),
+            // Short, so that prices come back soon after the network does.
+            Self::Unreachable => (Duration::from_secs(1), Duration::from_secs(15)),
+        }
+    }
+
+    fn asked(self) -> Option<Duration> {
+        match self {
+            Self::TooMany(wait) | Self::Broken(wait) => wait,
+            Self::Unreachable => None,
+        }
+    }
+}
+
+/// `Retry-After`: a number of seconds or a date.
+pub fn retry_after(header: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let header = header.trim();
+    if let Ok(seconds) = header.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = DateTime::parse_from_rfc2822(header).ok()?;
+    // A date in the past means now.
+    Some((date.to_utc() - now).to_std().unwrap_or_default())
+}
+
+/// A random number from 0 to 1. The standard library seeds each hasher anew.
+pub fn random() -> f64 {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    let seed = RandomState::new().build_hasher().finish();
+    seed as f64 / u64::MAX as f64
+}
+
+/// Whether a call may go out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Go,
+    /// Too many calls lately. Ask again after this.
+    Wait(Duration),
+    /// The server is in trouble. No calls for this long.
+    Closed(Duration),
+}
+
+/// A limit on calls that also stops them after a refusal: longer after each
+/// one in a row, by a random part more, and at least as long as the server
+/// asked for. Then a single call tests whether it works again. Every thread
+/// goes through the same gate, and nothing here sleeps.
+pub struct Gate {
+    limiter: Limiter,
+    trouble: Mutex<Trouble>,
+}
+
+#[derive(Default)]
+struct Trouble {
+    /// Refusals in a row.
+    count: u32,
+    last: Option<Instant>,
+    until: Option<Instant>,
+    /// When the call that tests the server went out.
+    test: Option<Instant>,
+}
+
+/// A test call without a result after this long is given up.
+const TEST_TIME: Duration = Duration::from_secs(12);
+/// Nobody waits longer than this, whatever the server says.
+const LONGEST_PAUSE: Duration = Duration::from_secs(60 * 60);
+
+impl Gate {
+    pub const fn new(per_minute: usize, per_second: usize, background: usize) -> Self {
+        Self {
+            limiter: Limiter::new(per_minute, per_second, background),
+            trouble: Mutex::new(Trouble {
+                count: 0,
+                last: None,
+                until: None,
+                test: None,
+            }),
+        }
+    }
+
+    pub fn turn(&self, purpose: Purpose, now: Instant) -> Turn {
+        const LOOK_AGAIN: Duration = Duration::from_millis(250);
+        let mut trouble = lock(&self.trouble);
+        if let Some(until) = trouble.until.filter(|until| *until > now) {
+            return Turn::Closed(until - now);
+        }
+        let testing = |test: Instant| now.saturating_duration_since(test) < TEST_TIME;
+        if trouble.count > 0 && trouble.test.is_some_and(testing) {
+            return Turn::Closed(LOOK_AGAIN);
+        }
+        match self.limiter.take(purpose, now) {
+            Ok(()) => {
+                if trouble.count > 0 {
+                    trouble.test = Some(now);
+                }
+                Turn::Go
+            }
+            Err(wait) => Turn::Wait(wait),
+        }
+    }
+
+    /// `started` is when the call went out: one that left before the last
+    /// refusal says nothing new.
+    pub fn answered(&self, started: Instant) {
+        let mut trouble = lock(&self.trouble);
+        if trouble.last.is_none_or(|last| started >= last) {
+            *trouble = Trouble::default();
+        }
+    }
+
+    /// Pauses all calls. `random` is from 0 to 1.
+    pub fn refused(&self, refusal: Refusal, started: Instant, now: Instant, random: f64) {
+        let mut trouble = lock(&self.trouble);
+        // Calls that were under way together count as one refusal, but the
+        // longest wait asked for holds.
+        if trouble.last.is_none_or(|last| started >= last) {
+            trouble.count += 1;
+            trouble.last = Some(now);
+            trouble.test = None;
+        }
+        let (first, longest) = refusal.pauses();
+        let doubled = first.saturating_mul(1 << (trouble.count - 1).min(16));
+        let pause = doubled.min(longest);
+        // Half of it is fixed, so that no pause is close to nothing.
+        let mut wait = pause.mul_f64(0.5 + 0.5 * random);
+        if let Some(asked) = refusal.asked() {
+            wait = wait.max(asked + first.mul_f64(random));
+        }
+        let until = now + wait.min(LONGEST_PAUSE);
+        trouble.until = Some(trouble.until.map_or(until, |before| before.max(until)));
+    }
+}
+
+/// The last good answer to each question, for when there is no new one.
+pub struct LastGood<T> {
+    most: usize,
+    answers: Mutex<HashMap<String, (Instant, T)>>,
+}
+
+impl<T: Clone> LastGood<T> {
+    pub fn new(most: usize) -> Self {
+        Self {
+            most,
+            answers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn put(&self, key: &str, answer: T, now: Instant) {
+        let mut answers = lock(&self.answers);
+        answers.insert(key.to_string(), (now, answer));
+        if answers.len() > self.most {
+            let oldest = answers.iter().min_by_key(|(_, (at, _))| *at);
+            if let Some(key) = oldest.map(|(key, _)| key.clone()) {
+                answers.remove(&key);
+            }
+        }
+    }
+
+    /// The answer and its age.
+    pub fn get(&self, key: &str, now: Instant) -> Option<(Duration, T)> {
+        let answers = lock(&self.answers);
+        let (at, answer) = answers.get(key)?;
+        Some((now.saturating_duration_since(*at), answer.clone()))
+    }
+}
+
 type Slot<T> = Arc<Mutex<Option<(Instant, T)>>>;
 
 /// Answers kept for a short time. When several threads want the same one, the
@@ -258,5 +441,84 @@ mod tests {
         assert_eq!(shared.get("a", || Err::<i32, _>("no")), Err("no"));
         assert_eq!(shared.get("a", || Ok::<_, &str>(1)), Ok(1));
         assert_eq!(shared.get("a", || Ok::<_, &str>(2)), Ok(2));
+    }
+
+    const fn seconds(count: u64) -> Duration {
+        Duration::from_secs(count)
+    }
+
+    #[test]
+    fn each_refusal_in_a_row_doubles_the_pause_up_to_a_limit() {
+        for (random, pauses) in [
+            (1.0, [2, 4, 8, 16, 32, 64, 128, 256, 300, 300]),
+            (0.0, [1, 2, 4, 8, 16, 32, 64, 128, 150, 150]),
+        ] {
+            let gate = Gate::new(1000, 100, 1000);
+            let mut now = Instant::now();
+            for pause in pauses {
+                assert_eq!(gate.turn(Purpose::User, now), Turn::Go);
+                gate.refused(Refusal::TooMany(None), now, now, random);
+                assert_eq!(gate.turn(Purpose::User, now), Turn::Closed(seconds(pause)));
+                now += seconds(pause);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wait_the_server_asks_for_is_kept() {
+        let gate = Gate::new(1000, 100, 1000);
+        let now = Instant::now();
+        gate.refused(Refusal::TooMany(Some(seconds(90))), now, now, 0.0);
+        // A shorter one from a call made at the same time doesn't cut it.
+        gate.refused(Refusal::Unreachable, now - seconds(1), now, 0.0);
+        assert_eq!(
+            gate.turn(Purpose::User, now + seconds(89)),
+            Turn::Closed(seconds(1))
+        );
+        assert_eq!(gate.turn(Purpose::User, now + seconds(90)), Turn::Go);
+
+        let time = "2026-12-27T10:00:00Z".parse().unwrap();
+        assert_eq!(retry_after(" 120 ", time), Some(seconds(120)));
+        let date = |text| retry_after(text, time);
+        assert_eq!(date("Sun, 27 Dec 2026 10:00:30 GMT"), Some(seconds(30)));
+        assert_eq!(date("Sun, 27 Dec 2026 09:00:00 GMT"), Some(Duration::ZERO));
+        assert_eq!(date("soon"), None);
+    }
+
+    #[test]
+    fn one_call_tests_the_server_before_the_others_go() {
+        let gate = Gate::new(1000, 100, 1000);
+        let start = Instant::now();
+        // Four calls that were under way together are one refusal.
+        for _ in 0..4 {
+            gate.refused(Refusal::Broken(None), start, start + seconds(1), 1.0);
+        }
+        let now = start + seconds(2);
+        assert_eq!(gate.turn(Purpose::User, now), Turn::Go);
+        assert!(matches!(gate.turn(Purpose::User, now), Turn::Closed(_)));
+        // An answer to a call from before the refusal proves nothing.
+        gate.answered(start);
+        assert!(matches!(gate.turn(Purpose::User, now), Turn::Closed(_)));
+        gate.answered(now);
+        assert_eq!(gate.turn(Purpose::User, now), Turn::Go);
+        assert_eq!(gate.turn(Purpose::User, now), Turn::Go);
+    }
+
+    #[test]
+    fn random_stays_in_range_and_changes() {
+        let values: Vec<f64> = (0..20).map(|_| random()).collect();
+        assert!(values.iter().all(|value| (0.0..=1.0).contains(value)));
+        assert!(values.iter().any(|value| *value != values[0]));
+    }
+
+    #[test]
+    fn only_the_newest_answers_are_kept() {
+        let saved = LastGood::new(2);
+        let now = Instant::now();
+        for (index, key) in ["a", "b", "c"].into_iter().enumerate() {
+            saved.put(key, index, now + seconds(index as u64));
+        }
+        assert_eq!(saved.get("a", now), None);
+        assert_eq!(saved.get("c", now + seconds(9)), Some((seconds(7), 2)));
     }
 }
