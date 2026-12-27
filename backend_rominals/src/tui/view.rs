@@ -4,6 +4,7 @@ use super::indicators::{self, Curve, Overlay, Verdict};
 use super::state::{App, MARKET_MOVERS_TITLE, MainTab, SummaryStatus, YahooLivePoint};
 use super::theme::{self, AMBER, DIM, DOWN, UP, VALUE, YELLOW};
 use super::watchlist;
+use crate::api::fmp::DAILY_CALLS;
 use crate::api::google_news;
 use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE};
 use crate::api::yahoo::{Candle, CandleRange, Meta};
@@ -907,6 +908,14 @@ fn status_line(app: &App) -> Line<'static> {
         SummaryStatus::Failed(_) => Span::styled(summary_status_text(app), theme::fg(DOWN)),
         _ => dim(summary_status_text(app)),
     });
+    if let Some(left) = app.fmp_calls_left {
+        spans.push(label("  FMP "));
+        let color = if left > 50 { UP } else { YELLOW };
+        spans.push(Span::styled(
+            format!("{left}/{DAILY_CALLS} calls left"),
+            theme::fg(color),
+        ));
+    }
     spans.push(label("  ALERTS "));
     spans.push(match &app.alerts {
         Some(Ok(status)) => Span::styled(status.clone(), theme::fg(UP)),
@@ -992,6 +1001,14 @@ mod tests {
         assert!(summary.contains("steady") && summary.contains("macro view"));
         assert!(!summary.contains("COMPANY DATA"));
         assert!(!screen_at(&app, 90, 30).contains("macro view"));
+    }
+
+    #[test]
+    fn fmp_calls_left_are_shown_with_a_key() {
+        let mut app = App::default();
+        assert!(!screen_at(&app, 160, 40).contains("calls left"));
+        app.fmp_calls_left = Some(236);
+        assert!(screen_at(&app, 160, 40).contains("FMP 236/250 calls left"));
     }
 
     #[test]

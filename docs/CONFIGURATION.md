@@ -12,6 +12,7 @@ the [README](../README.md).
 | Variable | Purpose |
 |---|---|
 | `ROMINALS_FINNHUB_API_KEY` (or `FINNHUB_API_KEY`) | Enables Finnhub |
+| `ROMINALS_FMP_API_KEY` (or `FMP_API_KEY`) | Optional [Financial Modeling Prep](https://financialmodelingprep.com) key, for [rates, sectors and price targets](#outlook-and-macro-data) |
 | `ROMINALS_GOOGLE_NEWS` | `off` turns off the Google News searches behind Market Movers |
 | `ROMINALS_COMP_TICKER` | Optional comparison ticker for extra context |
 | `ROMINALS_LLM_BACKEND` | `ollama`, `mlx`, `llamacpp` or `openai` (see [AI backends](#ai-backends)) |
@@ -256,6 +257,26 @@ stories are marked `NEW` for five minutes.
 Google's `robots.txt` disallows automated access to this feed, and Google may
 block it. Searches when loading a ticker are cached for 15 minutes.
 Rominals works without them: set `ROMINALS_GOOGLE_NEWS=off` to turn them off.
+
+## Outlook and macro data
+
+Two panels are also given to the AI:
+
+- **Outlook** (per stock): the next earnings date with estimates, analyst
+  ratings and valuation from Finnhub, and price targets from FMP. FMP's free
+  plan has targets for some stocks only: NVDA, but not MU. Funds have none of these.
+- **Macro Data** (the whole market): Treasury yields, CPI, the Fed funds rate,
+  unemployment and sector performance, all from FMP.
+
+FMP's free plan allows 250 calls a day. Answers are saved in `news.db` and
+shared by every stock and restart: yields for 6 hours, sectors for 12, the
+economy and price targets for a day, and "not in the free plan" for 30 days.
+That is about a dozen calls a day, plus one for each stock opened.
+
+The status line shows the calls left, such as `FMP 227/250 calls left`. It
+counts the calls Rominals made in the last 24 hours, so calls made with the
+same key elsewhere are not included. At zero no calls are made, and saved
+answers are shown instead.
 
 ## Dashboard keys
 

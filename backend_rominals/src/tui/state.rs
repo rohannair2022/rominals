@@ -98,6 +98,8 @@ pub(crate) struct App {
     pub(crate) analysis_request_id: u64,
     pub(crate) mlx_sections: Vec<MlxSectionState>,
     pub(crate) finnhub_status: Option<String>,
+    /// FMP calls left today; `None` without a key.
+    pub(crate) fmp_calls_left: Option<u32>,
     pub(crate) finnhub_datasets: Vec<FinnhubDatasetState>,
     pub(crate) active_finnhub_dataset_index: usize,
     pub(crate) comparison_ticker: Option<String>,
@@ -165,6 +167,7 @@ impl Default for App {
                 })
                 .collect(),
             finnhub_status: None,
+            fmp_calls_left: None,
             finnhub_datasets: std::iter::once(MARKET_MOVERS_TITLE.to_string())
                 .chain(finnhub_dataset_titles())
                 .map(|title| FinnhubDatasetState {
@@ -570,6 +573,7 @@ impl App {
 
     pub(crate) fn apply_finnhub_snapshot(&mut self, snapshot: FinnhubSnapshot) {
         self.reset_finnhub_datasets();
+        self.fmp_calls_left = snapshot.fmp_calls_left;
         for (slot, data) in self
             .finnhub_datasets
             .iter_mut()

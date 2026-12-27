@@ -41,6 +41,7 @@ const fn right(head: &'static str, width: usize) -> Column {
 pub(super) fn short_title(title: &str) -> &str {
     match title {
         "Stock Profile" => "Profile",
+        "Rates & Sectors" => "Macro Data",
         "Market News (General)" => "Market News",
         "Insider Transactions" => "Insider Trades",
         "Insider Sentiment" => "Insider Mood",
