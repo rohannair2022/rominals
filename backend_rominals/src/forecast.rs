@@ -33,7 +33,9 @@ const MIN_QUARTERS: usize = 8;
 /// Yearly deviations on each side of the estimate: the middle 80% of a normal
 /// distribution. Around a plain 7% a year, 79% of 5,951 outcomes for 63 large
 /// US stocks (monthly starts, 2018 to 2025) were inside, but between 49% and
-/// 97% depending on the month. It was not measured around this estimate.
+/// 97% depending on the month. It was not measured around this estimate, and
+/// companies that failed or were bought are missing. The outcomes overlap:
+/// they are far fewer than 5,951 independent ones.
 const RANGE_WIDTH: f64 = 1.28;
 
 struct Weights {
@@ -219,7 +221,8 @@ impl Validation {
     pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::NotValidated => {
-                "It has not beaten a plain 7% a year on data it was not fitted to."
+                "It has not beaten a plain 7% a year on data it was not fitted to. Checks of the \
+                 range left out companies that failed and used years that overlap."
             }
         }
     }

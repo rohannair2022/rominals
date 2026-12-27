@@ -2,10 +2,12 @@
 //! today's price needs. Pure sums: no network, no opinion of a model.
 //!
 //! A discounted cash flow (DCF) here has a stretch of steady growth, a fade,
-//! and a last stage that goes on forever. In every year
+//! and a last stage that goes on forever. In every year of growth
 //! growth = return on capital x share of profit reinvested, so growth is
-//! never free. The answer is always a [`Cases`]: bear, base and bull with a
-//! grid around them. Companies the method doesn't fit get a [`Decline`].
+//! never free. (Shrinking frees no capital: then nothing is reinvested, and a
+//! fade from shrinking to growing reinvests a little early.) The answer is
+//! always a [`Cases`]: bear, base and bull, in that order, with a grid around
+//! them. Companies the method doesn't fit get a [`Decline`].
 //!
 //! Checked against Aswath Damodaran's valuation of Disney (November 2013) in
 //! <https://pages.stern.nyu.edu/~adamodar/pdfiles/execcf16/session12.pdf>;
@@ -19,6 +21,11 @@ use std::fmt;
 /// (<https://www.cbo.gov/publication/61882>), and about 2% inflation comes on
 /// top. Too high for a country with lower inflation.
 pub(crate) const LONG_RUN_GROWTH: f64 = 0.04;
+/// How far growth forever must stay below the cost of capital. Closer than
+/// this the last stage is nearly all of the value and any error explodes.
+const LEAST_GAP: f64 = 0.01;
+/// The bear and bull case must be at least this part of the base away from it.
+const LEAST_SPREAD: f64 = 0.02;
 /// Where the growth and the margin that a price needs are looked for.
 const GROWTH_RANGE: (f64, f64) = (-0.15, 0.60);
 const MARGIN_RANGE: (f64, f64) = (0.001, 0.90);
@@ -40,6 +47,10 @@ pub(crate) enum Decline {
         price: String,
     },
     UnknownCurrency,
+    /// What it owes is worth more than its operations.
+    NothingForShareholders,
+    /// Bear, base and bull don't come out clearly apart and in that order.
+    CasesOutOfOrder,
     /// An assumption that makes no sense.
     Assumption(&'static str),
     /// No growth or margin in the range gives the price; what it does give.
@@ -79,6 +90,12 @@ impl fmt::Display for Decline {
                 );
             }
             Self::UnknownCurrency => "the currency of its accounts or price is not known",
+            Self::NothingForShareholders => {
+                "what it owes is worth more than its operations under these assumptions"
+            }
+            Self::CasesOutOfOrder => {
+                "the bear, base and bull cases don't come out clearly apart and in order"
+            }
             Self::Assumption(what) => what,
             Self::NoSolution { lowest, highest } => {
                 return write!(
@@ -115,12 +132,14 @@ impl Kind {
                 word.strip_suffix('x')
                     .is_some_and(|number| number.parse::<f64>().is_ok())
             };
-            let resets = ["ultra", "ultrapro", "ultrashort", "inverse", "leveraged"];
+            let resets = ["ultrapro", "ultrashort", "inverse", "leveraged"];
+            let proshares = words.first() == Some(&"proshares");
             // "Short" alone is also what funds of short-term bonds are called.
-            let inverse = words.first() == Some(&"proshares") && words.contains(&"short");
+            // So is "ultra short"; only ProShares means twice the move by it.
+            let named = proshares && (words.contains(&"short") || words.contains(&"ultra"));
             return if words.iter().any(multiple)
                 || words.iter().any(|word| resets.contains(word))
-                || inverse
+                || named
             {
                 Self::LeveragedFund
             } else {
@@ -156,9 +175,12 @@ pub(crate) struct Company {
     pub(crate) free_cash_flow: Option<f64>,
     pub(crate) tax_rate: f64,
     pub(crate) stock_pay: StockPay,
-    /// Debt, minorities and options, less cash and other holdings.
+    /// Debt and minorities, less cash and other holdings. Employees' options
+    /// belong here only if `shares` is the basic count.
     pub(crate) net_claims: f64,
-    /// Diluted. Shares to be issued later are paid for by the stock pay.
+    /// Diluted, with no options in `net_claims`; or basic, with them. Never
+    /// both, which would count them twice. Shares to be issued later are paid
+    /// for by the stock pay.
     pub(crate) shares: f64,
     pub(crate) accounts_currency: Option<String>,
     pub(crate) price_currency: Option<String>,
@@ -240,8 +262,10 @@ impl Assumptions {
             "the cost of capital must be above zero"
         } else if self.return_on_capital <= 0.0 || self.last_return_on_capital <= 0.0 {
             "the return on capital must be above zero"
-        } else if self.last_growth >= self.last_cost_of_capital {
-            "growth forever must be below the cost of capital"
+        } else if self.last_growth <= -1.0 {
+            "a company can't shrink by more than all of it"
+        } else if self.last_growth > self.last_cost_of_capital - LEAST_GAP {
+            "growth forever must be at least a point below the cost of capital"
         } else if self.last_growth > LONG_RUN_GROWTH {
             "growth forever can't be above the economy's"
         } else if self.last_growth >= self.last_return_on_capital {
@@ -292,8 +316,8 @@ impl Worth {
     }
 }
 
-/// One set of assumptions. For the screen use [`Cases`].
-pub(crate) fn worth(company: &Company, assumed: &Assumptions) -> Result<Worth, Decline> {
+/// One set of assumptions, so one number: only for the sums in here.
+fn worth(company: &Company, assumed: &Assumptions) -> Result<Worth, Decline> {
     company.suits_dcf()?;
     let margin = company.operating_margin.ok_or(Decline::MissingCashFlow)?;
     worth_at(company, assumed, margin)
@@ -308,12 +332,20 @@ fn worth_at(company: &Company, assumed: &Assumptions, margin: f64) -> Result<Wor
         return Err(Decline::Assumption("the tax rate or the debt is not known"));
     }
     let revenue = company.revenue.ok_or(Decline::MissingRevenue)?;
+    if !revenue.is_finite() || !margin.is_finite() || margin > 1.0 {
+        return Err(Decline::Assumption(
+            "the sales or the operating margin make no sense",
+        ));
+    }
     let stock_pay = match company.stock_pay {
         StockPay::Expensed => 0.0,
-        StockPay::LeftOut(amount) => amount,
+        StockPay::LeftOut(amount) if amount.is_finite() && amount >= 0.0 => amount,
+        StockPay::LeftOut(_) => {
+            return Err(Decline::Assumption("the stock pay is not known"));
+        }
     };
     let mut profit = (revenue * margin - stock_pay) * (1.0 - company.tax_rate);
-    if profit <= 0.0 {
+    if !(profit.is_finite() && profit > 0.0) {
         return Err(Decline::NegativeCashFlow);
     }
 
@@ -354,6 +386,9 @@ fn worth_at(company: &Company, assumed: &Assumptions, margin: f64) -> Result<Wor
         .sum();
     let operations = forecast + last_stage_today;
     let equity = operations - company.net_claims;
+    if !(equity / company.shares).is_finite() {
+        return Err(Decline::Assumption("the sums get too large"));
+    }
     Ok(Worth {
         years,
         last_stage,
@@ -386,7 +421,9 @@ pub(crate) fn implied_margin(
 ) -> Result<f64, Decline> {
     company.suits_implied_margin()?;
     let (mut low, high) = MARGIN_RANGE;
-    if let (StockPay::LeftOut(amount), Some(revenue)) = (company.stock_pay, company.revenue) {
+    if let (StockPay::LeftOut(amount), Some(revenue)) = (company.stock_pay, company.revenue)
+        && amount > 0.0
+    {
         low += amount / revenue;
     }
     if low >= high {
@@ -455,12 +492,13 @@ pub(crate) struct Grid {
     pub(crate) values: Vec<Vec<Result<f64, Decline>>>,
 }
 
+/// Always bear < base < bull, a clear distance apart, and base above zero.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Cases {
-    /// A bear case that ends in losses has a reason instead of a value.
-    pub(crate) bear: Result<Worth, Decline>,
+    /// Can be below zero: then the debts are worth more than the operations.
+    pub(crate) bear: Worth,
     pub(crate) base: Worth,
-    pub(crate) bull: Result<Worth, Decline>,
+    pub(crate) bull: Worth,
     pub(crate) grid: Grid,
 }
 
@@ -505,10 +543,19 @@ impl Cases {
                 })
                 .collect(),
         };
+        let middle = worth(company, base)?;
+        let (bear, bull) = (case(-1.0)?, case(1.0)?);
+        if middle.per_share <= 0.0 {
+            return Err(Decline::NothingForShareholders);
+        }
+        let least = middle.per_share * LEAST_SPREAD;
+        if middle.per_share - bear.per_share < least || bull.per_share - middle.per_share < least {
+            return Err(Decline::CasesOutOfOrder);
+        }
         Ok(Self {
-            base: worth(company, base)?,
-            bear: case(-1.0),
-            bull: case(1.0),
+            bear,
+            base: middle,
+            bull,
             grid,
         })
     }
@@ -526,12 +573,12 @@ mod tests {
     /// income 10,032, taxed at 31.02% (6,920 after tax), debt 15,961, minority
     /// interests 2,721, cash and other holdings 6,780, options 972. The share
     /// count is not printed: 1,800 is 112,603 / 62.56. Revenue isn't either
-    /// and plays no part, so operating income stands in with a margin of 1.
+    /// and plays no part, so it is made up as four times operating income.
     fn disney() -> (Company, Assumptions) {
         let company = Company {
             kind: Kind::Company,
-            revenue: Some(10_032.0),
-            operating_margin: Some(1.0),
+            revenue: Some(4.0 * 10_032.0),
+            operating_margin: Some(0.25),
             free_cash_flow: Some(3_188.0),
             tax_rate: 0.3102,
             stock_pay: StockPay::Expensed,
@@ -698,25 +745,33 @@ mod tests {
         let (company, assumed) = disney();
         let spread = Spread {
             growth: 0.03,
-            margin: 0.1,
+            margin: 0.025,
             cost_of_capital: 0.01,
         };
         let cases = Cases::new(&company, &assumed, &spread).unwrap();
-        let bear = cases.bear.as_ref().unwrap().per_share;
-        let bull = cases.bull.as_ref().unwrap().per_share;
+        let (bear, bull) = (cases.bear.per_share, cases.bull.per_share);
         assert!(bear < cases.base.per_share && cases.base.per_share < bull);
         let middle = cases.grid.values[2][2].clone().unwrap();
         close(middle, cases.base.per_share, 1e-9);
         assert!(cases.grid.values[0][2].clone().unwrap() < middle);
         assert!(cases.grid.values[2][4].clone().unwrap() < middle);
 
-        // A cell where growth forever is above the cost of capital has none.
-        let wide = Spread {
-            cost_of_capital: 0.05,
-            ..spread
+        // Growth forever too near the cost of capital leaves a cell empty.
+        let low = Assumptions {
+            last_cost_of_capital: 0.0425,
+            ..assumed
         };
-        let cases = Cases::new(&company, &assumed, &wide).unwrap();
-        assert!(cases.bull.is_err() && cases.grid.values[2][0].is_err());
+        let cases = Cases::new(
+            &company,
+            &low,
+            &Spread {
+                cost_of_capital: 0.0,
+                ..spread
+            },
+        );
+        assert!(cases.is_ok());
+        let cases = Cases::new(&company, &low, &spread);
+        assert!(matches!(cases, Err(Decline::Assumption(_))));
         // Without a spread it would be a single number.
         let none = Spread {
             growth: 0.0,
@@ -724,6 +779,80 @@ mod tests {
             cost_of_capital: 0.0,
         };
         assert!(Cases::new(&company, &assumed, &none).is_err());
+    }
+
+    #[test]
+    fn cases_come_in_order_or_not_at_all() {
+        let (company, good) = disney();
+        let cases = |assumed: &Assumptions, growth, margin| {
+            let spread = Spread {
+                growth,
+                margin,
+                cost_of_capital: 0.0,
+            };
+            Cases::new(&company, assumed, &spread)
+        };
+        // Below the cost of capital more growth is worth less.
+        let mut poor = good;
+        poor.return_on_capital = 0.05;
+        assert_eq!(cases(&poor, 0.03, 0.0), Err(Decline::CasesOutOfOrder));
+        // At the cost of capital it makes no difference.
+        poor.return_on_capital = 0.0781;
+        poor.last_return_on_capital = 0.0729;
+        assert_eq!(cases(&poor, 0.03, 0.0), Err(Decline::CasesOutOfOrder));
+        // Three times the same number.
+        assert_eq!(cases(&good, 0.0, 1e-12), Err(Decline::CasesOutOfOrder));
+        // Over the whole field what comes back is in order.
+        let mut found = 0;
+        for percent in 3..30 {
+            for (growth, margin) in [(0.03, 0.0), (0.0, 0.2), (0.03, 0.2)] {
+                let assumed = Assumptions {
+                    return_on_capital: f64::from(percent) / 100.0,
+                    ..good
+                };
+                if let Ok(cases) = cases(&assumed, growth, margin) {
+                    found += 1;
+                    assert!(cases.bear.per_share < cases.base.per_share);
+                    assert!(cases.base.per_share < cases.bull.per_share);
+                }
+            }
+        }
+        assert!(found > 40, "{found}");
+        let owing = Company {
+            net_claims: 500_000.0,
+            ..company.clone()
+        };
+        let spread = Spread {
+            growth: 0.02,
+            margin: 0.1,
+            cost_of_capital: 0.01,
+        };
+        assert_eq!(
+            Cases::new(&owing, &good, &spread),
+            Err(Decline::NothingForShareholders)
+        );
+    }
+
+    #[test]
+    fn figures_that_are_not_numbers_never_become_a_value() {
+        let (good, assumed) = disney();
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let refused = |change: &dyn Fn(&mut Company)| {
+            let mut company = good.clone();
+            change(&mut company);
+            assert!(worth(&company, &assumed).is_err(), "{company:?}");
+        };
+        for number in bad {
+            refused(&|company| company.stock_pay = StockPay::LeftOut(number));
+            refused(&|company| company.revenue = Some(number));
+            refused(&|company| company.operating_margin = Some(number));
+            refused(&|company| company.net_claims = number);
+            refused(&|company| company.shares = number);
+            refused(&|company| company.tax_rate = number);
+        }
+        refused(&|company| company.stock_pay = StockPay::LeftOut(-9_000.0));
+        refused(&|company| company.operating_margin = Some(1.2));
+        refused(&|company| company.revenue = Some(f64::MAX));
     }
 
     #[test]
@@ -735,6 +864,11 @@ mod tests {
             matches!(worth(&company, &assumed), Err(Decline::Assumption(_)))
         };
         assert!(refused(|assumed| assumed.last_growth = 0.045));
+        assert!(refused(|assumed| {
+            assumed.last_growth = 0.04;
+            assumed.last_cost_of_capital = 0.0499;
+        }));
+        assert!(refused(|assumed| assumed.last_growth = -1.5));
         assert!(refused(|assumed| {
             assumed.last_growth = 0.03;
             assumed.last_cost_of_capital = 0.03;
@@ -766,6 +900,8 @@ mod tests {
         );
         for name in [
             "ProShares UltraPro QQQ",
+            "ProShares Ultra S&P500",
+            "ProShares UltraShort QQQ",
             "Direxion Daily Semiconductor Bull 3X Shares",
             "ProShares Short S&P500",
             "GraniteShares 1.5x Long NVDA Daily ETF",
@@ -779,6 +915,8 @@ mod tests {
         for name in [
             "Vanguard Short-Term Bond ETF",
             "iShares MSCI ACWI ex US ETF",
+            "JPMorgan Ultra-Short Income ETF",
+            "iShares Ultra Short Duration Bond Active ETF",
         ] {
             assert_eq!(of(kind("ETF", None, name)), Decline::Fund, "{name}");
         }
