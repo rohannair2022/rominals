@@ -38,7 +38,8 @@ use crate::api::news;
 use crate::api::news_store::NewsStore;
 use crate::api::ninjas;
 use crate::api::yahoo::{
-    CandleRange, DailyHistory, Meta, QuoteSnapshot, fetch_daily_history, fetch_quote_snapshot,
+    CandleRange, DailyHistory, Meta, QuoteSnapshot, fetch_daily_history, fetch_quote_or_last,
+    stale_history,
 };
 use crate::env::env_value;
 use crate::facts::{self, Found};
@@ -451,12 +452,22 @@ fn run_analysis_request(
             })
         });
 
-        let price = quoted.as_ref().and_then(|meta| meta.regular_market_price);
+        // Nothing is worked out from a price that is known to be old.
+        let price = quoted
+            .as_ref()
+            .filter(|meta| meta.stale_seconds.is_none())
+            .and_then(|meta| meta.regular_market_price);
         // Closed without a message when Finnhub can't be used at all.
         let (prospects, next_earnings) = outlook_rx.recv().unwrap_or_default();
         let (technical, outlook, yearly_move) = match daily.join() {
             Ok(daily) => {
-                let result = daily.technical(ticker, Earnings::from(next_earnings));
+                let mut result = daily.technical(ticker, Earnings::from(next_earnings));
+                if let (Ok(facts), Some(age)) = (&mut result, stale_history(ticker)) {
+                    facts.notes.push(format!(
+                        "Yahoo gave no new daily prices, so these are {} minutes old",
+                        age.as_secs() / 60
+                    ));
+                }
                 let technical = result.as_ref().ok().cloned();
                 let _ = tx.send(AnalysisEvent::TechnicalReady {
                     request_id,
@@ -536,7 +547,7 @@ fn load_quote(
     range: CandleRange,
     tx: &Sender<AnalysisEvent>,
 ) -> Option<Meta> {
-    let result = fetch_quote_snapshot(ticker, range).map_err(|err| err.to_string());
+    let result = fetch_quote_or_last(ticker, range, Purpose::User).map_err(|err| err.to_string());
     let quoted = result.as_ref().ok().map(|snapshot| snapshot.meta.clone());
     let _ = tx.send(AnalysisEvent::YahooComplete {
         request_id,
@@ -707,7 +718,8 @@ fn fetch_and_store_quote(
     app.quote_in_flight = wanted;
     let tx = analysis_tx.clone();
     thread::spawn(move || {
-        let result = fetch_quote_snapshot(&ticker, range).map_err(|err| err.to_string());
+        let result =
+            fetch_quote_or_last(&ticker, range, Purpose::User).map_err(|err| err.to_string());
         let _ = tx.send(AnalysisEvent::QuoteRefreshed {
             ticker,
             range,
@@ -775,7 +787,10 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
 
             match result {
                 Ok(snapshot) => {
-                    if let Some(price) = snapshot.meta.regular_market_price {
+                    // An old price is no point on the live line.
+                    if snapshot.meta.stale_seconds.is_none()
+                        && let Some(price) = snapshot.meta.regular_market_price
+                    {
                         app.push_yahoo_live_price(Utc::now().timestamp_millis(), price);
                     }
                     app.quote = Some(snapshot.meta);
@@ -835,7 +850,10 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
             }
             match result {
                 Ok(snapshot) => {
-                    if let Some(price) = snapshot.meta.regular_market_price {
+                    // An old price is no point on the live line.
+                    if snapshot.meta.stale_seconds.is_none()
+                        && let Some(price) = snapshot.meta.regular_market_price
+                    {
                         app.push_yahoo_live_price(Utc::now().timestamp_millis(), price);
                     }
                     app.error = None;

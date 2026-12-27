@@ -1345,17 +1345,78 @@ mod tests {
         assert_ne!(first("NVDA").headline, hynix);
     }
 
+    fn labelled(text: &str) -> Vec<Vec<&str>> {
+        text.lines()
+            .skip(1)
+            .map(|line| line.split('\t').collect())
+            .collect()
+    }
+
+    /// The prompts were tuned on these, so a score on them flatters.
+    const TUNING: &str = include_str!("../../tests/fixtures/headlines.tsv");
+    /// Never look at the misses here to change a prompt. The headlines are
+    /// invented, and an agent chose their labels: no person has checked them.
+    const HELD_OUT: &str = include_str!("../../tests/fixtures/headlines_heldout.tsv");
+
+    /// Wilson's score interval for `right` of `all`, at 95%.
+    fn wilson(right: usize, all: usize) -> (f64, f64) {
+        const Z: f64 = 1.959_964;
+        if all == 0 {
+            return (0.0, 1.0);
+        }
+        let (n, share) = (all as f64, right as f64 / all as f64);
+        let scale = 1.0 + Z * Z / n;
+        let middle = (share + Z * Z / (2.0 * n)) / scale;
+        let half = Z / scale * (share * (1.0 - share) / n + Z * Z / (4.0 * n * n)).sqrt();
+        ((middle - half).max(0.0), (middle + half).min(1.0))
+    }
+
+    #[test]
+    fn the_interval_matches_known_values() {
+        let close = |(low, high): (f64, f64), wanted: (f64, f64)| {
+            assert!((low - wanted.0).abs() < 5e-4 && (high - wanted.1).abs() < 5e-4);
+        };
+        // Worked out by hand from the formula.
+        close(wilson(51, 60), (0.7389, 0.9190));
+        // With none right the upper end is z^2 / (n + z^2).
+        close(wilson(0, 10), (0.0, 0.2775));
+        close(wilson(10, 10), (0.7225, 1.0));
+        assert_eq!(wilson(0, 0), (0.0, 1.0));
+    }
+
+    #[test]
+    fn the_held_out_headlines_are_new_and_marked_as_unreviewed() {
+        let (tuning, held_out) = (labelled(TUNING), labelled(HELD_OUT));
+        assert!(held_out.len() >= 100);
+        for case in &held_out {
+            assert_eq!(case.len(), 6, "{case:?}");
+            assert!(["good", "bad", "unclear", "none"].contains(&case[0]));
+            assert_eq!(case[5], "agent-made, unreviewed");
+            assert!(
+                tuning
+                    .iter()
+                    .all(|old| old[3] != case[3] && old[1] != case[1])
+            );
+        }
+    }
+
     /// Counts how often the model gets labelled made-up headlines right:
     /// `cargo test --release live_sentiment -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs the local model"]
     fn live_sentiment() {
-        let cases: Vec<Vec<&str>> = include_str!("../../tests/fixtures/headlines.tsv")
-            .lines()
-            .skip(1)
-            .map(|line| line.split('\t').collect())
-            .collect();
         crate::api::mlx::ensure_llm_ready(|_| {}).unwrap();
+        let (right, all, opposite) = score_headlines("Tuning set", &labelled(TUNING), true);
+        score_headlines(
+            "Held-out set, labels unreviewed",
+            &labelled(HELD_OUT),
+            false,
+        );
+        assert!(right * 10 >= all * 8 && opposite <= 3);
+    }
+
+    /// How many were right, of how many, and how many the wrong way round.
+    fn score_headlines(name: &str, cases: &[Vec<&str>], show_misses: bool) -> (usize, usize, u32) {
         let answers = run_parallel(PARALLEL_JUDGES, cases.len(), |index| {
             let case = &cases[index];
             let story = story("COMPANY", case[3], case[4], 1);
@@ -1390,6 +1451,9 @@ mod tests {
                 (wanted, impact),
                 (Impact::Up, Impact::Down) | (Impact::Down, Impact::Up)
             ));
+            if !show_misses {
+                continue;
+            }
             let answer = answer.replace('\n', " / ");
             println!(
                 "{} not {impact:?}: {} {}\n    {answer}",
@@ -1397,10 +1461,13 @@ mod tests {
             );
         }
         println!(
-            "{right} of {} right, {opposite} the wrong way round",
-            cases.len()
+            "{name}: {right} of {} right (95% interval {:.0}% to {:.0}%), {opposite} the wrong \
+             way round",
+            cases.len(),
+            wilson(right, cases.len()).0 * 100.0,
+            wilson(right, cases.len()).1 * 100.0,
         );
-        assert!(right * 10 >= cases.len() * 8 && opposite <= 3);
+        (right, cases.len(), opposite)
     }
 
     /// Prints what Market Movers shows for a stock:

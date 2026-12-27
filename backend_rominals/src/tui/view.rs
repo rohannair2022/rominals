@@ -190,6 +190,15 @@ fn range_line(
     Line::from(spans)
 }
 
+/// `45s`, `12m` or `3h`.
+fn age_text(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        _ => format!("{}h", seconds / 3600),
+    }
+}
+
 fn quote_strip_columns(meta: &Meta, range: CandleRange) -> [Vec<Line<'static>>; 3] {
     let mut details = vec![display_name(meta)];
     details.extend(meta.full_exchange_name.clone());
@@ -208,6 +217,13 @@ fn quote_strip_columns(meta: &Meta, range: CandleRange) -> [Vec<Line<'static>>; 
             change_style(meta),
         ),
     ];
+    // First, so that a narrow screen can't cut it off.
+    if let Some(age) = meta.stale_seconds {
+        headline.insert(
+            0,
+            Span::styled(format!("STALE {} ", age_text(age)), theme::bold(DOWN)),
+        );
+    }
     if !daily {
         headline.push(dim(format!("  {}", range.title_label().to_uppercase())));
     }
@@ -1151,9 +1167,12 @@ fn status_line(app: &App) -> Line<'static> {
         .skip(1)
         .any(|dataset| dataset.content.is_some() && !dataset.is_error);
     let mut spans = Vec::new();
+    let stale = app.quote.as_ref().and_then(|meta| meta.stale_seconds);
     for (name, ready) in [("YAHOO", app.quote.is_some()), ("FINNHUB", finnhub_ready)] {
         spans.push(label(format!(" {name} ")));
-        spans.push(if ready {
+        spans.push(if let Some(age) = stale.filter(|_| name == "YAHOO") {
+            Span::styled(format!("stale {} ", age_text(age)), theme::fg(DOWN))
+        } else if ready {
             Span::styled("ready ", theme::fg(UP))
         } else {
             dim("waiting ")
@@ -1771,5 +1790,29 @@ pub(super) mod tests {
 
         let narrow = strip(40);
         assert!(narrow.contains("+5.00 (+5.26%)") && !narrow.contains("52 WK"));
+    }
+
+    #[test]
+    fn an_old_quote_is_marked_with_its_age_on_a_small_screen() {
+        let screen = |stale_seconds| {
+            let app = App {
+                active_ticker: Some("AAPL".to_string()),
+                quote: Some(Meta {
+                    stale_seconds,
+                    ..sample_meta()
+                }),
+                ..App::default()
+            };
+            let backend = ratatui::backend::TestBackend::new(80, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|frame| draw_ui(frame, &app)).unwrap();
+            terminal.backend().to_string()
+        };
+        let old = screen(Some(75));
+        assert!(old.contains("STALE 1m AAPL  100.00") && old.contains("stale 1m"));
+        let new = screen(None);
+        assert!(!new.to_lowercase().contains("stale"));
+        assert_eq!(age_text(59), "59s");
+        assert_eq!(age_text(7200), "2h");
     }
 }

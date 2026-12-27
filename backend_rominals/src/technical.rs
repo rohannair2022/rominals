@@ -6,7 +6,8 @@
 use crate::api::mlx::{ChatMessage, chat_stream};
 use crate::api::net::Purpose;
 use crate::api::yahoo::{Candle, DailyBar, DailyHistory, is_weekend};
-use crate::guard::unknown_numbers;
+use crate::facts::{technical_plain, technical_sheet};
+use crate::guard::ProseCheck;
 use crate::tui::indicators::{Macd, latest_macd, latest_rsi};
 use chrono::{Datelike, Duration, NaiveDate};
 
@@ -828,13 +829,32 @@ impl Zone {
 /// Has the local model put the facts into words. It gets one more try if it
 /// uses a number that is not in them.
 pub(crate) fn summarize(purpose: Purpose, facts: &Facts) -> Result<Summary, String> {
-    summarize_with(&facts.context(), |messages| {
+    let sheet = technical_sheet(facts);
+    let check = ProseCheck {
+        sheet: &sheet,
+        subject: &facts.ticker,
+        also: "",
+    };
+    let problems = |text: &str| check.problems(text);
+    let mut summary = summarize_with(&facts.context(), problems, |messages| {
         chat_stream(purpose, messages, SUMMARY_TOKENS, |_| {}).map_err(|err| err.to_string())
-    })
+    })?;
+    let (text, wrong) = check.or_fallback(&summary.text, || technical_plain(facts));
+    summary.text = if wrong.is_empty() {
+        text
+    } else {
+        format!(
+            "In the words of the app, as the model's text did not match the data ({}).\n{text}",
+            wrong.join("; ")
+        )
+    };
+    summary.unknown.clear();
+    Ok(summary)
 }
 
 fn summarize_with(
     facts: &str,
+    problems: impl Fn(&str) -> Vec<String>,
     ask: impl Fn(&[ChatMessage]) -> Result<String, String>,
 ) -> Result<Summary, String> {
     let mut messages = vec![
@@ -842,24 +862,25 @@ fn summarize_with(
         ChatMessage::user(format!("FACTS\n{facts}")),
     ];
     let text = ask(&messages)?;
-    let unknown = unknown_numbers(&text, facts);
+    let unknown = problems(&text);
     if unknown.is_empty() {
         return Ok(Summary { text, unknown });
     }
     messages.push(ChatMessage::assistant(text));
     messages.push(ChatMessage::user(format!(
-        "These numbers are not in the facts: {}. Write the summary again using only numbers \
-copied from the facts.",
+        "These do not match the facts: {}. Write the summary again using only what the facts \
+say, with numbers copied from them.",
         unknown.join(", ")
     )));
     let text = ask(&messages)?;
-    let unknown = unknown_numbers(&text, facts);
+    let unknown = problems(&text);
     Ok(Summary { text, unknown })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::guard::unknown_numbers;
     use std::cell::RefCell;
 
     fn day(text: &str) -> NaiveDate {
@@ -1177,23 +1198,27 @@ pub(crate) mod tests {
         let run = |replies: &[&str]| {
             let replies = RefCell::new(replies.iter());
             let asked = RefCell::new(Vec::new());
-            let result = summarize_with("Close: 10.00", |messages| {
-                asked
-                    .borrow_mut()
-                    .push(messages.last().unwrap().content.clone());
-                replies
-                    .borrow_mut()
-                    .next()
-                    .map(|reply| reply.to_string())
-                    .ok_or_else(|| "offline".to_string())
-            });
+            let result = summarize_with(
+                "Close: 10.00",
+                |text| unknown_numbers(text, "Close: 10.00"),
+                |messages| {
+                    asked
+                        .borrow_mut()
+                        .push(messages.last().unwrap().content.clone());
+                    replies
+                        .borrow_mut()
+                        .next()
+                        .map(|reply| reply.to_string())
+                        .ok_or_else(|| "offline".to_string())
+                },
+            );
             (result, asked.into_inner())
         };
         let (first, asked) = run(&["Closed at 10.00"]);
         assert!(first.unwrap().unknown.is_empty() && asked.len() == 1);
         let (second, asked) = run(&["Closed at 11", "Closed at 10"]);
         assert_eq!(second.unwrap().text, "Closed at 10");
-        assert!(asked[1].contains("not in the facts: 11."));
+        assert!(asked[1].contains("not match the facts: 11."));
         let (failed, _) = run(&["Closed at 11", "Closed at 12"]);
         assert_eq!(failed.unwrap().unknown, ["12"]);
         assert_eq!(run(&[]).0, Err("offline".to_string()));

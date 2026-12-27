@@ -388,7 +388,11 @@ impl App {
     /// the bell should ring for a new one.
     pub(crate) fn update_entry_setup(&mut self, now: i64) -> bool {
         const QUIET_SECONDS: i64 = 10 * 60;
-        let current = self.yahoo_range != CandleRange::Day || self.is_live(now);
+        let fresh = self
+            .quote
+            .as_ref()
+            .is_none_or(|meta| meta.stale_seconds.is_none());
+        let current = fresh && (self.yahoo_range != CandleRange::Day || self.is_live(now));
         self.entry_setup = candles::finished(&self.yahoo_candles, self.yahoo_range)
             .filter(|_| current)
             .and_then(|finished| indicators::entry_setup(&finished));
