@@ -32,6 +32,7 @@ Current baseline: **local AI through four backends** (Ollama, MLX, llama.cpp, Op
 
 | File | Real purpose |
 |---|---|
+| `backend_rominals/src/analysts.rs` | Analyst ratings: one FMP call an hour, six months of storage, the points behind a flag, and WhatsApp sends. |
 | `backend_rominals/src/technical.rs` | Swing setup, levels, bias and counterargument from daily candles, and the check on the model's numbers. |
 
 ## API clients
@@ -56,6 +57,7 @@ Current baseline: **local AI through four backends** (Ollama, MLX, llama.cpp, Op
 | `backend_rominals/src/tui/view.rs` | Screen layout and rendering. |
 | `backend_rominals/src/tui/candles.rs` | Candle chart. |
 | `backend_rominals/src/tui/datasets.rs` | Turns dataset JSON into readable, coloured lines. |
+| `backend_rominals/src/tui/analysts_tab.rs` | Analysts tab: ratings list and the selected stock's history. |
 | `backend_rominals/src/tui/technical.rs` | Technical tab: facts, summary and level chart. |
 | `backend_rominals/src/tui/theme.rs` | Every colour. |
 

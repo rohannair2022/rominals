@@ -288,6 +288,14 @@ pub fn run_alerts() -> Result<(), Box<dyn Error>> {
             watch_logger.log(&format!("watchlist stopped: {err}"));
         }
     });
+    let ratings_logger = logger.clone();
+    thread::spawn(move || {
+        let send = crate::analysts::sending_enabled();
+        let log = |line: &str| ratings_logger.log(line);
+        if let Err(err) = crate::analysts::run(send, log, |_| true) {
+            ratings_logger.log(&format!("analyst ratings stopped: {err}"));
+        }
+    });
     watch(&client, &sender, &config, &logger, |wait| {
         let _ = woken.recv_timeout(wait);
         true

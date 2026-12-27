@@ -14,8 +14,11 @@ summary written by an AI model that runs locally.
   the market.
 - **Technical**: trend, momentum, support and resistance, and a swing setup with
   entry, stop and target.
+- **Analysts**: new Wall Street ratings every hour, with the interesting buys
+  flagged.
 - **Watchlist**: follows up to 30 stocks and looks for the news behind big moves.
-- **Alerts**: sends important AI news to a WhatsApp group (optional).
+- **Alerts**: sends important AI news and flagged analyst buys to a WhatsApp
+  group (optional).
 - **Ask**: chat with the model about a stock.
 
 ### AI Summary (`Ctrl+T`)
@@ -39,7 +42,7 @@ into words, and a summary with a number that isn't in the data is marked
 
 You need a free [Finnhub](https://finnhub.io) API key. A
 [Financial Modeling Prep](https://financialmodelingprep.com) key is optional and
-adds interest rates, sectors and price targets.
+adds interest rates, sectors, price targets and analyst ratings.
 
 **Windows** (installs Rust, Ollama and the AI model if missing):
 
@@ -84,6 +87,7 @@ black-and-amber window, as in the pictures.
 | Ticker, then `Enter` | Load a stock |
 | `Ctrl+T` | Market or AI Summary |
 | `Ctrl+S` | Technical analysis |
+| `Ctrl+B` | Analyst ratings |
 | `Ctrl+L` | Watchlist (`+` adds a stock) |
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
 | `Ctrl+E` | Change the chart indicators |

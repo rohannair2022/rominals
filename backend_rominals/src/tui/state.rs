@@ -1,5 +1,6 @@
 use super::candles;
 use super::indicators::{self, EntrySetup, Overlay};
+use crate::analysts::{Rating, Update};
 use crate::api::finnhub::{FinnhubSnapshot, finnhub_dataset_titles};
 use crate::api::google_news::{Story, key_words, same_story};
 use crate::api::mlx::worker_section_titles;
@@ -45,6 +46,7 @@ pub(crate) enum MainTab {
     Market,
     Watchlist,
     Technical,
+    Analysts,
     Summary,
 }
 
@@ -104,6 +106,11 @@ pub(crate) struct App {
     /// The model's words on them, or its error.
     pub(crate) technical_summary: Option<Result<Summary, String>>,
     pub(crate) technical_scroll: u16,
+    /// Wall Street ratings of the last six months, flagged buys first.
+    pub(crate) analysts: Vec<Rating>,
+    /// When they were last asked for, or the problem.
+    pub(crate) analysts_status: Option<Result<String, String>>,
+    pub(crate) analyst_selected: usize,
     /// Shown in the menu bar while it lasts.
     pub(crate) entry_setup: Option<EntrySetup>,
     /// The last setup the bell rang for.
@@ -174,6 +181,9 @@ impl Default for App {
             technical: None,
             technical_summary: None,
             technical_scroll: 0,
+            analysts: Vec::new(),
+            analysts_status: None,
+            analyst_selected: 0,
             entry_setup: None,
             rung_setup: None,
             analysis_loading: false,
@@ -370,8 +380,35 @@ impl App {
     pub(crate) fn toggle_tab(&mut self) {
         self.active_tab = match self.active_tab {
             MainTab::Market => MainTab::Summary,
-            MainTab::Summary | MainTab::Watchlist | MainTab::Technical => MainTab::Market,
+            MainTab::Summary | MainTab::Watchlist | MainTab::Technical | MainTab::Analysts => {
+                MainTab::Market
+            }
         };
+    }
+
+    /// Opens the analysts' ratings, or goes back to the Market tab.
+    pub(crate) fn toggle_analysts(&mut self) {
+        self.active_tab = if self.active_tab == MainTab::Analysts {
+            MainTab::Market
+        } else {
+            MainTab::Analysts
+        };
+    }
+
+    /// Keeps the same rating selected when new ones come in above it.
+    pub(crate) fn set_analysts(&mut self, update: Update) {
+        let selected = self.analysts.get(self.analyst_selected);
+        self.analyst_selected = selected
+            .filter(|_| self.analyst_selected > 0)
+            .and_then(|old| {
+                update
+                    .ratings
+                    .iter()
+                    .position(|new| (&new.symbol, &new.url) == (&old.symbol, &old.url))
+            })
+            .unwrap_or(0);
+        self.analysts = update.ratings;
+        self.analysts_status = Some(update.status);
     }
 
     /// Opens the technical analysis, or goes back to the Market tab.
@@ -402,7 +439,7 @@ impl App {
         match self.active_tab {
             MainTab::Summary => Some(&mut self.summary.scroll),
             MainTab::Technical => Some(&mut self.technical_scroll),
-            MainTab::Watchlist => None,
+            MainTab::Watchlist | MainTab::Analysts => None,
             MainTab::Market => self
                 .active_finnhub_dataset_mut()
                 .map(|dataset| &mut dataset.scroll),
@@ -417,6 +454,13 @@ impl App {
                 .watch_selected
                 .saturating_add_signed(rows.into())
                 .min(self.watchlist.len().saturating_sub(1));
+            return;
+        }
+        if self.active_tab == MainTab::Analysts {
+            self.analyst_selected = self
+                .analyst_selected
+                .saturating_add_signed(rows.into())
+                .min(self.analysts.len().saturating_sub(1));
             return;
         }
         let max = self.scroll_max.get();

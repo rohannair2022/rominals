@@ -12,7 +12,7 @@ the [README](../README.md).
 | Variable | Purpose |
 |---|---|
 | `ROMINALS_FINNHUB_API_KEY` (or `FINNHUB_API_KEY`) | Enables Finnhub |
-| `ROMINALS_FMP_API_KEY` (or `FMP_API_KEY`) | Optional [Financial Modeling Prep](https://financialmodelingprep.com) key, for [rates, sectors and price targets](#outlook-and-macro-data) |
+| `ROMINALS_FMP_API_KEY` (or `FMP_API_KEY`) | Optional [Financial Modeling Prep](https://financialmodelingprep.com) key, for [rates, sectors and price targets](#outlook-and-macro-data) and [analyst ratings](#analyst-ratings) |
 | `ROMINALS_GOOGLE_NEWS` | `off` turns off the Google News searches behind Market Movers |
 | `ROMINALS_COMP_TICKER` | Optional comparison ticker for extra context |
 | `ROMINALS_LLM_BACKEND` | `ollama`, `mlx`, `llamacpp` or `openai` (see [AI backends](#ai-backends)) |
@@ -111,6 +111,7 @@ news without sending anything:
 | `ROMINALS_WHATSAPP_GROUP_JID` | Target group ID, ending in `@g.us` (an invite link is not the ID). Find it with `openclaw directory groups list --channel whatsapp --json` |
 | `ROMINALS_OPENCLAW_CONTAINER` | Docker container running the OpenClaw gateway, e.g. `leetcode-openclaw`. Leave unset for a native `openclaw` install |
 | `ROMINALS_OPENCLAW_BIN` | `openclaw` or `docker` executable; defaults to Docker Desktop's CLI when a container is set |
+| `ROMINALS_ANALYST_ALERTS` | `off` keeps flagged [analyst buys](#analyst-ratings) on screen only |
 | `ROMINALS_ALERTS_MIN_SCORE` | Lowest score that is sent, `1` to `10`, default `7` |
 | `ROMINALS_ALERTS_WATCHLIST` | Comma-separated tickers for company news, e.g. `AAPL,MSFT,NVDA` |
 | `ROMINALS_ALERTS_MARKET_NEWS` | Watch general market news, default `true` |
@@ -292,12 +293,52 @@ growth that really followed, so with analysts' estimates it will do worse, and
 it left out companies that have since disappeared. Treat it as a rough guide.
 Funds have no forecast.
 
+### Analyst ratings
+
+The Analysts tab (`Ctrl+B`) lists new ratings from Wall Street firms, with the
+buys worth a look on top. It needs an FMP key.
+
+Rominals makes one call an hour, day and night, shared by every copy that is
+running. The calls take turns between FMP's newest ratings and its newest price
+targets, and halves of the same story are joined. **The free plan gives only the
+ten newest rows per call**, so on a busy morning many ratings are missed: treat
+the list as a sample. A stock that isn't listed may still have been rated.
+
+Ratings are kept in `news.db` for six months, starting from the first call. The
+panel at the bottom shows all saved ones for the selected stock.
+
+A buy is flagged at 3 points or more:
+
+| Points | For |
+|---|---|
+| 3 | An upgrade to a buy |
+| 2 | New coverage that starts with a buy |
+| 2 | At least three firms saying buy within 30 days |
+| 1 | A raised price target |
+| 1 | A target 25% to 100% above the price |
+| 1 | A large firm, such as Goldman Sachs or JP Morgan |
+| 1 | A stock on your watchlist |
+| -2 | Another firm downgraded it within 30 days |
+
+Stocks under 5 dollars are never flagged. "Buy" includes Outperform, Overweight
+and similar words. Upside is from the price when the rating was published.
+
+Flagged buys less than a day old go to the WhatsApp group in one message, once
+a day per stock at most. The first call sends nothing.
+
+The points are a judgement, not a tested formula. In a check of 204 upgrades to
+a buy on 14 large US stocks over five years, the stock beat SPY by 0.9% on
+average in the next 5 trading days (standard error 0.5), against 0.1% from any
+day, and did so 53% of the time. Those stocks were picked knowing they did well,
+and costs are left out.
+
 ### FMP calls
 
 FMP's free plan allows 250 calls a day. Answers are saved in `news.db` and
 shared by every stock and restart: yields for 6 hours, sectors for 12, the
 economy and price targets for a day, and "not in the free plan" for 30 days.
-That is about a dozen calls a day, plus one for each stock opened.
+That is about a dozen calls a day, plus one for each stock opened and 24 for
+analyst ratings.
 
 The status line shows the calls left, such as `FMP 227/250 calls left`. It
 counts the calls Rominals made in the last 24 hours, so calls made with the
@@ -312,6 +353,7 @@ answers are shown instead.
 | `Ctrl+R` | Refresh the current stock and rerun the analysis |
 | `Ctrl+T` | Switch between the Market and AI Summary tabs |
 | `Ctrl+S` | Open or close the Technical tab |
+| `Ctrl+B` | Open or close the Analysts tab. `↑`/`↓` select, `Enter` opens the stock |
 | `Tab` / `Shift+Tab`, `←` / `→`, `[` / `]` | Next or previous section |
 | `1`-`9` | Jump to one of the first nine sections |
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |

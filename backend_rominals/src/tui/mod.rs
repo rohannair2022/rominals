@@ -1,3 +1,4 @@
+mod analysts_tab;
 pub(crate) mod candles;
 pub(crate) mod controls;
 mod datasets;
@@ -9,6 +10,7 @@ mod view;
 mod watchlist;
 
 use crate::alerts;
+use crate::analysts;
 use crate::api::feeds::{self, FeedConfig};
 use crate::api::finnhub::{FinnhubClient, FinnhubSnapshot, fetch_finnhub_snapshot};
 use crate::api::fmp;
@@ -103,6 +105,7 @@ enum AnalysisEvent {
         result: Result<QuoteSnapshot, String>,
     },
     Watch(WatchEvent),
+    Analysts(analysts::Update),
     /// News behind the moves on a chart.
     ChartNotes {
         ticker: String,
@@ -776,6 +779,7 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
         }
         // The main loop handles these, because they can ring the bell.
         AnalysisEvent::Watch(_) => {}
+        AnalysisEvent::Analysts(update) => app.set_analysts(update),
         AnalysisEvent::ChartNotes {
             ticker,
             range,
@@ -998,6 +1002,17 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         thread::spawn(move || {
             if let Err(err) = watch_feeds(&feeds_tx) {
                 feeds::log_to_file(&format!("RSS feeds stopped: {err}"));
+            }
+        });
+
+        let analysts_tx = analysis_tx.clone();
+        thread::spawn(move || {
+            let send = alerts::enabled_in_dashboard() && analysts::sending_enabled();
+            let result = analysts::run(send, alerts::log_to_file, |update| {
+                analysts_tx.send(AnalysisEvent::Analysts(update)).is_ok()
+            });
+            if let Err(err) = result {
+                alerts::log_to_file(&format!("analyst ratings stopped: {err}"));
             }
         });
 

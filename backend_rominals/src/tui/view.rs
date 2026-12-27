@@ -1,3 +1,4 @@
+use super::analysts_tab;
 use super::candles;
 use super::datasets::{dataset_lines, prose_lines, short_title, wrap};
 use super::indicators::{self, Curve, Overlay, Verdict};
@@ -960,6 +961,8 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
         Span::raw(" "),
         tab(technical::tab_title(app), MainTab::Technical),
         Span::raw(" "),
+        tab(" ANALYSTS ", MainTab::Analysts),
+        Span::raw(" "),
         tab(summary_title, MainTab::Summary),
     ]);
     if let Some(ticker) = app.unseen_moves.last()
@@ -1077,11 +1080,12 @@ fn key_line() -> Line<'static> {
     for (key, action) in [
         ("CTRL+T", "Market / AI"),
         ("CTRL+S", "Technical"),
+        ("CTRL+B", "Analysts"),
         ("CTRL+L", "Watchlist"),
         ("CTRL+R", "Refresh"),
         ("CTRL+D W M Y A", "Range"),
-        ("CTRL+E", "Indicators"),
-        ("TAB", "Next data"),
+        ("CTRL+E", "Lines"),
+        ("TAB", "Data"),
         ("↑ ↓", "Scroll"),
     ] {
         spans.push(Span::styled(format!(" {key} "), theme::block(YELLOW)));
@@ -1114,6 +1118,7 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
         MainTab::Market => render_market_view(frame, app, body),
         MainTab::Watchlist => watchlist::render_tab(frame, app, body),
         MainTab::Technical => technical::render_tab(frame, app, body),
+        MainTab::Analysts => analysts_tab::render_tab(frame, app, body),
         MainTab::Summary => render_summary_tab(frame, app, body),
     }
     frame.render_widget(Paragraph::new(status_line(app)), status);

@@ -61,10 +61,16 @@ where
             true
         }
         (KeyCode::Enter, _) => {
-            // On the watchlist, Enter alone opens the selected stock.
-            let selected = (app.active_tab == MainTab::Watchlist && app.input.is_empty())
-                .then(|| app.watchlist.get(app.watch_selected).cloned())
-                .flatten();
+            // On these lists, Enter alone opens the selected stock.
+            let selected = match app.active_tab {
+                _ if !app.input.is_empty() => None,
+                MainTab::Watchlist => app.watchlist.get(app.watch_selected).cloned(),
+                MainTab::Analysts => app
+                    .analysts
+                    .get(app.analyst_selected)
+                    .and_then(|rating| normalize_ticker(&rating.symbol)),
+                _ => None,
+            };
             if let Some(ticker) = selected {
                 app.active_tab = MainTab::Market;
                 fetch_quote(app, &ticker, true);
@@ -138,6 +144,10 @@ where
             app.toggle_technical();
             true
         }
+        (KeyCode::Char('b' | 'B'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.toggle_analysts();
+            true
+        }
         (KeyCode::Char(c @ '1'..='9'), _) => {
             let index = (c as usize) - ('1' as usize);
             if index < app.finnhub_datasets.len() {
@@ -179,6 +189,10 @@ where
         }
         (KeyCode::Home, _) if app.active_tab == MainTab::Watchlist => {
             app.watch_selected = 0;
+            true
+        }
+        (KeyCode::Home, _) if app.active_tab == MainTab::Analysts => {
+            app.analyst_selected = 0;
             true
         }
         (KeyCode::Home, _) => {
