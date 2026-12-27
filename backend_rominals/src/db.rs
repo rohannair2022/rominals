@@ -84,7 +84,6 @@ pub(crate) fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-#[allow(dead_code)] // Used by the portfolio and journal screens once they are in.
 pub(crate) fn open_default() -> rusqlite::Result<Connection> {
     open(&state_dir().join("news.db"))
 }

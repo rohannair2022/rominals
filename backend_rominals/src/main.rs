@@ -7,6 +7,7 @@ mod env;
 mod facts;
 mod forecast;
 mod guard;
+mod portfolio;
 mod quant;
 mod technical;
 mod tui;
