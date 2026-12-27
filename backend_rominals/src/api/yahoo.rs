@@ -75,6 +75,8 @@ pub struct Meta {
     pub long_name: Option<String>,
     pub short_name: Option<String>,
     pub regular_market_price: Option<f64>,
+    /// When that price was traded.
+    pub regular_market_time: Option<i64>,
     pub chart_previous_close: Option<f64>,
     pub regular_market_day_high: Option<f64>,
     pub regular_market_day_low: Option<f64>,
@@ -214,7 +216,6 @@ pub fn fetch_quote_live(
 
 /// A new answer, or while Yahoo gives none the last good one, which then has
 /// `meta.stale_seconds` set. For the screen only: alerts need new prices.
-#[allow(dead_code)] // Until the dashboard is wired to it.
 pub fn fetch_quote_or_last(
     ticker: &str,
     candle_range: CandleRange,
@@ -251,7 +252,6 @@ static HISTORIES: LazyLock<LastGood<DailyHistory>> =
 
 /// The age of a ticker's daily prices when they are older than they should be
 /// because Yahoo gave no new ones.
-#[allow(dead_code)] // Until the Technical tab is wired to it.
 pub fn stale_history(ticker: &str) -> Option<Duration> {
     let (age, _) = HISTORIES.get(ticker, Instant::now())?;
     (age > HISTORY_KEPT).then_some(age)

@@ -2,8 +2,19 @@ mod analysts_tab;
 pub(crate) mod candles;
 pub(crate) mod controls;
 mod datasets;
+mod evidence_tab;
+mod explain;
+mod health;
 pub(crate) mod indicators;
+mod journal_tab;
+mod keymap;
+mod palette;
+mod portfolio_tab;
+#[cfg(test)]
+mod preview;
 mod radar;
+#[cfg(test)]
+mod regression;
 mod state;
 mod technical;
 mod theme;
@@ -27,11 +38,14 @@ use crate::api::news;
 use crate::api::news_store::NewsStore;
 use crate::api::ninjas;
 use crate::api::yahoo::{
-    CandleRange, DailyHistory, Meta, QuoteSnapshot, fetch_daily_history, fetch_quote_snapshot,
+    CandleRange, DailyHistory, Meta, QuoteSnapshot, fetch_daily_history, fetch_quote_or_last,
+    stale_history,
 };
+use crate::env::env_value;
 use crate::facts::{self, Found};
 use crate::forecast::{Forecast, Prospects};
 use crate::guard::Sheet;
+use crate::holdings::{self, Change, Report};
 use crate::quant::{self, Outlook};
 use crate::technical::{BENCHMARK, Earnings, Facts, Summary, analyze, summarize};
 use crate::watch::notes::{self, ChartNote, NotesRequest};
@@ -50,10 +64,13 @@ use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
+use theme::Theme;
 use view::draw_ui;
 
 const YAHOO_STREAM_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// How often the chart on screen is searched for new moves.
+/// How often the positions are priced while they are on screen.
+const PORTFOLIO_INTERVAL: Duration = Duration::from_secs(60);
 const NOTES_INTERVAL: Duration = Duration::from_secs(2 * 60);
 
 struct MlxShutdownGuard;
@@ -111,6 +128,7 @@ enum AnalysisEvent {
     Watch(WatchEvent),
     Analysts(analysts::Update),
     Radar(Box<ninjas::Panels>),
+    Portfolio(Box<Result<Report, String>>),
     /// News behind the moves on a chart.
     ChartNotes {
         ticker: String,
@@ -434,12 +452,22 @@ fn run_analysis_request(
             })
         });
 
-        let price = quoted.as_ref().and_then(|meta| meta.regular_market_price);
+        // Nothing is worked out from a price that is known to be old.
+        let price = quoted
+            .as_ref()
+            .filter(|meta| meta.stale_seconds.is_none())
+            .and_then(|meta| meta.regular_market_price);
         // Closed without a message when Finnhub can't be used at all.
         let (prospects, next_earnings) = outlook_rx.recv().unwrap_or_default();
         let (technical, outlook, yearly_move) = match daily.join() {
             Ok(daily) => {
-                let result = daily.technical(ticker, Earnings::from(next_earnings));
+                let mut result = daily.technical(ticker, Earnings::from(next_earnings));
+                if let (Ok(facts), Some(age)) = (&mut result, stale_history(ticker)) {
+                    facts.notes.push(format!(
+                        "Yahoo gave no new daily prices, so these are {} minutes old",
+                        age.as_secs() / 60
+                    ));
+                }
                 let technical = result.as_ref().ok().cloned();
                 let _ = tx.send(AnalysisEvent::TechnicalReady {
                     request_id,
@@ -519,7 +547,7 @@ fn load_quote(
     range: CandleRange,
     tx: &Sender<AnalysisEvent>,
 ) -> Option<Meta> {
-    let result = fetch_quote_snapshot(ticker, range).map_err(|err| err.to_string());
+    let result = fetch_quote_or_last(ticker, range, Purpose::User).map_err(|err| err.to_string());
     let quoted = result.as_ref().ok().map(|snapshot| snapshot.meta.clone());
     let _ = tx.send(AnalysisEvent::YahooComplete {
         request_id,
@@ -690,7 +718,8 @@ fn fetch_and_store_quote(
     app.quote_in_flight = wanted;
     let tx = analysis_tx.clone();
     thread::spawn(move || {
-        let result = fetch_quote_snapshot(&ticker, range).map_err(|err| err.to_string());
+        let result =
+            fetch_quote_or_last(&ticker, range, Purpose::User).map_err(|err| err.to_string());
         let _ = tx.send(AnalysisEvent::QuoteRefreshed {
             ticker,
             range,
@@ -758,7 +787,10 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
 
             match result {
                 Ok(snapshot) => {
-                    if let Some(price) = snapshot.meta.regular_market_price {
+                    // An old price is no point on the live line.
+                    if snapshot.meta.stale_seconds.is_none()
+                        && let Some(price) = snapshot.meta.regular_market_price
+                    {
                         app.push_yahoo_live_price(Utc::now().timestamp_millis(), price);
                     }
                     app.quote = Some(snapshot.meta);
@@ -818,7 +850,10 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
             }
             match result {
                 Ok(snapshot) => {
-                    if let Some(price) = snapshot.meta.regular_market_price {
+                    // An old price is no point on the live line.
+                    if snapshot.meta.stale_seconds.is_none()
+                        && let Some(price) = snapshot.meta.regular_market_price
+                    {
                         app.push_yahoo_live_price(Utc::now().timestamp_millis(), price);
                     }
                     app.error = None;
@@ -831,6 +866,7 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
         // The main loop handles these, because they can ring the bell.
         AnalysisEvent::Watch(_) => {}
         AnalysisEvent::Analysts(update) => app.set_analysts(update),
+        AnalysisEvent::Portfolio(result) => app.set_portfolio(*result),
         AnalysisEvent::Radar(panels) => {
             app.radar = Some(*panels);
             app.ninjas_calls_left = ninjas::calls_left();
@@ -1035,9 +1071,38 @@ fn start_chart_notes(tx: &Sender<AnalysisEvent>) -> Sender<NotesRequest> {
     ask
 }
 
+fn start_portfolio(tx: &Sender<AnalysisEvent>) -> Sender<Change> {
+    let (ask, asked) = mpsc::channel();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        holdings::run(&asked, |result| {
+            tx.send(AnalysisEvent::Portfolio(Box::new(result))).is_ok()
+        });
+    });
+    ask
+}
+
+/// A panic on the drawing thread would leave the console in raw mode with its
+/// message hidden. This puts the console back first. A panic on any other
+/// thread only ends that thread, so the screen is left alone.
+fn restore_terminal_on_panic() {
+    let drawing = thread::current().id();
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if thread::current().id() == drawing {
+            let _ = terminal::disable_raw_mode();
+            let _ = execute!(io::stdout(), cursor::Show, terminal::LeaveAlternateScreen);
+            report(info);
+        } else {
+            alerts::log_to_file(&format!("a background thread stopped: {info}"));
+        }
+    }));
+}
+
 pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Error>> {
     let _mlx_shutdown_guard = MlxShutdownGuard;
     let mut stdout = io::stdout();
+    restore_terminal_on_panic();
 
     terminal::enable_raw_mode()?;
     execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide)?;
@@ -1049,11 +1114,18 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let mut app = App::default();
         let mut last_stream_poll = Instant::now();
         app.watchlist = watch::load_list();
+        let no_color = env_value("NO_COLOR").is_some();
+        match Theme::from_settings(env_value("ROMINALS_THEME").as_deref(), no_color) {
+            Ok(theme) => app.theme = theme,
+            Err(problem) => app.error = Some(problem),
+        }
         app.fmp_calls_left = fmp::calls_left();
         app.ninjas_calls_left = ninjas::calls_left();
         let mut radar_asked: Option<Instant> = None;
         let wake_watchlist = start_watchlist(&analysis_tx);
         let ask_for_notes = start_chart_notes(&analysis_tx);
+        let book = start_portfolio(&analysis_tx);
+        let mut portfolio_asked: Option<Instant> = None;
         let mut notes_asked: Option<(String, CandleRange, Instant)> = None;
         let feeds_tx = analysis_tx.clone();
         thread::spawn(move || {
@@ -1086,6 +1158,7 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         queue_model_preload(&analysis_tx);
         prefetch_shared_data();
         if let Some(ticker) = initial_ticker {
+            app.visit(&ticker);
             fetch_and_store_quote(&mut app, &ticker, &analysis_tx, true);
             last_stream_poll = Instant::now();
         } else {
@@ -1104,6 +1177,15 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
                     app.error = Some(format!("The watchlist could not be saved: {err}"));
                 }
                 let _ = wake_watchlist.send(());
+            }
+            for change in app.book_changes.drain(..) {
+                let _ = book.send(change);
+            }
+            if !matches!(app.active_tab, MainTab::Portfolio | MainTab::Journal) {
+                portfolio_asked = None;
+            } else if portfolio_asked.is_none_or(|time| time.elapsed() >= PORTFOLIO_INTERVAL) {
+                portfolio_asked = Some(Instant::now());
+                let _ = book.send(Change::Look);
             }
             // Only fetched while someone is looking, as calls are few.
             if app.active_tab == MainTab::Radar
@@ -1132,7 +1214,9 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
                     previous_close: meta.chart_previous_close,
                 });
             }
+            let began = Instant::now();
             terminal.draw(|frame| draw_ui(frame, &app))?;
+            app.health.drew(began.elapsed());
 
             if last_stream_poll.elapsed() >= YAHOO_STREAM_POLL_INTERVAL
                 && let Some(ticker) = app.active_ticker.clone()

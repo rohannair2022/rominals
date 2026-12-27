@@ -3,13 +3,21 @@ mod analysts;
 mod api;
 mod ask;
 mod claims;
+mod db;
 mod env;
+mod evalstats;
+mod export;
 mod facts;
 mod forecast;
+mod fundamentals;
 mod guard;
+mod holdings;
+mod journal;
+mod portfolio;
 mod quant;
 mod technical;
 mod tui;
+mod valuation;
 mod watch;
 
 use std::error::Error;
@@ -139,5 +147,22 @@ mod tests {
         );
         assert!(parse_mode_from_args(args(&["alerts", "AAPL"])).is_err());
         assert!(parse_mode_from_args(args(&["ask", "A", "B"])).is_err());
+    }
+
+    #[test]
+    fn help_and_unknown_shapes_print_the_usage_with_every_mode() {
+        for list in [&["-h"][..], &["--help"], &["help"], &["check-feeds", "X"]] {
+            let error = parse_mode_from_args(args(list)).unwrap_err().to_string();
+            for mode in ["[TICKER]", "ask", "alerts", "check-feeds"] {
+                assert!(error.contains(mode), "{list:?}: {error}");
+            }
+        }
+        for ticker in ["^gspc", "btc-usd", "ry.to"] {
+            assert_eq!(
+                parse_mode_from_args(args(&[ticker])).unwrap(),
+                Mode::Dashboard(Some(ticker.to_uppercase()))
+            );
+        }
+        assert!(parse_mode_from_args(args(&["ask", "A!"])).is_err());
     }
 }

@@ -535,7 +535,6 @@ impl ProseCheck<'_> {
     }
 
     /// The text when it holds up, or else `fallback` and what was wrong.
-    #[allow(dead_code)] // Until `technical::summarize` is wired to it.
     pub(crate) fn or_fallback(
         &self,
         text: &str,

@@ -205,7 +205,7 @@ pub(crate) fn sheet(found: &Found) -> Sheet {
 
 impl Builder<'_> {
     fn price(&mut self) {
-        let Some(meta) = self.found.meta else {
+        let Some(meta) = self.found.meta.filter(|meta| meta.stale_seconds.is_none()) else {
             return self.miss("live price");
         };
         if let Some(price) = meta.regular_market_price {
@@ -324,11 +324,8 @@ impl Builder<'_> {
             self.claim(change_claim(claim, other, Period::Quarter));
         }
         if let Some(rsi) = facts.rsi {
-            let (lean, meaning) = match rsi {
-                rsi if rsi >= 70.0 => (Lean::Bad, "overbought: it has risen very fast"),
-                rsi if rsi <= 30.0 => (Lean::Neutral, "oversold: it has fallen very fast"),
-                _ => (Lean::Neutral, "neither overbought nor oversold"),
-            };
+            // Neither extreme was followed by better or worse returns.
+            let (lean, meaning) = (Lean::Neutral, crate::technical::rsi_meaning(rsi));
             self.micro(lean, "chart", format!("The RSI is {rsi:.1}, {meaning}"));
             self.claim(rsi_claim(rsi));
         }
@@ -368,7 +365,11 @@ impl Builder<'_> {
     }
 
     fn forecast(&mut self) {
-        let price = self.found.meta.and_then(|meta| meta.regular_market_price);
+        let price = self
+            .found
+            .meta
+            .filter(|meta| meta.stale_seconds.is_none())
+            .and_then(|meta| meta.regular_market_price);
         let (Some(forecast), Some(price)) = (self.found.forecast, price) else {
             return self.miss("price targets");
         };
@@ -395,19 +396,18 @@ impl Builder<'_> {
             ),
             Err(_) => self.miss("analysts' price target"),
         }
-        if let Some(estimate) = &forecast.estimate {
-            self.goal(
-                price,
-                lean_of(gap(estimate.price), (-5.0, 10.0)),
+        if let Some(estimate) = &forecast.estimate
+            && let Some((low, high)) = estimate.range
+        {
+            // Not validated, so it must not count for or against the stock.
+            self.micro(
+                Lean::Neutral,
                 "app's estimate",
                 format!(
-                    "The app's own rough 12-month estimate is {:.2}, {}, with {}",
-                    estimate.price,
-                    words(estimate.price),
+                    "The app's own 12-month estimate is {} and goes from {low:.2} to {high:.2}, with {}",
+                    forecast.validation.label(),
                     estimate.why
                 ),
-                &["estimate"],
-                estimate.price,
             );
         }
         if let Some(ratings) = forecast.ratings {
@@ -461,7 +461,7 @@ impl Builder<'_> {
         if let Some(value) = pe {
             let lean = match value {
                 value if value >= 35.0 => Lean::Bad,
-                value if value <= 15.0 => Lean::Good,
+                value if value > 0.0 && value <= 15.0 => Lean::Good,
                 _ => Lean::Neutral,
             };
             let word = match lean {
@@ -611,9 +611,12 @@ impl Builder<'_> {
         let percent = |row: &Value| row["surprisePercent"].as_f64().unwrap_or(0.0);
         let beats = rows.iter().filter(|row| percent(row) > 0.0).count();
         let last = percent(latest);
-        let side = if last >= 0.0 { "above" } else { "below" };
+        let last = if last.abs() < 0.05 { 0.0 } else { last };
+        let side = if last > 0.0 { "above" } else { "below" };
         // Against an estimate near zero the percentage means nothing.
-        let size = if last.abs() <= 100.0 {
+        let size = if last == 0.0 {
+            "in line".to_string()
+        } else if last.abs() <= 100.0 {
             format!("{:.1}% {side}", last.abs())
         } else {
             format!("far {side}")
@@ -1288,9 +1291,22 @@ fn change_claim(claim: Claim, change: f64, period: Period) -> Claim {
 }
 
 fn trend_claim(facts: &Facts) -> Claim {
-    const UP: &[&str] = &["uptrend", "trend is up", "trending up", "trending higher"];
+    const UP: &[&str] = &[
+        "uptrend",
+        "bullish trend",
+        "positive trend",
+        "trend is positive",
+        "trend is bullish",
+        "trend is up",
+        "trending up",
+        "trending higher",
+    ];
     const DOWN: &[&str] = &[
         "downtrend",
+        "bearish trend",
+        "negative trend",
+        "trend is negative",
+        "trend is bearish",
         "trend is down",
         "trending down",
         "trending lower",
@@ -1351,20 +1367,35 @@ fn relative_claims(facts: &Facts, change: Relative, period: Period) -> Vec<Claim
 
 /// The facts of the Technical tab for checking text about them. The first one
 /// is all of `Facts::context`, so that every number in it is known.
-#[allow(dead_code)] // Until `technical::summarize` is wired to it.
 pub(crate) fn technical_sheet(facts: &Facts) -> Sheet {
     let mut sheet = Sheet::default();
     for line in facts.context().lines() {
         sheet.add(Scope::Micro, Lean::Neutral, "chart", line.to_string());
     }
     sheet.claim(trend_claim(facts));
-    const BULL: &[&str] = &["bias is bullish", "bullish bias", "leans bullish"];
-    const BEAR: &[&str] = &["bias is bearish", "bearish bias", "leans bearish"];
+    const BULL: &[&str] = &[
+        "bias is bullish",
+        "bullish bias",
+        "leans bullish",
+        "chart is strong",
+        "chart looks strong",
+        "chart strong",
+        "strong chart",
+    ];
+    const BEAR: &[&str] = &[
+        "bias is bearish",
+        "bearish bias",
+        "leans bearish",
+        "chart is weak",
+        "chart looks weak",
+        "chart weak",
+        "weak chart",
+    ];
     let bias = Claim::new("bias", &["bias"]).ticker(&facts.ticker);
     sheet.claim(match facts.bias {
-        Direction::Up => bias.so("the bias is bullish", BEAR),
-        Direction::Down => bias.so("the bias is bearish", BULL),
-        Direction::Mixed => bias.so("the bias is neutral", &[BULL, BEAR].concat()),
+        Direction::Up => bias.so("the chart is strong", BEAR),
+        Direction::Down => bias.so("the chart is weak", BULL),
+        Direction::Mixed => bias.so("the chart is mixed", &[BULL, BEAR].concat()),
     });
     for (days, average) in facts.averages {
         if let Some(average) = average {
@@ -1390,13 +1421,16 @@ pub(crate) fn technical_sheet(facts: &Facts) -> Sheet {
 
 /// The Technical tab's summary in the words of the code, for when the model's
 /// can't be used.
-#[allow(dead_code)] // Until `technical::summarize` is wired to it.
 pub(crate) fn technical_plain(facts: &Facts) -> String {
     let mut parts = vec![format!(
-        "{} closed at {:.2}. The bias is {}.",
+        "{} closed at {:.2}. The chart is {}, which describes the past and is no forecast.",
         facts.ticker,
         facts.close,
-        facts.bias.bias().to_lowercase()
+        facts
+            .bias
+            .bias()
+            .trim_start_matches("CHART ")
+            .to_lowercase()
     )];
     if !facts.reasons.is_empty() {
         parts.push(format!("Reasons: {}.", facts.reasons.join("; ")));
@@ -2305,6 +2339,8 @@ mod tests {
         for wrong in [
             "The shares rose 5.2% over 3 months.",
             "It closed above the 200-day average.",
+            "The chart is strong.",
+            "The RSI is overbought.",
             "It outperformed the market over 3 months.",
             "Support is at 512.",
         ] {

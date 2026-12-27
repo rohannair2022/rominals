@@ -297,7 +297,7 @@ impl Gate {
         // Half of it is fixed, so that no pause is close to nothing.
         let mut wait = pause.mul_f64(0.5 + 0.5 * random);
         if let Some(asked) = refusal.asked() {
-            wait = wait.max(asked + first.mul_f64(random));
+            wait = wait.max(asked.min(LONGEST_PAUSE) + first.mul_f64(random));
         }
         let until = now + wait.min(LONGEST_PAUSE);
         trouble.until = Some(trouble.until.map_or(until, |before| before.max(until)));

@@ -1406,13 +1406,17 @@ mod tests {
     #[ignore = "needs the local model"]
     fn live_sentiment() {
         crate::api::mlx::ensure_llm_ready(|_| {}).unwrap();
-        let (right, all, opposite) = score_headlines("Tuning set", &labelled(TUNING));
-        score_headlines("Held-out set, labels unreviewed", &labelled(HELD_OUT));
+        let (right, all, opposite) = score_headlines("Tuning set", &labelled(TUNING), true);
+        score_headlines(
+            "Held-out set, labels unreviewed",
+            &labelled(HELD_OUT),
+            false,
+        );
         assert!(right * 10 >= all * 8 && opposite <= 3);
     }
 
     /// How many were right, of how many, and how many the wrong way round.
-    fn score_headlines(name: &str, cases: &[Vec<&str>]) -> (usize, usize, u32) {
+    fn score_headlines(name: &str, cases: &[Vec<&str>], show_misses: bool) -> (usize, usize, u32) {
         let answers = run_parallel(PARALLEL_JUDGES, cases.len(), |index| {
             let case = &cases[index];
             let story = story("COMPANY", case[3], case[4], 1);
@@ -1447,6 +1451,9 @@ mod tests {
                 (wanted, impact),
                 (Impact::Up, Impact::Down) | (Impact::Down, Impact::Up)
             ));
+            if !show_misses {
+                continue;
+            }
             let answer = answer.replace('\n', " / ");
             println!(
                 "{} not {impact:?}: {} {}\n    {answer}",

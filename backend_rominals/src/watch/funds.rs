@@ -4,7 +4,8 @@ use super::cause::{self, Cause, News, Shift};
 use super::{PARALLEL_QUOTES, StockMove, watch_quote};
 use crate::api::funds::Fund;
 use crate::api::google_news::run_parallel;
-use crate::api::yahoo::{CandleRange, fetch_quote_snapshot};
+use crate::api::net::Purpose;
+use crate::api::yahoo::{CandleRange, fetch_quote_live};
 use chrono::Utc;
 
 /// Holdings whose news is searched, biggest move first.
@@ -50,7 +51,7 @@ pub(super) fn explain(
     let now = Utc::now().timestamp();
     let holdings = run_parallel(PARALLEL_QUOTES, fund.holdings.len(), |index| {
         let (ticker, name) = fund.holdings[index];
-        let snapshot = fetch_quote_snapshot(ticker, CandleRange::Day).ok()?;
+        let snapshot = fetch_quote_live(ticker, CandleRange::Day, Purpose::Background).ok()?;
         if now - snapshot.candles.last()?.timestamp > MAX_AGE_SECONDS {
             return None;
         }
@@ -127,7 +128,8 @@ mod tests {
     #[ignore = "needs the network and the local model"]
     fn live_funds() {
         for fund in &FUNDS {
-            let snapshot = fetch_quote_snapshot(fund.ticker, CandleRange::Day).unwrap();
+            let snapshot =
+                fetch_quote_live(fund.ticker, CandleRange::Day, Purpose::Background).unwrap();
             let mut stock_move = StockMove {
                 change_pct: watch_quote(&snapshot).unwrap().change_pct,
                 at: snapshot.candles.last().unwrap().timestamp,

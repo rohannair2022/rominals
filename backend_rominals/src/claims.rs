@@ -471,9 +471,8 @@ fn way_of(clause: &[Token], at: usize) -> Option<(Way, Form)> {
         "shrink" | "slumped" | "dipped" | "crashed" | "retreated" | "fell" | "fallen" | "falls"
         | "dropped" | "drops" | "declined" | "declines" | "shrank" | "shrunk" | "shrinks"
         | "decreased" | "decreases" | "slid" | "slides" | "tumbled" | "tumbles" | "plunged"
-        | "plunges" | "sank" | "sinks" | "slipped" | "slips" | "contracted" => {
-            (Way::Down, Form::Verb)
-        }
+        | "plunges" | "shed" | "sheds" | "eased" | "eases" | "sank" | "sinks" | "slipped"
+        | "slips" | "contracted" => (Way::Down, Form::Verb),
         // "Lost money" is not a change.
         "lost" | "loses" if next(1).is_some_and(|next| next.number.is_some()) => {
             (Way::Down, Form::Verb)
@@ -535,8 +534,10 @@ fn negated(clause: &[Token], at: usize) -> bool {
             "not" | "never" | "cannot" => !only,
             found if found.ends_with("n't") => !only,
             "no" => back <= 2,
-            "neither" | "nor" | "without" | "hardly" | "failed" | "fails" | "stopped" | "stops"
-            | "avoid" | "avoided" => true,
+            // "Neither overbought nor oversold" is one no for both.
+            "neither" => !(1..back).any(|nearer| word(nearer) == Some("nor")),
+            "nor" | "without" | "hardly" | "failed" | "fails" | "stopped" | "stops" | "avoid"
+            | "avoided" => true,
             // "Far from overbought", "rather than falling".
             "far" => word(back - 1) == Some("from"),
             "rather" | "instead" => true,
@@ -591,9 +592,9 @@ fn side_of(clause: &[Token], at: usize) -> Option<(Side, usize)> {
         "above" | "over" | "beat" | "beaten" | "beats" | "beating" | "topped" | "tops"
         | "exceeds" | "exceeded" | "outperformed" | "outperforms" | "outperforming"
         | "outpaced" => (Side::Above, 1),
-        "below" | "under" | "lagged" | "lags" | "lagging" | "trailed" | "trails" | "trailing"
-        | "underperformed" | "underperforms" | "underperforming" | "missed" | "misses"
-        | "behind" => (Side::Below, 1),
+        "below" | "beneath" | "under" | "lagged" | "lags" | "lagging" | "trailed" | "trails"
+        | "trailing" | "underperformed" | "underperforms" | "underperforming" | "missed"
+        | "misses" | "behind" => (Side::Below, 1),
         "ahead" if next(1) == Some("of") => (Side::Above, 2),
         "higher" | "better" | "stronger" if next(1) == Some("than") => (Side::Above, 2),
         "lower" | "worse" | "weaker" if next(1) == Some("than") => (Side::Below, 2),
@@ -661,6 +662,7 @@ pub(crate) struct Basis<'a> {
 /// Where `text` says something else than the claims, in words.
 pub(crate) fn contradictions(text: &str, basis: &Basis) -> Vec<String> {
     let mut found = wrong_units(text, basis.text);
+
     for clause in clauses(text) {
         let clause = Clause {
             words: &clause,
@@ -810,6 +812,35 @@ impl<'a> Clause<'a> {
                     continue;
                 }
                 claims.retain(|claim| claim.way.is_some());
+                const MEASURES: [&str; 12] = [
+                    "revenue",
+                    "revenues",
+                    "sales",
+                    "profit",
+                    "profits",
+                    "earnings",
+                    "margin",
+                    "margins",
+                    "debt",
+                    "cash",
+                    "yield",
+                    "unemployment",
+                ];
+                let subject = self.words[..at]
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .find(|word| MEASURES.contains(&word.low.as_str()));
+                if form == Form::Verb
+                    && let Some(subject) = subject
+                    && !claims.is_empty()
+                    && !claims
+                        .iter()
+                        .any(|claim| claim.words.contains(&subject.low))
+                {
+                    found.push(format!("wrong measure: {}", subject.raw));
+                    continue;
+                }
                 // "Growth of -3%" is a fall.
                 if form == Form::Noun && self.words[number].number.is_some_and(|n| n.minus) {
                     continue;
@@ -961,6 +992,12 @@ impl<'a> Clause<'a> {
             let Some((side, taken)) = side_of(self.words, at) else {
                 continue;
             };
+            // "Over the last 3 months the market rose" compares nothing.
+            if self.words[at].low == "over"
+                && !periods(&self.words[at + 1..self.words.len().min(at + 5)]).is_empty()
+            {
+                continue;
+            }
             let not = negated(self.words, at);
             let mut judge = |expected: Vec<Side>| {
                 if !expected.is_empty() && !expected.iter().any(|known| (*known == side) != not) {
@@ -968,7 +1005,7 @@ impl<'a> Clause<'a> {
                 }
             };
             let window: Vec<usize> = (at + taken..self.words.len())
-                .take(6)
+                .take(12)
                 .take_while(|next| side_of(self.words, *next).is_none())
                 .collect();
             // "The average is above the price" turns the comparison around.

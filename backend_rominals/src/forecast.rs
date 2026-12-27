@@ -3,7 +3,9 @@
 //!
 //! The estimate is a formula, not the model's opinion: small models make
 //! numbers up. Its weights were fitted to 51 US stocks, 2010 to 2025, with the
-//! growth that really followed in place of the analysts' estimates.
+//! growth that really followed in place of the analysts' estimates. The test
+//! that went with them started in 2018, inside those years, so it says nothing
+//! about new data: the estimate is [`Validation::NotValidated`].
 
 use serde_json::Value;
 
@@ -28,7 +30,10 @@ const MISMATCH: f64 = 2.5;
 /// Quarters that make up the usual valuation, and the fewest that will do.
 const USUAL_QUARTERS: usize = 12;
 const MIN_QUARTERS: usize = 8;
-/// About 8 in 10 past prices ended within this many yearly deviations.
+/// Yearly deviations on each side of the estimate: the middle 80% of a normal
+/// distribution. Around a plain 7% a year, 79% of 5,951 outcomes for 63 large
+/// US stocks (monthly starts, 2018 to 2025) were inside, but between 49% and
+/// 97% depending on the month. It was not measured around this estimate.
 const RANGE_WIDTH: f64 = 1.28;
 
 struct Weights {
@@ -194,10 +199,38 @@ fn usual(metrics: &Value, key: &str) -> Option<f64> {
     (values.len() >= MIN_QUARTERS).then(|| values[values.len() / 2])
 }
 
+/// Whether a forecast has beaten simple rules on data it was not fitted to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Validation {
+    /// It has not. Add a second state only together with such a test: fitted
+    /// before the test period, with only what was known on each date, against
+    /// a constant 7% a year and SPY's own average so far.
+    NotValidated,
+}
+
+impl Validation {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::NotValidated => "not validated",
+        }
+    }
+
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::NotValidated => {
+                "It has not beaten a plain 7% a year on data it was not fitted to."
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Estimate {
+    /// The middle of `range`. Never show it without the range.
     pub(crate) price: f64,
-    /// Where about 8 in 10 prices should end; needs the price history.
+    /// Lowest and highest: the estimate give or take [`RANGE_WIDTH`] times the
+    /// last year's volatility, on a log scale. It leaves out that the estimate
+    /// itself can be wrong. Always there: without it there is no estimate.
     pub(crate) range: Option<(f64, f64)>,
     pub(crate) why: String,
 }
@@ -207,26 +240,31 @@ pub(crate) struct Forecast {
     pub(crate) target: Result<Target, String>,
     pub(crate) ratings: Option<Ratings>,
     pub(crate) estimate: Option<Estimate>,
+    /// Of our own estimate, and so of the average with the analysts too.
+    pub(crate) validation: Validation,
 }
 
 impl Forecast {
     /// `yearly_move` is one standard deviation of a year's change, in percent.
+    /// Without it there would be no range, so there is no estimate either.
     pub(crate) fn new(prospects: &Prospects, price: f64, yearly_move: Option<f64>) -> Option<Self> {
         if prospects.is_empty() || price <= 0.0 {
             return None;
         }
-        let estimate = prospects.gain().map(|gain| Estimate {
-            price: price * gain.exp(),
-            range: yearly_move.map(|percent| {
-                let width = RANGE_WIDTH * percent / 100.0;
-                (price * (gain - width).exp(), price * (gain + width).exp())
-            }),
-            why: why(prospects),
+        let yearly_move = yearly_move.filter(|percent| percent.is_finite() && *percent > 0.0);
+        let estimate = prospects.gain().zip(yearly_move).map(|(gain, percent)| {
+            let width = RANGE_WIDTH * percent / 100.0;
+            Estimate {
+                price: price * gain.exp(),
+                range: Some((price * (gain - width).exp(), price * (gain + width).exp())),
+                why: why(prospects),
+            }
         });
         Some(Self {
             target: prospects.target.clone(),
             ratings: prospects.ratings,
             estimate,
+            validation: Validation::NotValidated,
         })
     }
 
@@ -234,6 +272,13 @@ impl Forecast {
     pub(crate) fn combined(&self) -> Option<f64> {
         let target = self.target.as_ref().ok()?;
         Some((target.average + self.estimate.as_ref()?.price) / 2.0)
+    }
+
+    /// From the lowest to the highest that either view allows.
+    pub(crate) fn combined_range(&self) -> Option<(f64, f64)> {
+        let target = self.target.as_ref().ok()?;
+        let (low, high) = self.estimate.as_ref()?.range?;
+        Some((low.min(target.low), high.max(target.high)))
     }
 }
 
@@ -371,10 +416,30 @@ pub(crate) mod tests {
         );
         assert_eq!(forecast.combined(), Some((130.0 + estimate.price) / 2.0));
 
+        let (lowest, highest) = forecast.combined_range().unwrap();
+        assert!(lowest <= 90.0 && lowest <= low && highest >= high);
+
         let alone = Forecast {
             target: Err("not in the free FMP plan".to_string()),
             ..forecast
         };
         assert!(alone.combined().is_none());
+    }
+    #[test]
+    fn the_estimate_is_marked_not_validated_and_never_one_number() {
+        assert_eq!(sample().validation.label(), "not validated");
+        assert!(sample().validation.reason().contains("not beaten"));
+        let known = prospects(&calendar(1.5, 37.5e6), &metrics(20.0, 5.0), &past(1.0));
+        for no_history in [None, Some(0.0), Some(f64::NAN)] {
+            let forecast = Forecast::new(&known, 100.0, no_history).unwrap();
+            assert!(forecast.estimate.is_none(), "{no_history:?}");
+        }
+        let estimate = Forecast::new(&known, 100.0, Some(25.0))
+            .and_then(|forecast| forecast.estimate)
+            .unwrap();
+        let (low, high) = estimate.range.unwrap();
+        // The same distance both ways on a log scale: 1.28 x 25%.
+        assert!(((high / estimate.price).ln() - 0.32).abs() < 1e-9);
+        assert!(((estimate.price / low).ln() - 0.32).abs() < 1e-9);
     }
 }
