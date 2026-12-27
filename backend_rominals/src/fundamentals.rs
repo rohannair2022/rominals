@@ -555,26 +555,18 @@ impl CompanyFacts {
                 &[fact],
             ));
         }
-        let rolled = self.rolled_forward(&line, end, as_of);
-        if let Ok(amount) = rolled {
-            return Ok(amount);
+        match self.rolled_forward(&line, end, as_of) {
+            // Four quarters would mix the two sets of rules without a sign.
+            Err(Gap::MixedBasis) => return Err(Gap::MixedBasis),
+            Err(_) => {}
+            found => return found,
         }
         let mut quarters = Vec::new();
         let mut next = end;
         for _ in 0..4 {
-            match self.quarter_ending(&line, next, as_of) {
-                Ok(quarter) => {
-                    next = quarter.start - Duration::days(1);
-                    quarters.push(quarter);
-                }
-                // The first way says more about what is wrong.
-                Err(gap) => {
-                    return Err(match rolled {
-                        Err(Gap::MixedBasis) => Gap::MixedBasis,
-                        _ => gap,
-                    });
-                }
-            }
+            let quarter = self.quarter_ending(&line, next, as_of)?;
+            next = quarter.start - Duration::days(1);
+            quarters.push(quarter);
         }
         let mut accessions: Vec<String> = quarters
             .iter()
@@ -788,6 +780,48 @@ mod tests {
         let quarters = |date| facts.quarters(Concept::OperatingCashFlow, 1, day(date));
         assert_eq!(quarters("2023-09-30").unwrap()[0].value, 25.0);
         assert_eq!(quarters("2023-10-01"), Err(Gap::MixedBasis));
+    }
+
+    #[test]
+    fn four_quarters_do_not_hide_a_change_of_rules() {
+        // The new quarter comes with last year's restated from 10 to 8, but
+        // the full year is still on the old rules.
+        let quarters = |restated: f64| {
+            one(
+                "Revenues",
+                "USD",
+                &[
+                    ("2022-01-01", "2022-03-31", 10.0, "2022-05-01"),
+                    ("2022-04-01", "2022-06-30", 11.0, "2022-08-01"),
+                    ("2022-07-01", "2022-09-30", 12.0, "2022-11-01"),
+                    ("2022-10-01", "2022-12-31", 13.0, "2023-02-01"),
+                    ("2022-01-01", "2022-12-31", 46.0, "2023-02-01"),
+                    ("2022-01-01", "2022-03-31", restated, "2023-05-01"),
+                    ("2023-01-01", "2023-03-31", 9.0, "2023-05-01"),
+                ],
+            )
+            .trailing_year(Concept::Revenue, day("2023-05-01"))
+        };
+        assert_eq!(quarters(10.0).unwrap().value, 45.0);
+        assert_eq!(quarters(8.0), Err(Gap::MixedBasis));
+    }
+
+    #[test]
+    fn four_quarters_do_when_no_full_year_was_filed() {
+        let found = one(
+            "Revenues",
+            "USD",
+            &[
+                ("2022-04-01", "2022-06-30", 11.0, "2022-08-01"),
+                ("2022-07-01", "2022-09-30", 12.0, "2022-11-01"),
+                ("2022-10-01", "2022-12-31", 13.0, "2023-02-01"),
+                ("2023-01-01", "2023-03-31", 9.0, "2023-05-01"),
+            ],
+        );
+        let trailing = |date| found.trailing_year(Concept::Revenue, day(date));
+        let year = trailing("2023-05-01").unwrap();
+        assert_eq!((year.value, year.method), (45.0, Method::FourQuarters));
+        assert_eq!(trailing("2023-02-01"), Err(Gap::Incomplete));
     }
 
     #[test]
