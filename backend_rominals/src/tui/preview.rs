@@ -74,6 +74,8 @@ fn preview_screens() {
     save(&app, "palette");
     app.popup = Popup::Explain { selected: 1 };
     save(&app, "explain");
+    app.popup = Popup::Health;
+    save(&app, "health");
     app.popup = Popup::None;
     app.toggle(super::state::MainTab::Technical);
     save(&app, "technical");

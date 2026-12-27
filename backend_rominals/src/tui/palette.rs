@@ -2,6 +2,7 @@
 
 use super::controls::normalize_ticker;
 use super::explain;
+use super::health;
 use super::keymap::{self, BINDINGS, Command, Entry, OTHER_KEYS};
 use super::state::App;
 use super::theme::{self, AMBER, DIM, VALUE, YELLOW};
@@ -30,6 +31,7 @@ pub(crate) enum Popup {
     Explain {
         selected: usize,
     },
+    Health,
 }
 
 /// What a key pressed over a popup comes to.
@@ -58,6 +60,13 @@ pub(crate) fn handle(app: &mut App, key: &KeyEvent) -> Outcome {
     };
     match &mut app.popup {
         Popup::None => Outcome::Pass,
+        Popup::Health => {
+            app.popup = Popup::None;
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => Outcome::Done,
+                _ => Outcome::Pass,
+            }
+        }
         Popup::Explain { selected } => {
             let last = figures.saturating_sub(1);
             *selected = match key.code {
@@ -156,6 +165,11 @@ pub(super) fn render(frame: &mut Frame, app: &App) {
         Popup::None => {}
         Popup::Palette { query, selected } => render_palette(frame, app, query, *selected),
         Popup::Help { scroll } => render_help(frame, app, *scroll),
+        Popup::Health => {
+            let area = window(frame, 78, 20);
+            let body = panel(frame, area, "HEALTH", dim("ESC close ").into());
+            health::render(frame, app, body);
+        }
         Popup::Explain { selected } => {
             let area = window(frame, 78, 34);
             let close = dim("↑↓ choose  ESC close ").into();

@@ -1125,6 +1125,9 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn status_line(app: &App) -> Line<'static> {
+    if let Some(notice) = &app.notice {
+        return Line::styled(format!(" {notice}"), theme::fg(UP));
+    }
     if app.analysis_loading {
         return Line::styled(
             format!(" LOADING  AI summary: {}", summary_status_text(app)),

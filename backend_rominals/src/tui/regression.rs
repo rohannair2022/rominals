@@ -345,6 +345,7 @@ fn popups_fit_every_size_and_show_the_real_keys() {
     app.visit("AAPL");
     for popup in [
         Popup::Explain { selected: 0 },
+        Popup::Health,
         Popup::Explain { selected: 99 },
         Popup::Help { scroll: 0 },
         Popup::Help { scroll: u16::MAX },
@@ -456,4 +457,45 @@ fn a_thesis_is_written_from_the_palette_and_shown_with_its_test() {
     for (width, height) in [(1, 1), (30, 8), (80, 24)] {
         screen(&app, width, height);
     }
+}
+
+#[test]
+fn what_is_exported_is_what_the_tab_shows() {
+    let mut app = loaded();
+    app.export();
+    assert!(app.error.as_ref().unwrap().contains("nothing to export"));
+    let mut app = super::view::tests::trading(false);
+    app.active_ticker = Some("AAPL".to_string());
+    let tables = app.tables();
+    assert_eq!(tables[0].rows.len(), app.yahoo_candles.len());
+    app.set_portfolio(Ok(crate::holdings::tests::sample()));
+    app.active_tab = MainTab::Portfolio;
+    let names: Vec<String> = app.tables().into_iter().map(|table| table.name).collect();
+    assert_eq!(names, ["positions", "trades", "theses"]);
+    for table in app.tables() {
+        assert!(
+            table
+                .rows
+                .iter()
+                .all(|row| row.len() == table.columns.len())
+        );
+    }
+}
+
+/// Drawing has 50 ms before keys feel slow. This is the unoptimized build with
+/// other tests running, so the limit only catches something badly wrong.
+#[test]
+fn a_full_screen_draws_quickly() {
+    let app = super::view::tests::trading(false);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(237, 56)).unwrap();
+    let mut times: Vec<_> = (0..15)
+        .map(|_| {
+            let began = std::time::Instant::now();
+            terminal.draw(|frame| draw_ui(frame, &app)).unwrap();
+            began.elapsed()
+        })
+        .collect();
+    times.sort();
+    println!("middle of 15 frames: {:?}", times[7]);
+    assert!(times[7].as_millis() < 500, "{:?}", times[7]);
 }

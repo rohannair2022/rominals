@@ -1,4 +1,5 @@
 use super::candles;
+use super::health::Health;
 use super::indicators::{self, EntrySetup, Overlay};
 use super::palette::Popup;
 use super::theme::Theme;
@@ -10,6 +11,7 @@ use crate::api::news::{MARKET_NEWS_TITLE, NewsItem};
 use crate::api::news_store::clean_url;
 use crate::api::ninjas::Panels;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
+use crate::export::{self, Table};
 use crate::forecast::Forecast;
 use crate::holdings::{Change, Report};
 use crate::quant::Outlook;
@@ -159,6 +161,9 @@ pub(crate) struct App {
     /// Set by the keys; the main loop passes them to the book.
     pub(crate) book_changes: Vec<Change>,
     pub(crate) theme: Theme,
+    pub(crate) health: Health,
+    /// Good news for the status line, until the next key.
+    pub(crate) notice: Option<String>,
     /// Stocks looked at, oldest first, and the one on screen among them.
     pub(crate) trail: Vec<String>,
     pub(crate) trail_at: usize,
@@ -251,6 +256,8 @@ impl Default for App {
             trade_to_remove: None,
             book_changes: Vec::new(),
             theme: Theme::Dark,
+            health: Health::default(),
+            notice: None,
             trail: Vec::new(),
             trail_at: 0,
             popup: Popup::None,
@@ -477,6 +484,131 @@ impl App {
             self.book_changes.push(Change::Remove(id));
         } else {
             self.trade_to_remove = Some(id);
+        }
+    }
+
+    /// What `EXPORT` saves: the tables behind the open tab.
+    pub(crate) fn tables(&self) -> Vec<Table> {
+        let day = |at: i64| {
+            let time = chrono::DateTime::from_timestamp(at, 0);
+            json!(time.map(|time| time.to_rfc3339()))
+        };
+        if matches!(self.active_tab, MainTab::Portfolio | MainTab::Journal) {
+            let Some(Ok(report)) = &self.portfolio else {
+                return Vec::new();
+            };
+            let positions = report.rows.iter().map(|row| {
+                let price = row.price.as_ref().map(|price| price.now);
+                let held = &row.position;
+                vec![
+                    json!(held.ticker),
+                    json!(held.currency),
+                    json!(held.shares),
+                    json!(held.average_cost()),
+                    json!(price),
+                    json!(price.map(|price| price * held.shares)),
+                    json!(price.map(|price| held.gain(price))),
+                    json!(held.realised),
+                ]
+            });
+            let trades = report.trades.iter().map(|trade| {
+                vec![
+                    json!(trade.day.to_string()),
+                    json!(trade.ticker),
+                    json!(trade.shares),
+                    json!(trade.price),
+                    json!(trade.fee),
+                    json!(trade.currency),
+                ]
+            });
+            let theses = report.theses.iter().map(|thesis| {
+                let outcome = thesis.outcome.as_ref();
+                vec![
+                    json!(thesis.draft.ticker),
+                    day(thesis.written_at),
+                    json!(thesis.price),
+                    json!(thesis.draft.thesis),
+                    json!(thesis.draft.catalyst),
+                    json!(thesis.draft.catalyst_day.map(|day| day.to_string())),
+                    json!(thesis.draft.wrong_if),
+                    json!(outcome.map(|outcome| &outcome.text)),
+                    outcome.map_or(Value::Null, |outcome| day(outcome.at)),
+                    json!(outcome.and_then(|outcome| outcome.price)),
+                ]
+            });
+            return vec![
+                Table {
+                    name: "positions".to_string(),
+                    columns: vec![
+                        "ticker",
+                        "currency",
+                        "shares",
+                        "average_cost",
+                        "price",
+                        "value",
+                        "unrealised_gain",
+                        "realised_gain",
+                    ],
+                    rows: positions.collect(),
+                },
+                Table {
+                    name: "trades".to_string(),
+                    columns: vec!["day", "ticker", "shares", "price", "fee", "currency"],
+                    rows: trades.collect(),
+                },
+                Table {
+                    name: "theses".to_string(),
+                    columns: vec![
+                        "ticker",
+                        "written_at",
+                        "price",
+                        "thesis",
+                        "catalyst",
+                        "catalyst_day",
+                        "wrong_if",
+                        "outcome",
+                        "closed_at",
+                        "closed_price",
+                    ],
+                    rows: theses.collect(),
+                },
+            ];
+        }
+        let Some(ticker) = self.active_ticker.as_deref() else {
+            return Vec::new();
+        };
+        if self.yahoo_candles.is_empty() {
+            return Vec::new();
+        }
+        let candles = self.yahoo_candles.iter().map(|candle| {
+            vec![
+                day(candle.timestamp),
+                json!(candle.open),
+                json!(candle.high),
+                json!(candle.low),
+                json!(candle.close),
+            ]
+        });
+        vec![Table {
+            name: format!("{ticker}-prices-{}", self.yahoo_range.tab_label()),
+            columns: vec!["time_utc", "open", "high", "low", "close"],
+            rows: candles.collect(),
+        }]
+    }
+
+    pub(crate) fn export(&mut self) {
+        let tables = self.tables();
+        if tables.is_empty() {
+            self.error = Some("There is nothing to export on this tab yet".to_string());
+            return;
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        match export::save(&tables, &stamp) {
+            Ok(folder) => {
+                self.error = None;
+                self.notice = Some(format!("Saved as CSV and JSON in {}", folder.display()));
+            }
+            Err(err) => self.error = Some(format!("The export failed: {err}")),
         }
     }
 

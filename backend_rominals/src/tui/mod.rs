@@ -4,6 +4,7 @@ pub(crate) mod controls;
 mod datasets;
 mod evidence_tab;
 mod explain;
+mod health;
 pub(crate) mod indicators;
 mod journal_tab;
 mod keymap;
@@ -1195,7 +1196,9 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
                     previous_close: meta.chart_previous_close,
                 });
             }
+            let began = Instant::now();
             terminal.draw(|frame| draw_ui(frame, &app))?;
+            app.health.drew(began.elapsed());
 
             if last_stream_poll.elapsed() >= YAHOO_STREAM_POLL_INTERVAL
                 && let Some(ticker) = app.active_ticker.clone()

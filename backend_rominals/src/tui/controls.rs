@@ -121,6 +121,8 @@ where
             }
         }
         Command::Palette => palette::open_with(app),
+        Command::Health => app.popup = Popup::Health,
+        Command::Export => app.export(),
         Command::Explain => app.popup = Popup::Explain { selected: 0 },
         Command::Help => app.popup = Popup::Help { scroll: 0 },
         Command::Quit => return false,
@@ -137,6 +139,7 @@ where
     }
 
     app.input_cursor_visible = true;
+    app.notice = None;
 
     match palette::handle(app, &key_event) {
         Outcome::Done => return true,

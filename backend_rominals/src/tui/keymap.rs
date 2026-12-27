@@ -24,6 +24,8 @@ pub(crate) enum Command {
     Palette,
     Help,
     Explain,
+    Health,
+    Export,
     NextTheme,
     Quit,
 }
@@ -218,6 +220,22 @@ pub(crate) const BINDINGS: &[Binding] = &[
         "Chart lines: averages, Bollinger, Kalman, off",
         &["LINES", "INDICATORS"],
         Some("Lines"),
+    ),
+    bind(
+        Command::Export,
+        "",
+        None,
+        "Save this tab's data as CSV and JSON",
+        &["EXPORT", "CSV", "JSON"],
+        None,
+    ),
+    bind(
+        Command::Health,
+        "",
+        None,
+        "Health: speed, memory and sources",
+        &["HEALTH", "STATUS", "SPEED"],
+        None,
     ),
     bind(
         Command::NextTheme,

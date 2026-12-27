@@ -96,11 +96,10 @@ fn quote_items(app: &App, now: i64, items: &mut Vec<Item>) {
         "Change",
         change.map(|change| format!("{change:+.2}%")),
         format!(
-            "Price / {} - 1. That is the last close before the {} on the chart, so it changes \
-             with the chart's range. Dividends are not counted.",
+            "Price / {} - 1. That is the last close before the chart's first candle, so it \
+             changes with the chart's range. Dividends are not counted.",
             price(quote.and_then(|quote| quote.chart_previous_close))
-                .unwrap_or_else(|| "the earlier close".to_string()),
-            app.yahoo_range.title_label().to_lowercase()
+                .unwrap_or_else(|| "the earlier close".to_string())
         ),
     );
     let candles_age = match app.yahoo_candles.last() {
