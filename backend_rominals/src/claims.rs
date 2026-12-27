@@ -588,10 +588,9 @@ fn supposed(words: &[Token]) -> bool {
 fn side_of(clause: &[Token], at: usize) -> Option<(Side, usize)> {
     let next = |step: usize| clause.get(at + step).map(|token| token.low.as_str());
     Some(match clause[at].low.as_str() {
-        "above" | "over" | "beat" | "beats" | "beating" | "topped" | "tops" | "exceeds"
-        | "exceeded" | "outperformed" | "outperforms" | "outperforming" | "outpaced" => {
-            (Side::Above, 1)
-        }
+        "above" | "over" | "beat" | "beaten" | "beats" | "beating" | "topped" | "tops"
+        | "exceeds" | "exceeded" | "outperformed" | "outperforms" | "outperforming"
+        | "outpaced" => (Side::Above, 1),
         "below" | "under" | "lagged" | "lags" | "lagging" | "trailed" | "trails" | "trailing"
         | "underperformed" | "underperforms" | "underperforming" | "missed" | "misses"
         | "behind" => (Side::Below, 1),

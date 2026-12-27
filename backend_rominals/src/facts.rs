@@ -2311,4 +2311,68 @@ mod tests {
             assert_eq!(problems(&sheet, wrong).len(), 1, "{wrong}");
         }
     }
+
+    /// Chat answers, checked against every fact at once. Also written by an agent,
+    /// before the check was run on them: at first none of the 20 right ones was
+    /// left out and 1 of the 15 wrong ones was shown, since fixed.
+    #[test]
+    fn chat_answers_are_checked_against_the_whole_sheet() {
+        const RIGHT: &[&str] = &[
+            "Apple is growing: revenue is up 15.06% over the last 12 months, and it keeps 27.60% of sales as profit.",
+            "The main worry is valuation. At 38.01 times earnings, the stock is expensive.",
+            "The stock has had a weak quarter, falling 5.2% while SPY gained 3.1%.",
+            "Short term, momentum looks stretched: the RSI is 74.1, which is overbought.",
+            "Today the price is up 2.50%, but the longer trend is still down.",
+            "It trades above the 50-day average (198.00) and below the 200-day average (221.00).",
+            "To regain the 200-day average, the price would have to rise above 221.00.",
+            "Free cash flow is negative, at -$1.20 billion in fiscal 2026.",
+            "Debt is high compared with equity, at 2.31 times.",
+            "Rates are a headwind, because the 10-year yield rose 0.13 points in 30 days.",
+            "The yield curve is inverted, with 10-year yields 0.19 points below 2-year yields.",
+            "No, the stock is not cheap.",
+            "The loaded data does not show that.",
+            "Lower rates would help, but yields have been rising.",
+            "Earnings have beaten estimates in 2 of the last 2 quarters.",
+            "If the stock falls below the 50-day average at 198.00, the picture gets worse.",
+            "The price is 16% below its 52-week high of 250.00, and 40% above the low of 150.00.",
+            "Its sector fell 0.8% on the last trading day, so the 2.50% rise stands out.",
+            "Unemployment dropped to 4%, which supports spending.",
+            "The shares lost ground over 3 months even though sales grew.",
+        ];
+        const WRONG: &[&str] = &[
+            "Apple is shrinking: revenue is down 15.06% over the last 12 months.",
+            "The stock looks cheap at 38.01 times earnings.",
+            "The stock has had a strong quarter, gaining 5.2% while SPY fell.",
+            "The RSI is 74.1, which is oversold.",
+            "Today the price is down 2.50%.",
+            "It trades below the 50-day average (198.00).",
+            "Free cash flow is strong, at $1.20 billion in fiscal 2026.",
+            "The yield curve is normal, with 10-year yields 0.19 points above 2-year yields.",
+            "Yields have been falling, which helps.",
+            "The chart is in an uptrend.",
+            "The stock has beaten the market over 3 months.",
+            "Unemployment increased to 4%.",
+            "Revenue rose 15.06% this quarter.",
+            "The shares are 40% below the low.",
+            "MSFT is up 2.50% today.",
+        ];
+        let sheet = example();
+        let left_out: Vec<_> = RIGHT
+            .iter()
+            .map(|text| (text, problems(&sheet, text)))
+            .filter(|(_, problems)| !problems.is_empty())
+            .collect();
+        let shown: Vec<_> = WRONG
+            .iter()
+            .filter(|text| problems(&sheet, text).is_empty())
+            .collect();
+        println!(
+            "Chat: {} right, {} left out: {left_out:#?}\n{} wrong, {} shown: {shown:#?}",
+            RIGHT.len(),
+            left_out.len(),
+            WRONG.len(),
+            shown.len()
+        );
+        assert!(left_out.is_empty() && shown.is_empty());
+    }
 }
