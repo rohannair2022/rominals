@@ -3,6 +3,7 @@ mod analysts;
 mod api;
 mod ask;
 mod env;
+mod evalstats;
 mod facts;
 mod forecast;
 mod guard;
