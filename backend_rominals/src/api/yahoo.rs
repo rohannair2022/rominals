@@ -198,6 +198,32 @@ fn yearly_range_regime(position_pct: Option<f64>) -> &'static str {
     }
 }
 
+/// Where the price stands in its 52-week range, in words. The model misreads
+/// bare percentages, and takes any mention of highs for a stock that is near
+/// them, so only what applies is said.
+fn yearly_range_text(price: Option<f64>, low: Option<f64>, high: Option<f64>) -> String {
+    let (Some(price), Some(low), Some(high)) = (price, low, high) else {
+        return "52-week range: unknown".to_string();
+    };
+    let position = range_position_percent(Some(low), Some(high), Some(price));
+    let below = distance_to_high_percent(Some(price), Some(high)).unwrap_or(0.0);
+    let above = distance_to_low_percent(Some(price), Some(low)).unwrap_or(0.0);
+    let note = match position {
+        Some(position) if position >= 85.0 => {
+            " Near the high, a rising price often means a strong trend but more pullback risk."
+        }
+        Some(position) if position <= 15.0 => {
+            " Near the low, a weak price can be a value entry or a real decline; look for a catalyst."
+        }
+        _ => "",
+    };
+    format!(
+        "52-week range: the price is {below:.1}% below the high of {high:.2} and {above:.1}% \
+above the low of {low:.2}, so it is {}.{note}",
+        yearly_range_regime(position)
+    )
+}
+
 fn liquidity_regime(volume: Option<i64>) -> &'static str {
     match volume {
         Some(v) if v >= 20_000_000 => "high trading activity",
@@ -220,15 +246,6 @@ pub fn build_analysis_context(meta: &Meta) -> String {
         meta.regular_market_day_high,
         meta.regular_market_price,
     );
-    let yearly_position_pct = range_position_percent(
-        meta.fifty_two_week_low,
-        meta.fifty_two_week_high,
-        meta.regular_market_price,
-    );
-    let dist_to_52w_high_pct =
-        distance_to_high_percent(meta.regular_market_price, meta.fifty_two_week_high);
-    let dist_to_52w_low_pct =
-        distance_to_low_percent(meta.regular_market_price, meta.fifty_two_week_low);
 
     let exchange = meta
         .full_exchange_name
@@ -241,13 +258,11 @@ pub fn build_analysis_context(meta: &Meta) -> String {
 Exchange: {exchange} | Currency: {currency}\n\
 Price: {price} | Prev close: {prev_close} | Day change: {day_change}\n\
 Day range: {day_low} - {day_high} | Intraday span: {intraday_span}\n\
-52-week range: {wk_low} - {wk_high} | Position in 52-week band: {yearly_position}\n\
-Distance to 52-week high: {dist_high} | Distance to 52-week low: {dist_low}\n\
+{yearly_range}\n\
 Volume: {volume}\n\
 \n\
 Inference cues (soft assumptions, not hard facts):\n\
 - Momentum regime: {momentum}\n\
-- Yearly range regime: {range_regime}\n\
 - Liquidity regime: {liquidity}\n\
 - If valuation metrics like P/S, EV, EV/EBITDA are missing, explicitly state unknown instead of inferring.",
         symbol = meta.symbol,
@@ -260,14 +275,13 @@ Inference cues (soft assumptions, not hard facts):\n\
         day_low = format_opt_f64(meta.regular_market_day_low),
         day_high = format_opt_f64(meta.regular_market_day_high),
         intraday_span = format_opt_pct(intraday_span_pct),
-        wk_low = format_opt_f64(meta.fifty_two_week_low),
-        wk_high = format_opt_f64(meta.fifty_two_week_high),
-        yearly_position = format_opt_pct(yearly_position_pct),
-        dist_high = format_opt_pct(dist_to_52w_high_pct),
-        dist_low = format_opt_pct(dist_to_52w_low_pct),
+        yearly_range = yearly_range_text(
+            meta.regular_market_price,
+            meta.fifty_two_week_low,
+            meta.fifty_two_week_high,
+        ),
         volume = format_opt_i64(meta.regular_market_volume),
         momentum = momentum_regime(day_change_pct),
-        range_regime = yearly_range_regime(yearly_position_pct),
         liquidity = liquidity_regime(meta.regular_market_volume),
     )
 }
@@ -399,6 +413,18 @@ mod tests {
             symbol: symbol.to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_52_week_range_only_mentions_what_applies() {
+        let text = |price| yearly_range_text(Some(price), Some(259.0), Some(408.61));
+        let low_half = text(292.91);
+        assert!(low_half.contains("28.3% below the high of 408.61"));
+        assert!(low_half.contains("13.1% above the low of 259.00"));
+        assert!(low_half.ends_with("lower half of 52-week range."));
+        assert!(text(405.0).contains("near 52-week highs. Near the high"));
+        assert!(text(262.0).contains("near 52-week lows. Near the low"));
+        assert!(yearly_range_text(None, None, None).contains("unknown"));
     }
 
     #[test]

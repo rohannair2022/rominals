@@ -1177,8 +1177,6 @@ Execution rules:\n\
 \n\
 Heuristic playbook (soft assumptions, apply only if supporting data exists):\n\
 - Low P/S + high EV or high EV/EBITDA can mean the equity looks optically cheap while enterprise burden/risk remains high; treat as mixed until margin/FCF quality confirms.\n\
-- Price near 52-week highs with positive day momentum often implies trend strength but higher pullback risk.\n\
-- Price near 52-week lows with weak momentum can be either value entry or structural deterioration; require a catalyst check.\n\
 - Large move on high volume implies stronger conviction than the same move on light volume.\n\
 \n\
 Use the context below first and clearly mark uncertainty instead of inventing data.\n\
@@ -1884,5 +1882,51 @@ mod tests {
     fn strip_generation_footer_removes_token_summary_suffix() {
         let body = "Summary body\n\n[120 tokens generated in 4.00s -- 30.0 tokens/sec]";
         assert_eq!(strip_generation_footer(body), "Summary body");
+    }
+
+    /// Prints what the analysis says about a stock's 52-week range, which the
+    /// model once made up: `cargo test live_range -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the network and the local model"]
+    fn live_range() {
+        use crate::api::finnhub::fetch_finnhub_snapshot;
+        use crate::api::yahoo::{CandleRange, build_analysis_context, fetch_quote_snapshot};
+        let ticker = std::env::var("ROMINALS_TEST_TICKERS").unwrap_or_else(|_| "GOOGL".into());
+        let quote = fetch_quote_snapshot(&ticker, CandleRange::Day).unwrap();
+        let finnhub = fetch_finnhub_snapshot(&ticker).unwrap();
+        let micro = build_analysis_context(&quote.meta) + "\n\n" + &finnhub.micro_context;
+        println!("{}", build_analysis_context(&quote.meta));
+        for run in 1..=4 {
+            let print = |title: &str, text: &str| {
+                for line in text.lines().filter(|line| line.contains("52")) {
+                    println!("run {run} {title}: {line}");
+                }
+            };
+            let summary = Mutex::new(String::new());
+            let sections = Mutex::new(Vec::new());
+            analyze_company_workers(
+                &ticker,
+                None,
+                Some(&finnhub.macro_context),
+                Some(&micro),
+                |update| match update {
+                    AnalysisUpdate::Section(section) => {
+                        sections
+                            .lock()
+                            .unwrap()
+                            .push((section.title, section.content));
+                    }
+                    AnalysisUpdate::Summary(SummaryUpdate::Complete(Ok(text))) => {
+                        *summary.lock().unwrap() = text;
+                    }
+                    _ => {}
+                },
+            )
+            .unwrap();
+            for (title, text) in sections.lock().unwrap().iter() {
+                print(title, text);
+            }
+            print("SUMMARY", &summary.lock().unwrap());
+        }
     }
 }
