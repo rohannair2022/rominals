@@ -11,6 +11,7 @@ mod quant;
 mod technical;
 mod tui;
 mod valuation;
+mod valuation_report;
 mod watch;
 
 use std::error::Error;
