@@ -335,6 +335,8 @@ gets the same numbers.
   last year. Around a plain 7% a year, a range that wide held 79% of the
   12-month outcomes of 63 large US stocks since 2018, but only 49% of those that
   started in the worst month. It was not measured around the estimate itself.
+  Companies that failed or were bought are missing from that check, and its
+  years overlap, so it covers only about eight separate years.
   Without enough price history for a range there is no estimate.
 - **AVERAGE**: halfway between the two, when there are both.
 

@@ -52,17 +52,73 @@ pub(crate) enum Concept {
     InterestExpense,
     DilutedShares,
     Cash,
+    /// Without the part due within a year.
     LongTermDebt,
+    LongTermDebtDue,
+    /// Both parts together.
+    AllLongTermDebt,
+    /// Commercial paper and bank loans.
+    ShortTermDebt,
     Assets,
     Equity,
+    /// With the part of other owners of its subsidiaries.
+    AllEquity,
+    GrossProfit,
+    CostOfSales,
+    /// Selling and administration together, and each alone.
+    Overhead,
+    Selling,
+    Administration,
+    Investments,
+    LongInvestments,
+    CurrentAssets,
+    CurrentLiabilities,
+    Liabilities,
+    RetainedEarnings,
+    Receivables,
+    Property,
+    Minorities,
+    PreferredStock,
+    /// On the cover of a report, on a day after the period.
+    SharesOutstanding,
 }
+
+/// Lines that are in every set of accounts: they say how new those are.
+const MAIN_FLOWS: [Concept; 4] = [
+    Concept::Revenue,
+    Concept::NetIncome,
+    Concept::OperatingIncome,
+    Concept::OperatingCashFlow,
+];
+
+/// Reports with accounts in them. An 8-K counts: companies file old years
+/// again in one after a change of segments or rules. Proxies and prospectuses
+/// don't: they round, and mix up units.
+const FORMS: [&str; 9] = [
+    "10-K", "10-Q", "10-KT", "10-QT", "20-F", "40-F", "6-K", "8-K", "10-K405",
+];
+const YEARLY_FORMS: [&str; 6] = ["10-K", "10-KT", "20-F", "40-F", "8-K", "10-K405"];
 
 impl Concept {
     pub(crate) fn kind(self) -> Kind {
         match self {
-            Self::Cash | Self::LongTermDebt | Self::Assets | Self::Equity => Kind::Balance,
-            Self::DilutedShares => Kind::AverageShares,
-            _ => Kind::Flow,
+            Self::Revenue
+            | Self::OperatingIncome
+            | Self::PretaxIncome
+            | Self::IncomeTax
+            | Self::NetIncome
+            | Self::OperatingCashFlow
+            | Self::CapitalSpending
+            | Self::StockCompensation
+            | Self::Depreciation
+            | Self::InterestExpense
+            | Self::GrossProfit
+            | Self::CostOfSales
+            | Self::Overhead
+            | Self::Selling
+            | Self::Administration => Kind::Flow,
+            Self::DilutedShares | Self::SharesOutstanding => Kind::AverageShares,
+            _ => Kind::Balance,
         }
     }
 
@@ -102,6 +158,8 @@ impl Concept {
             Self::Depreciation => &[
                 "DepreciationDepletionAndAmortization",
                 "DepreciationAmortizationAndAccretionNet",
+                "DepreciationAndAmortization",
+                "DepreciationAmortizationAndOther",
             ],
             Self::InterestExpense => &["InterestExpense", "InterestExpenseNonoperating"],
             Self::DilutedShares => &[
@@ -112,7 +170,51 @@ impl Concept {
                 "CashAndCashEquivalentsAtCarryingValue",
                 "CashAndCashEquivalents",
             ],
-            Self::LongTermDebt => &["LongTermDebtNoncurrent", "LongTermDebt"],
+            Self::LongTermDebt => &[
+                "LongTermDebtNoncurrent",
+                "LongTermDebtAndCapitalLeaseObligations",
+            ],
+            Self::LongTermDebtDue => &[
+                "LongTermDebtCurrent",
+                "LongTermDebtAndCapitalLeaseObligationsCurrent",
+            ],
+            Self::AllLongTermDebt => &[
+                "LongTermDebt",
+                "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+            ],
+            Self::ShortTermDebt => &[
+                "ShortTermBorrowings",
+                "NotesAndLoansPayable",
+                "CommercialPaper",
+            ],
+            Self::Selling => &["SellingAndMarketingExpense"],
+            Self::Administration => &["GeneralAndAdministrativeExpense"],
+            Self::LongInvestments => &["MarketableSecuritiesNoncurrent"],
+            Self::AllEquity => &[
+                "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+                "Equity",
+            ],
+            Self::GrossProfit => &["GrossProfit"],
+            Self::CostOfSales => &[
+                "CostOfRevenue",
+                "CostOfGoodsAndServicesSold",
+                "CostOfGoodsSold",
+            ],
+            Self::Overhead => &["SellingGeneralAndAdministrativeExpense"],
+            Self::Investments => &[
+                "ShortTermInvestments",
+                "MarketableSecuritiesCurrent",
+                "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+            ],
+            Self::CurrentAssets => &["AssetsCurrent", "CurrentAssets"],
+            Self::CurrentLiabilities => &["LiabilitiesCurrent", "CurrentLiabilities"],
+            Self::Liabilities => &["Liabilities"],
+            Self::RetainedEarnings => &["RetainedEarningsAccumulatedDeficit", "RetainedEarnings"],
+            Self::Receivables => &["AccountsReceivableNetCurrent", "ReceivablesNetCurrent"],
+            Self::Property => &["PropertyPlantAndEquipmentNet"],
+            Self::Minorities => &["MinorityInterest", "NoncontrollingInterests"],
+            Self::PreferredStock => &["PreferredStockValue"],
+            Self::SharesOutstanding => &["EntityCommonStockSharesOutstanding"],
             Self::Assets => &["Assets"],
             Self::Equity => &["StockholdersEquity", "EquityAttributableToOwnersOfParent"],
         }
@@ -249,7 +351,7 @@ impl CompanyFacts {
             .as_object()
             .ok_or("the company facts have no facts")?;
         let mut facts: BTreeMap<String, Vec<Fact>> = BTreeMap::new();
-        for space in ["us-gaap", "ifrs-full"] {
+        for space in ["us-gaap", "ifrs-full", "dei"] {
             let Some(tags) = spaces.get(space).and_then(Value::as_object) else {
                 continue;
             };
@@ -300,15 +402,19 @@ impl CompanyFacts {
             .map(|(unit, _)| unit.to_string())
     }
 
-    /// The last day covered by any accounts filed by then. Balances don't
-    /// count: some are dated on the cover page.
-    fn newest_period(&self, as_of: NaiveDate) -> Option<NaiveDate> {
-        self.known(as_of)
+    /// The last day covered by any accounts filed by then. Only main lines
+    /// count: a table of buybacks can run past the end of the year.
+    pub(crate) fn newest_period(&self, as_of: NaiveDate) -> Option<NaiveDate> {
+        MAIN_FLOWS
+            .iter()
+            .flat_map(|concept| concept.tags())
+            .filter_map(|tag| self.facts.get(*tag))
+            .flatten()
+            .filter(|fact| fact.filed <= as_of)
             .filter(|fact| {
                 fact.days()
-                    .is_some_and(|days| QUARTER_DAYS.contains(&days) || days > *QUARTER_DAYS.end())
+                    .is_some_and(|days| days >= *QUARTER_DAYS.start())
             })
-            .filter(|fact| fact.end <= fact.filed)
             .map(|fact| fact.end)
             .max()
     }
@@ -416,42 +522,141 @@ impl CompanyFacts {
             .ok_or(Gap::NotReported)
     }
 
-    /// Full fiscal years as filed, oldest first.
+    /// Full fiscal years as filed, oldest first. Twelve months up to another
+    /// day of the year are left out, and so is a second row for one year.
     pub(crate) fn years(&self, concept: Concept, as_of: NaiveDate) -> Result<Vec<&Fact>, Gap> {
         let mut line = self.line(concept, as_of)?;
-        line.retain(|fact| fact.is_year());
-        Ok(line)
+        line.retain(|fact| {
+            fact.is_year() && YEARLY_FORMS.contains(&fact.form.trim_end_matches("/A"))
+        });
+        let mut years: Vec<&Fact> = Vec::new();
+        for fact in line.into_iter().rev() {
+            match years.last_mut() {
+                // Sorted by end, so the same year's rows follow each other.
+                Some(kept) if (kept.end - fact.end).num_days() <= BOUNDARY_DAYS => {
+                    if fact.filed > kept.filed {
+                        *kept = fact;
+                    }
+                }
+                Some(kept)
+                    if kept
+                        .start
+                        .is_some_and(|start| (fact.end - start).num_days() > BOUNDARY_DAYS) => {}
+                _ => years.push(fact),
+            }
+        }
+        years.reverse();
+        Ok(years)
+    }
+
+    /// The day the value now used was first filed after a different one.
+    fn changed(&self, fact: &Fact, as_of: NaiveDate) -> Option<NaiveDate> {
+        let filings: Vec<&Fact> = self
+            .facts
+            .get(&fact.tag)?
+            .iter()
+            .filter(|other| {
+                other.filed <= as_of && other.period() == fact.period() && other.unit == fact.unit
+            })
+            .collect();
+        let old = filings
+            .iter()
+            .filter(|other| other.value != fact.value)
+            .map(|other| other.filed)
+            .max()?;
+        filings
+            .iter()
+            .filter(|other| other.value == fact.value && other.filed >= old)
+            .map(|other| other.filed)
+            .min()
+    }
+
+    /// The figure for a day, or for the fiscal year that ended on it.
+    pub(crate) fn on(&self, concept: Concept, end: NaiveDate, as_of: NaiveDate) -> Option<&Fact> {
+        concept
+            .tags()
+            .iter()
+            .find_map(|tag| self.under(tag, concept, end, as_of))
+    }
+
+    /// The figures for two days or years, under the same tag.
+    pub(crate) fn pair(
+        &self,
+        concept: Concept,
+        now: NaiveDate,
+        before: NaiveDate,
+        as_of: NaiveDate,
+    ) -> Option<(&Fact, &Fact)> {
+        concept.tags().iter().find_map(|tag| {
+            self.under(tag, concept, now, as_of)
+                .zip(self.under(tag, concept, before, as_of))
+        })
+    }
+
+    fn under(
+        &self,
+        tag: &str,
+        concept: Concept,
+        end: NaiveDate,
+        as_of: NaiveDate,
+    ) -> Option<&Fact> {
+        let unit = match concept.kind() {
+            Kind::AverageShares => "shares".to_string(),
+            _ => self.currency(as_of)?,
+        };
+        self.series(tag, &unit, as_of)
+            .into_iter()
+            .filter(|fact| (fact.end - end).num_days().abs() <= BOUNDARY_DAYS)
+            .filter(|fact| match concept.kind() {
+                Kind::Balance => fact.start.is_none(),
+                _ => fact.is_year(),
+            })
+            .max_by_key(|fact| fact.filed)
+    }
+
+    /// Whether the newest accounts have a line under one of these tags.
+    fn has_lately(&self, tags: &[&str], as_of: NaiveDate) -> bool {
+        let Some(newest) = self.newest_period(as_of) else {
+            return false;
+        };
+        tags.iter()
+            .filter_map(|tag| self.facts.get(*tag))
+            .flatten()
+            .any(|fact| fact.filed <= as_of && (newest - fact.end).num_days() < 400)
+    }
+
+    /// Takes customers' deposits, or reports income the way banks do.
+    pub(crate) fn looks_like_a_bank(&self, as_of: NaiveDate) -> bool {
+        self.has_lately(
+            &["Deposits", "DepositsFromCustomers", "NoninterestIncome"],
+            as_of,
+        )
+    }
+
+    /// Earns insurance premiums.
+    pub(crate) fn looks_like_an_insurer(&self, as_of: NaiveDate) -> bool {
+        self.has_lately(&["PremiumsEarnedNet"], as_of)
+    }
+
+    /// The days on which accounts were filed, oldest first.
+    pub(crate) fn filing_days(&self, as_of: NaiveDate) -> Vec<NaiveDate> {
+        let mut days: Vec<NaiveDate> = MAIN_FLOWS
+            .iter()
+            .flat_map(|concept| concept.tags())
+            .filter_map(|tag| self.facts.get(*tag))
+            .flatten()
+            .filter(|fact| fact.filed <= as_of)
+            .map(|fact| fact.filed)
+            .collect();
+        days.sort();
+        days.dedup();
+        days
     }
 
     /// Whether a shorter stretch can be taken off `long`: both restated or
     /// neither.
     fn same_basis(&self, long: &Fact, short: &Fact, as_of: NaiveDate) -> bool {
-        let filings = |fact: &Fact| -> Vec<&Fact> {
-            self.facts
-                .get(&fact.tag)
-                .into_iter()
-                .flatten()
-                .filter(|other| {
-                    other.filed <= as_of
-                        && other.period() == fact.period()
-                        && other.unit == fact.unit
-                })
-                .collect()
-        };
-        // The day a value that is now used was first filed after another one.
-        let changed = |fact: &Fact| {
-            let filings = filings(fact);
-            let old = filings
-                .iter()
-                .filter(|other| other.value != fact.value)
-                .map(|other| other.filed)
-                .max()?;
-            filings
-                .iter()
-                .filter(|other| other.value == fact.value && other.filed >= old)
-                .map(|other| other.filed)
-                .min()
-        };
+        let changed = |fact: &Fact| self.changed(fact, as_of);
         let seen_since = |fact: &Fact, day: NaiveDate| fact.filed >= day;
         // The shorter stretch of last year is only filed again with this
         // year's report, up to a year after the full year was restated.
@@ -574,6 +779,17 @@ impl CompanyFacts {
             next = quarter.start - Duration::days(1);
             quarters.push(quarter);
         }
+        // A quarter restated since, even last year's twin of the newest one,
+        // means that quarters filed before that are on the old rules.
+        let first = quarters[3].start - Duration::days(*QUARTER_DAYS.end());
+        let changed = line
+            .iter()
+            .filter(|fact| fact.end >= first)
+            .filter_map(|fact| self.changed(fact, as_of))
+            .max();
+        if changed.is_some_and(|day| quarters.iter().any(|quarter| quarter.filed < day)) {
+            return Err(Gap::MixedBasis);
+        }
         let mut accessions: Vec<String> = quarters
             .iter()
             .flat_map(|quarter| quarter.accessions.clone())
@@ -658,15 +874,21 @@ fn read(tag: &str, unit: &str, row: &Value) -> Option<Fact> {
         Value::Null => None,
         _ => Some(day("start")?),
     };
+    let (end, filed) = (day("end")?, day("filed")?);
+    let form = text("form")?;
+    // Nobody can report a period before it is over.
+    if end > filed || !FORMS.contains(&form.trim_end_matches("/A")) {
+        return None;
+    }
     Some(Fact {
         tag: tag.to_string(),
         start,
-        end: day("end")?,
-        filed: day("filed")?,
+        end,
+        filed,
         value: row["val"].as_f64().filter(|value| value.is_finite())?,
         unit: unit.to_string(),
         accession: text("accn")?,
-        form: text("form")?,
+        form,
         filing_year: row["fy"].as_i64(),
         filing_period: text("fp"),
     })
@@ -828,6 +1050,71 @@ mod tests {
         let year = trailing("2023-05-01").unwrap();
         assert_eq!((year.value, year.method), (45.0, Method::FourQuarters));
         assert_eq!(trailing("2023-02-01"), Err(Gap::Incomplete));
+
+        // Last year's first quarter was restated with the newest one, so the
+        // three between them are on the old rules.
+        let found = one(
+            "Revenues",
+            "USD",
+            &[
+                ("2022-01-01", "2022-03-31", 10.0, "2022-05-01"),
+                ("2022-04-01", "2022-06-30", 11.0, "2022-08-01"),
+                ("2022-07-01", "2022-09-30", 12.0, "2022-11-01"),
+                ("2022-10-01", "2022-12-31", 13.0, "2023-02-01"),
+                ("2022-01-01", "2022-03-31", 8.0, "2023-05-01"),
+                ("2023-01-01", "2023-03-31", 9.0, "2023-05-01"),
+            ],
+        );
+        assert_eq!(
+            found.trailing_year(Concept::Revenue, day("2023-05-01")),
+            Err(Gap::MixedBasis)
+        );
+    }
+
+    #[test]
+    fn rows_that_are_not_accounts_do_no_harm() {
+        let row = |start: &str, end: &str, value: f64, form: &str, filed: &str| {
+            json!({"start": start, "end": end, "val": value, "form": form,
+                "filed": filed, "accn": filed})
+        };
+        let facts = company(json!({
+            "NetIncomeLoss": {"units": {"USD": [
+                row("2023-01-01", "2023-12-31", 96_995e6, "10-K", "2024-02-01"),
+                // A proxy statement in millions.
+                row("2023-01-01", "2023-12-31", 96_995.0, "DEF 14A", "2024-03-01"),
+                // A period that isn't over yet.
+                row("2024-01-01", "2024-12-31", 1.0, "10-K", "2024-02-01"),
+            ]}},
+            // Buybacks up to the day the report was written.
+            "StockRepurchasedDuringPeriodValue": {"units": {"USD": [
+                row("2023-10-01", "2024-01-26", 5.0, "10-K", "2024-02-01"),
+            ]}},
+        }));
+        let year = facts
+            .trailing_year(Concept::NetIncome, day("2024-06-01"))
+            .unwrap();
+        assert_eq!((year.value, year.end), (96_995e6, day("2023-12-31")));
+    }
+
+    #[test]
+    fn a_fiscal_year_is_counted_once() {
+        let row = |start: &str, end: &str, value: f64, form: &str, filed: &str| {
+            json!({"start": start, "end": end, "val": value, "form": form,
+                "filed": filed, "accn": filed})
+        };
+        let facts = company(json!({"Revenues": {"units": {"USD": [
+            row("2021-01-01", "2021-12-31", 90.0, "10-K", "2022-02-01"),
+            row("2022-01-01", "2022-12-31", 100.0, "10-K", "2023-02-01"),
+            row("2022-01-02", "2022-12-31", 101.0, "10-K", "2024-02-01"),
+            row("2022-07-01", "2023-06-30", 105.0, "10-K", "2024-02-01"),
+            row("2023-01-01", "2023-12-31", 110.0, "10-K", "2024-02-01"),
+        ]}}}));
+        let values = |date| -> Vec<f64> {
+            let years = facts.years(Concept::Revenue, day(date)).unwrap();
+            years.iter().map(|fact| fact.value).collect()
+        };
+        assert_eq!(values("2024-02-01"), [90.0, 101.0, 110.0]);
+        assert_eq!(values("2023-02-01"), [90.0, 100.0]);
     }
 
     #[test]
