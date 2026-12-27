@@ -82,6 +82,12 @@ fn preview_screens() {
     app.set_portfolio(Ok(crate::holdings::tests::sample()));
     app.toggle(super::state::MainTab::Portfolio);
     save(&app, "portfolio");
+    app.set_portfolio(Ok(crate::holdings::tests::risky_sample()));
+    save(&app, "portfolio_risk");
+    app.popup = Popup::Risk { scroll: 0 };
+    save(&app, "risk");
+    app.popup = Popup::None;
+    app.set_portfolio(Ok(crate::holdings::tests::sample()));
     app.toggle(super::state::MainTab::Journal);
     save(&app, "journal");
     app.toggle(super::state::MainTab::Evidence);

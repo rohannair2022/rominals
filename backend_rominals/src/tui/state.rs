@@ -12,6 +12,7 @@ use crate::api::news_store::clean_url;
 use crate::api::ninjas::Panels;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
 use crate::export::{self, Table};
+use crate::exposure::WhatIf;
 use crate::forecast::Forecast;
 use crate::holdings::{Change, Report};
 use crate::quant::Outlook;
@@ -161,6 +162,8 @@ pub(crate) struct App {
     /// Set by the keys; the main loop passes them to the book.
     pub(crate) book_changes: Vec<Change>,
     pub(crate) theme: Theme,
+    /// The last trade that was only tried.
+    pub(crate) what_if: Option<WhatIf>,
     pub(crate) health: Health,
     /// Good news for the status line, until the next key.
     pub(crate) notice: Option<String>,
@@ -256,6 +259,7 @@ impl Default for App {
             trade_to_remove: None,
             book_changes: Vec::new(),
             theme: Theme::Dark,
+            what_if: None,
             health: Health::default(),
             notice: None,
             trail: Vec::new(),
@@ -470,6 +474,12 @@ impl App {
     pub(crate) fn set_portfolio(&mut self, result: Result<Report, String>) {
         match result {
             Err(problem) if matches!(self.portfolio, Some(Ok(_))) => self.error = Some(problem),
+            Ok(mut report) => {
+                if report.what_if.is_some() || report.trades.as_slice() != self.trades() {
+                    self.what_if = report.what_if.take();
+                }
+                self.portfolio = Some(Ok(report));
+            }
             result => self.portfolio = Some(result),
         }
         self.trade_to_remove = None;

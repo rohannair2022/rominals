@@ -62,6 +62,9 @@ where
             Change::Write(_) | Change::Close { .. } => MainTab::Journal,
             _ => MainTab::Portfolio,
         };
+        if matches!(change, Change::Try(_)) {
+            app.popup = Popup::Risk { scroll: 0 };
+        }
         app.book_changes.push(change);
         return true;
     }
@@ -121,6 +124,10 @@ where
             }
         }
         Command::Palette => palette::open_with(app),
+        Command::Risk => {
+            app.active_tab = MainTab::Portfolio;
+            app.popup = Popup::Risk { scroll: 0 };
+        }
         Command::Health => app.popup = Popup::Health,
         Command::Export => app.export(),
         Command::Explain => app.popup = Popup::Explain { selected: 0 },

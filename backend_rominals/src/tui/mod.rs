@@ -15,6 +15,7 @@ mod preview;
 mod radar;
 #[cfg(test)]
 mod regression;
+mod risk_view;
 mod state;
 mod technical;
 mod theme;

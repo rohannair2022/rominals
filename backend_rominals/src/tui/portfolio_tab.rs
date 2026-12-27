@@ -1,6 +1,7 @@
 //! The Portfolio tab: what is held, what it is worth and how it did.
 
 use super::datasets::wrap;
+use super::risk_view;
 use super::state::App;
 use super::theme::{self, AMBER, VALUE, YELLOW};
 use super::view::{dim, label, panel, rows, value};
@@ -265,6 +266,24 @@ pub(super) fn render_tab(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(Paragraph::new(total_lines(total, half.width.into())), half);
     }
 
+    // With room for it, the risk is beside the trades; else it is one word away.
+    let bottom = if wide && bottom.height >= 12 {
+        let [left, right] =
+            ratatui::layout::Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)])
+                .spacing(1)
+                .areas(bottom);
+        let body = panel(
+            frame,
+            right,
+            "RISK",
+            dim("CTRL+P RISK for all of it ").into(),
+        );
+        let lines = risk_view::lines(app, body.width.into());
+        frame.render_widget(Paragraph::new(lines), body);
+        left
+    } else {
+        bottom
+    };
     let body = panel(
         frame,
         bottom,
@@ -288,7 +307,8 @@ pub(super) fn render_tab(frame: &mut Frame, app: &App, area: Rect) {
             text += &format!("  fee {}", money(trade.fee));
         }
         if app.trade_to_remove == Some(trade.id) {
-            text += "  DEL again to remove";
+            // In front, where a narrow panel can't cut it off.
+            text = format!("DEL again to remove  {text}");
         }
         let style = if index == app.trade_selected {
             theme::fg(VALUE).bg(theme::PANEL_BAR)

@@ -25,6 +25,7 @@ pub(crate) enum Command {
     Help,
     Explain,
     Health,
+    Risk,
     Export,
     NextTheme,
     Quit,
@@ -230,6 +231,14 @@ pub(crate) const BINDINGS: &[Binding] = &[
         None,
     ),
     bind(
+        Command::Risk,
+        "",
+        None,
+        "Risk of your holdings and stress tests",
+        &["RISK", "BETA", "STRESS"],
+        None,
+    ),
+    bind(
         Command::Health,
         "",
         None,
@@ -301,6 +310,10 @@ pub(crate) const OTHER_KEYS: &[(&str, &str)] = &[
     (
         "BUY 10 AAPL 190.50",
         "In the palette: write a trade down (or SELL)",
+    ),
+    (
+        "WHATIF BUY 10 AAPL 190",
+        "In the palette: what a trade would do to your risk",
     ),
     (
         "THESIS AAPL ...",
@@ -413,11 +426,22 @@ fn load(ticker: &str, detail: &str) -> Entry {
 
 /// The row for `BUY 10 AAPL 190.50`, or what is still wrong with it.
 fn trade_row(query: &str) -> Option<Entry> {
+    let (query, only_try) = match query.strip_prefix("WHATIF ") {
+        Some(rest) => (rest.trim_start(), true),
+        None => (query, false),
+    };
     let first = query.split(' ').next()?;
     if !["BUY", "BOUGHT", "SELL", "SOLD"].contains(&first) || first == query {
         return None;
     }
     let (change, label) = match parse_trade(query, Local::now().date_naive()) {
+        Ok(trade) if only_try => {
+            let label = format!(
+                "Only try: {} {} at {} {}, nothing is written down",
+                trade.shares, trade.ticker, trade.price, trade.currency
+            );
+            (Some(Change::Try(trade)), label)
+        }
         Ok(trade) => {
             let side = if trade.shares > 0.0 { "bought" } else { "sold" };
             let mut label = format!(
