@@ -1115,6 +1115,13 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let mut app = App::default();
         let mut last_stream_poll = Instant::now();
         app.watchlist = watch::load_list();
+        app.setting_problems =
+            crate::env::problems(std::env::vars_os().filter_map(|(name, value)| {
+                Some((name.into_string().ok()?, value.into_string().ok()?))
+            }));
+        if let Some(first) = app.setting_problems.first() {
+            app.error = Some(format!("{first} (Ctrl+P HEALTH)"));
+        }
         let no_color = env_value("NO_COLOR").is_some();
         match Theme::from_settings(env_value("ROMINALS_THEME").as_deref(), no_color) {
             Ok(theme) => app.theme = theme,

@@ -952,7 +952,8 @@ mod tests {
         assert_eq!(found.drawdown, max_drawdown(&whole, &days));
 
         // Holding only the market is the market, and half cash is half of it.
-        let own = |weight| portfolio(&[weight], &[market.clone()], &market, &days).unwrap();
+        let own =
+            |weight| portfolio(&[weight], std::slice::from_ref(&market), &market, &days).unwrap();
         let (all, half) = (own(1.0), own(0.5));
         assert!((all.beta.beta - 1.0).abs() < 1e-12 && all.risk_shares == [1.0]);
         close(half.volatility, all.volatility / 2.0);

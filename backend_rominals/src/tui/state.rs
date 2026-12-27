@@ -162,6 +162,8 @@ pub(crate) struct App {
     /// Set by the keys; the main loop passes them to the book.
     pub(crate) book_changes: Vec<Change>,
     pub(crate) theme: Theme,
+    /// Settings that are misspelled or can't be used.
+    pub(crate) setting_problems: Vec<String>,
     /// The last trade that was only tried.
     pub(crate) what_if: Option<WhatIf>,
     pub(crate) health: Health,
@@ -259,6 +261,7 @@ impl Default for App {
             trade_to_remove: None,
             book_changes: Vec::new(),
             theme: Theme::Dark,
+            setting_problems: Vec::new(),
             what_if: None,
             health: Health::default(),
             notice: None,

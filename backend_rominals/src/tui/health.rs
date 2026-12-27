@@ -175,6 +175,9 @@ pub(super) fn render(frame: &mut Frame, app: &App, area: Rect) {
         Some(Err(problem)) => row("Alerts", format!("waiting: {problem}"), YELLOW),
         None => row("Alerts", "off".to_string(), VALUE),
     });
+    for problem in &app.setting_problems {
+        lines.push(row("Setting", problem.clone(), YELLOW));
+    }
     if let Some(error) = &app.error {
         lines.push(row("Last error", error.clone(), DOWN));
     }

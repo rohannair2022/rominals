@@ -120,7 +120,7 @@ news without sending anything:
 | `ROMINALS_ALERTS_INTERVAL_MINUTES` | Poll interval, default `5` |
 | `ROMINALS_ALERTS_MAX_AGE_HOURS` | Skip stories older than this, default `6` |
 | `ROMINALS_STATE_DIR` | Folder for `news.db`, `alerts-seen.json` and the logs |
-| `ROMINALS_ALERTS_DRY_RUN` | `1` to run OpenClaw with `--dry-run` (nothing is sent) |
+| `ROMINALS_ALERTS_DRY_RUN` | `1` to run OpenClaw with `--dry-run` (nothing is sent). A value that can't be read, such as `ture`, also holds messages back |
 
 Alerts need `ROMINALS_FINNHUB_API_KEY`, the OpenClaw gateway running with
 WhatsApp linked, and the linked account to be a member of the group.
