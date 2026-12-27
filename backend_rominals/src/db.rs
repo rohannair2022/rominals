@@ -54,6 +54,24 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<i64> {
     Ok(found.max(STEPS.len() as i64))
 }
 
+/// Lets one program read while the other writes. SQLite doesn't wait for a lock
+/// while it changes this on a new file, so waiting is done here.
+fn use_wal(db: &Connection) -> rusqlite::Result<()> {
+    let mut tries = 0;
+    loop {
+        match db.pragma_update(None, "journal_mode", "WAL") {
+            Err(err)
+                if tries < 100
+                    && err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn open(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(parent) = path.parent() {
         // Opening the file reports the error if this fails.
@@ -61,7 +79,7 @@ pub(crate) fn open(path: &Path) -> rusqlite::Result<Connection> {
     }
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(10))?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
+    use_wal(&db)?;
     migrate(&mut db)?;
     Ok(db)
 }
@@ -185,7 +203,7 @@ mod tests {
     #[test]
     fn two_copies_starting_together_migrate_once() {
         let path = temp("race");
-        let threads: Vec<_> = (0..6)
+        let threads: Vec<_> = (0..12)
             .map(|_| {
                 let path = path.clone();
                 std::thread::spawn(move || open(&path).map(|db| version(&db)))
