@@ -4,6 +4,7 @@
 //! catches any number it makes up.
 
 use crate::api::mlx::{ChatMessage, chat_stream};
+use crate::api::net::Purpose;
 use crate::api::yahoo::{Candle, DailyBar, DailyHistory, is_weekend};
 use crate::tui::indicators::{Macd, latest_macd, latest_rsi};
 use chrono::{Datelike, Duration, NaiveDate};
@@ -860,9 +861,9 @@ fn unknown_numbers(reply: &str, facts: &str) -> Vec<String> {
 
 /// Has the local model put the facts into words. It gets one more try if it
 /// uses a number that is not in them.
-pub(crate) fn summarize(facts: &Facts) -> Result<Summary, String> {
+pub(crate) fn summarize(purpose: Purpose, facts: &Facts) -> Result<Summary, String> {
     summarize_with(&facts.context(), |messages| {
-        chat_stream(messages, SUMMARY_TOKENS, |_| {}).map_err(|err| err.to_string())
+        chat_stream(purpose, messages, SUMMARY_TOKENS, |_| {}).map_err(|err| err.to_string())
     })
 }
 
@@ -1212,7 +1213,7 @@ pub(crate) mod tests {
             match analyze(&ticker, &history, Some(&spy), Earnings::Unverified) {
                 Ok(facts) => {
                     println!("== {}\nnotes {:?}\n", facts.context(), facts.notes);
-                    println!("{:#?}\n", summarize(&facts));
+                    println!("{:#?}\n", summarize(Purpose::User, &facts));
                 }
                 Err(err) => println!("== {ticker}: {err}\n"),
             }

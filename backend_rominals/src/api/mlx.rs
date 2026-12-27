@@ -12,6 +12,7 @@
 //! - `openai`: any OpenAI-compatible server that is already running, such as
 //!   LM Studio.
 
+use super::net::{Purpose, SUPERSEDED};
 use crate::env::parse_env_bool;
 use serde_json::{Value, json};
 use std::error::Error;
@@ -46,8 +47,8 @@ const SUMMARY_MAX_TOKENS_FLOOR: u32 = 700;
 // ROMINALS_LLM_MAX_CONCURRENT can lower it further.
 const MAX_MLX_PARALLEL_WORKERS: usize = 4;
 const DEFAULT_MLX_SERVER_PORT: u16 = 8712;
-const MLX_SERVER_READY_RETRIES: u32 = 120;
-const MLX_SERVER_READY_POLL_MS: u64 = 500;
+const MLX_SERVER_READY_RETRIES: u32 = 600;
+const MLX_SERVER_READY_POLL_MS: u64 = 100;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 const SECTION_DEFS: [(&str, &str); 2] = [
@@ -113,6 +114,7 @@ struct MlxConfig {
     llama_instances: usize,
     /// Which server this config talks to, counted from 0.
     instance: usize,
+    purpose: Purpose,
     model: String,
     max_tokens: u32,
     temperature: f32,
@@ -184,34 +186,55 @@ static MLX_SERVER_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Caps generation requests in flight across all threads at
 /// ROMINALS_LLM_MAX_CONCURRENT.
-static ACTIVE_REQUESTS: Mutex<usize> = Mutex::new(0);
+static REQUESTS: Mutex<Requests> = Mutex::new(Requests {
+    active: 0,
+    waiting: 0,
+});
 static REQUEST_SLOT_FREED: Condvar = Condvar::new();
+
+struct Requests {
+    active: usize,
+    /// Those someone is looking at. Background requests let them go first.
+    waiting: usize,
+}
 
 struct RequestPermit;
 
 impl RequestPermit {
-    fn acquire(limit: usize) -> Self {
+    /// Waits for a turn. `None` when the answer is no longer wanted.
+    fn acquire(limit: usize, purpose: Purpose) -> Option<Self> {
+        /// How soon a waiting request notices that it is no longer wanted.
+        const LOOK_AGAIN: Duration = Duration::from_millis(100);
         let limit = limit.max(1);
-        let mut active = ACTIVE_REQUESTS
+        let background = purpose == Purpose::Background;
+        let mut requests = REQUESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active >= limit {
-            active = REQUEST_SLOT_FREED
-                .wait(active)
+        requests.waiting += usize::from(!background);
+        while purpose.is_wanted()
+            && (requests.active >= limit || (background && requests.waiting > 0))
+        {
+            (requests, _) = REQUEST_SLOT_FREED
+                .wait_timeout(requests, LOOK_AGAIN)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        *active += 1;
-        RequestPermit
+        requests.waiting -= usize::from(!background);
+        if !purpose.is_wanted() {
+            return None;
+        }
+        requests.active += 1;
+        Some(RequestPermit)
     }
 }
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
-        let mut active = ACTIVE_REQUESTS
+        let mut requests = REQUESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *active = active.saturating_sub(1);
-        REQUEST_SLOT_FREED.notify_one();
+        requests.active = requests.active.saturating_sub(1);
+        // All, as the one woken might have to let another go first.
+        REQUEST_SLOT_FREED.notify_all();
     }
 }
 
@@ -230,6 +253,7 @@ pub fn llm_backend_label() -> &'static str {
 /// Runs the macro and micro workers in parallel, then has whichever finished
 /// first condense both outputs into one summary.
 pub fn analyze_company_workers<FUpdate>(
+    purpose: Purpose,
     ticker: &str,
     comparison_ticker: Option<&str>,
     macro_context: Option<&str>,
@@ -240,6 +264,7 @@ where
     FUpdate: FnMut(AnalysisUpdate),
 {
     let mut config = mlx_config_from_env();
+    config.purpose = purpose;
 
     // Make sure the server is up before fanning out workers, so the first
     // request doesn't race the model load.
@@ -356,6 +381,7 @@ where
 /// Streams a reply to a multi-turn conversation. `on_chunk` also receives
 /// the trailing token/speed summary; the returned text has it removed.
 pub fn chat_stream<FChunk>(
+    purpose: Purpose,
     messages: &[ChatMessage],
     max_tokens: u32,
     on_chunk: FChunk,
@@ -365,6 +391,7 @@ where
 {
     let mut config = mlx_config_from_env();
     config.max_tokens = max_tokens;
+    config.purpose = purpose;
     let messages = Value::Array(
         messages
             .iter()
@@ -377,9 +404,14 @@ where
 }
 
 /// One non-streamed answer to a single prompt, with thinking off.
-pub fn complete_once(prompt: &str, max_tokens: u32) -> Result<String, Box<dyn Error>> {
+pub fn complete_once(
+    purpose: Purpose,
+    prompt: &str,
+    max_tokens: u32,
+) -> Result<String, Box<dyn Error>> {
     let mut config = mlx_config_from_env();
     config.max_tokens = max_tokens;
+    config.purpose = purpose;
     config.enable_thinking = false;
     // These calls judge news, so the same input should get the same answer.
     config.temperature = 0.0;
@@ -512,6 +544,7 @@ fn mlx_config_from_env() -> MlxConfig {
         llama_server_args,
         llama_instances,
         instance: 0,
+        purpose: Purpose::User,
         model,
         max_tokens,
         temperature,
@@ -1339,7 +1372,8 @@ where
     FChunk: FnMut(&str),
 {
     let base_url = ensure_server_started(config)?;
-    let _permit = RequestPermit::acquire(config.max_concurrent);
+    let _permit = RequestPermit::acquire(config.max_concurrent, config.purpose)
+        .ok_or_else(|| io::Error::other(SUPERSEDED))?;
 
     let request = ureq::post(&format!("{base_url}/v1/chat/completions"))
         .set("Content-Type", "application/json");
@@ -1381,6 +1415,10 @@ where
         let read_count = reader.read(&mut byte_buffer)?;
         if read_count == 0 {
             break;
+        }
+        // Closes the connection, which makes the server stop writing.
+        if !config.purpose.is_wanted() {
+            return Err(io::Error::other(SUPERSEDED).into());
         }
 
         pending_line.push_str(&String::from_utf8_lossy(&byte_buffer[..read_count]));
@@ -1819,6 +1857,7 @@ mod tests {
             llama_server_args: Vec::new(),
             llama_instances: 1,
             instance: 0,
+            purpose: Purpose::User,
             model: "test-model".to_string(),
             max_tokens: 10,
             temperature: 0.2,
@@ -1856,7 +1895,7 @@ mod tests {
         let handles: Vec<_> = (0..12)
             .map(|_| {
                 thread::spawn(|| {
-                    let _permit = RequestPermit::acquire(4);
+                    let _permit = RequestPermit::acquire(4, Purpose::User);
                     let now = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
                     PEAK.fetch_max(now, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(20));
@@ -1868,6 +1907,41 @@ mod tests {
             handle.join().unwrap();
         }
         assert!(PEAK.load(Ordering::SeqCst) <= 4);
+    }
+
+    #[test]
+    fn background_requests_let_the_ticker_on_screen_go_first() {
+        // Every slot is taken, so both have to wait.
+        let taken: Vec<_> = (0..4)
+            .map(|_| RequestPermit::acquire(4, Purpose::User).unwrap())
+            .collect();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let ask = |purpose: Purpose| {
+            let order = Arc::clone(&order);
+            thread::spawn(move || {
+                let _permit = RequestPermit::acquire(1, purpose).unwrap();
+                order.lock().unwrap().push(purpose);
+                thread::sleep(Duration::from_millis(20));
+            })
+        };
+        let alert = ask(Purpose::Background);
+        thread::sleep(Duration::from_millis(30));
+        let summary = ask(Purpose::User);
+        thread::sleep(Duration::from_millis(30));
+        drop(taken);
+        alert.join().unwrap();
+        summary.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), [Purpose::User, Purpose::Background]);
+    }
+
+    #[test]
+    fn requests_for_a_replaced_ticker_give_up() {
+        use crate::api::net::Load;
+        let old = Purpose::Load(Load::start(1));
+        assert!(RequestPermit::acquire(4, old).is_some());
+        let new = Purpose::Load(Load::start(2));
+        assert!(RequestPermit::acquire(4, old).is_none());
+        assert!(RequestPermit::acquire(4, new).is_some());
     }
 
     #[test]
@@ -1893,7 +1967,7 @@ mod tests {
         use crate::api::yahoo::{CandleRange, build_analysis_context, fetch_quote_snapshot};
         let ticker = std::env::var("ROMINALS_TEST_TICKERS").unwrap_or_else(|_| "GOOGL".into());
         let quote = fetch_quote_snapshot(&ticker, CandleRange::Day).unwrap();
-        let finnhub = fetch_finnhub_snapshot(&ticker).unwrap();
+        let finnhub = fetch_finnhub_snapshot(&ticker, Purpose::User, |_| {}).unwrap();
         let micro = build_analysis_context(&quote.meta) + "\n\n" + &finnhub.micro_context;
         println!("{}", build_analysis_context(&quote.meta));
         for run in 1..=4 {
@@ -1905,6 +1979,7 @@ mod tests {
             let summary = Mutex::new(String::new());
             let sections = Mutex::new(Vec::new());
             analyze_company_workers(
+                Purpose::User,
                 &ticker,
                 None,
                 Some(&finnhub.macro_context),

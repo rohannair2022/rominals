@@ -13,6 +13,7 @@
 use super::funds::Fund;
 use crate::alerts::significance::ai_company;
 use crate::api::mlx::{answer_field, answer_score, complete_once};
+use crate::api::net::{self, Purpose};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -327,6 +328,9 @@ pub fn enabled() -> bool {
 /// Stories for every market topic. Fails only when every search failed. Once
 /// Google refuses one, only saved results are used for the rest.
 pub fn fetch_topic_stories() -> Result<Vec<Story>, String> {
+    /// A ticker loaded while the searches run at startup waits for those.
+    static SEARCHING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = SEARCHING.lock();
     let refused = AtomicBool::new(false);
     let results = run_parallel(PARALLEL_SEARCHES, TOPICS.len(), |index| {
         let topic = &TOPICS[index];
@@ -552,10 +556,9 @@ fn download(query: &str) -> Result<String, Box<dyn Error>> {
             ("ceid", "US:en"),
         ],
     )?;
-    let response = reqwest::blocking::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()?
+    let response = net::http()
         .get(url)
+        .timeout(REQUEST_TIMEOUT)
         .send()
         .map_err(|err| err.without_url())?;
     if !response.status().is_success() {
@@ -747,6 +750,7 @@ pub fn select_candidates(
 /// a small model's scores swing with whatever else is on it. `on_pick` gets
 /// each story that makes it as soon as it is judged.
 pub fn screen(
+    purpose: Purpose,
     ticker: &str,
     company: Option<&str>,
     candidates: &[Story],
@@ -754,17 +758,21 @@ pub fn screen(
 ) -> Result<Vec<Story>, String> {
     let scored = run_parallel(PARALLEL_JUDGES, candidates.len(), |index| {
         let story = &candidates[index];
-        complete_once(&screen_prompt(ticker, company, story), SCREEN_MAX_TOKENS)
-            .map_err(|err| err.to_string())
-            .map(|answer| {
-                let scored = parse_score(&answer, story);
-                if let Some((score, story)) = &scored
-                    && is_major(*score, story)
-                {
-                    on_pick(story);
-                }
-                scored
-            })
+        complete_once(
+            purpose,
+            &screen_prompt(ticker, company, story),
+            SCREEN_MAX_TOKENS,
+        )
+        .map_err(|err| err.to_string())
+        .map(|answer| {
+            let scored = parse_score(&answer, story);
+            if let Some((score, story)) = &scored
+                && is_major(*score, story)
+            {
+                on_pick(story);
+            }
+            scored
+        })
     });
     let scored: Vec<Option<(u8, Story)>> = scored.into_iter().collect::<Result<_, _>>()?;
     let scored: Vec<(u8, Story)> = scored.into_iter().flatten().collect();
@@ -898,7 +906,11 @@ impl Watch {
     /// Searches for the company and the next few topics, and passes on new
     /// stories that could move the stock. Returns the new headlines for the
     /// Market News panel. After a failed check the same story can come again.
-    pub fn check(&mut self, on_pick: impl Fn(&Story) + Sync) -> Result<Vec<Story>, String> {
+    pub fn check(
+        &mut self,
+        purpose: Purpose,
+        on_pick: impl Fn(&Story) + Sync,
+    ) -> Result<Vec<Story>, String> {
         let company = self.company.as_deref();
         // A fund has several; one at a time keeps the number of searches down.
         let queries = company_queries(&self.ticker, company);
@@ -913,7 +925,7 @@ impl Watch {
 
         let now = Utc::now().timestamp();
         let new = self.unseen(&found, now);
-        screen(&self.ticker, company, &new, on_pick)?;
+        screen(purpose, &self.ticker, company, &new, on_pick)?;
         let mut headlines = latest_headlines(&found, now);
         headlines.retain(|story| !self.seen.contains(&story.headline));
         // Only now, so that a failed check looks at them again.
@@ -1238,7 +1250,7 @@ mod tests {
         stories.extend(fetch_topic_stories().unwrap());
         let candidates = select_candidates(&ticker, None, stories, Utc::now().timestamp());
         println!("== {ticker}: {} judged", candidates.len());
-        for story in screen(&ticker, None, &candidates, |_| {}).unwrap() {
+        for story in screen(Purpose::User, &ticker, None, &candidates, |_| {}).unwrap() {
             println!(
                 "{:?} [{}] {} ({})\n     {}",
                 story.impact, story.topic, story.headline, story.source, story.reason

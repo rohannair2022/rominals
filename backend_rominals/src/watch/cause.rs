@@ -7,6 +7,7 @@
 use crate::api::finnhub::FinnhubClient;
 use crate::api::google_news::{self, is_about, is_filler, run_parallel, same_headline, subject};
 use crate::api::mlx::{answer_field, answer_score, complete_once};
+use crate::api::net::Purpose;
 use crate::api::news::{NewsItem, is_blocked, parse_news};
 use crate::api::news_store::NewsStore;
 use chrono::{DateTime, Datelike, Duration, Utc, Weekday};
@@ -108,6 +109,7 @@ impl News {
         }
         // The error can contain the API key, so it is not passed on.
         let answer = FinnhubClient::from_env()
+            .map(|client| client.working_for(Purpose::Background))
             .and_then(|client| client.company_news(&key.0, &key.1, &key.2));
         match answer {
             Ok(answer) => {
@@ -156,8 +158,12 @@ fn candidates(shift: &Shift, stories: Vec<NewsItem>) -> Vec<(NewsItem, bool)> {
 pub(crate) fn find(shift: &Shift, stories: Vec<NewsItem>) -> Result<Option<Cause>, String> {
     let candidates = candidates(shift, stories);
     let answers = run_parallel(PARALLEL_JUDGES, candidates.len(), |index| {
-        complete_once(&prompt(shift, &candidates[index].0), MAX_TOKENS)
-            .map_err(|err| err.to_string())
+        complete_once(
+            Purpose::Background,
+            &prompt(shift, &candidates[index].0),
+            MAX_TOKENS,
+        )
+        .map_err(|err| err.to_string())
     });
     let answers: Vec<String> = answers.into_iter().collect::<Result<_, _>>()?;
     Ok(best(shift, &candidates, &answers))

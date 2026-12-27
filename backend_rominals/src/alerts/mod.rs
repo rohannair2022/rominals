@@ -12,6 +12,7 @@ use crate::api::feeds::{self, FeedConfig};
 use crate::api::finnhub::FinnhubClient;
 use crate::api::google_news::{is_filler, same_headline};
 use crate::api::mlx::{ensure_llm_ready, shutdown_mlx_server};
+use crate::api::net::Purpose;
 use crate::api::news::{NewsItem, fetch_company_news, fetch_market_news};
 use crate::api::news_store::{NewsStore, state_dir};
 use crate::api::openclaw::{OpenClawSender, SendOutcome};
@@ -254,7 +255,7 @@ pub fn run_alerts() -> Result<(), Box<dyn Error>> {
 
     let config = AlertsConfig::from_env();
     let sender = OpenClawSender::from_env()?;
-    let client = FinnhubClient::from_env()?;
+    let client = FinnhubClient::from_env()?.working_for(Purpose::Background);
     let logger = Logger {
         path: config.state_dir.join("alerts.log"),
         print: true,
@@ -354,7 +355,7 @@ pub fn run_in_background(on_status: impl Fn(Result<&str, String>) -> bool) {
     loop {
         let result = (|| -> Result<(), Box<dyn Error>> {
             let sender = OpenClawSender::from_env()?;
-            let client = FinnhubClient::from_env()?;
+            let client = FinnhubClient::from_env()?.working_for(Purpose::Background);
             sender.preflight()?;
             ensure_llm_ready(|_| {})?;
             log_start(&config, &sender, &logger);

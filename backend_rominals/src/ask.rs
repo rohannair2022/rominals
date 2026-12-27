@@ -4,6 +4,7 @@
 
 use crate::api::finnhub::FinnhubClient;
 use crate::api::mlx::{ChatMessage, chat_stream, ensure_llm_ready, shutdown_mlx_server};
+use crate::api::net::Purpose;
 use crate::api::news::fetch_company_news;
 use crate::api::yahoo::{
     CandleRange, build_analysis_context, fetch_daily_candles, fetch_quote_snapshot,
@@ -12,6 +13,7 @@ use crate::quant::Outlook;
 use crate::tui::controls::normalize_ticker;
 use std::error::Error;
 use std::io::{self, BufRead, Write};
+use std::thread;
 
 const ASK_MAX_TOKENS: u32 = 700;
 /// Question/answer pairs kept as conversation history.
@@ -26,17 +28,26 @@ struct Focus {
 const HELP: &str = "Commands: /ticker SYMBOL  focus a stock (or write $SYMBOL in a question)\n          /clear          forget the conversation\n          /quit           exit (Ctrl+C also works)";
 
 fn load_focus(ticker: &str) -> Result<Focus, Box<dyn Error>> {
-    let snapshot = fetch_quote_snapshot(ticker, CandleRange::Day)?;
-    let mut context = build_analysis_context(&snapshot.meta);
-    if let Ok(candles) = fetch_daily_candles(ticker)
+    let (snapshot, candles, news) = thread::scope(|scope| {
+        let candles = scope.spawn(|| fetch_daily_candles(ticker).ok());
+        let news = scope.spawn(|| {
+            let client = FinnhubClient::from_env().ok()?;
+            fetch_company_news(&client, ticker, 3).ok()
+        });
+        (
+            fetch_quote_snapshot(ticker, CandleRange::Day),
+            candles.join().ok().flatten(),
+            news.join().ok().flatten(),
+        )
+    });
+    let mut context = build_analysis_context(&snapshot?.meta);
+    if let Some(candles) = candles
         && let Some(outlook) = Outlook::new(&candles)
     {
         context = format!("{context}\n\n{}", outlook.context());
     }
     let mut headline_count = 0;
-    if let Ok(client) = FinnhubClient::from_env()
-        && let Ok(mut items) = fetch_company_news(&client, ticker, 3)
-    {
+    if let Some(mut items) = news {
         items.sort_by_key(|item| std::cmp::Reverse(item.datetime));
         let lines: Vec<String> = items
             .iter()
@@ -157,7 +168,7 @@ pub fn run_ask(initial_ticker: Option<String>) -> Result<(), Box<dyn Error>> {
         messages.push(ChatMessage::user(input));
 
         println!();
-        let result = chat_stream(&messages, ASK_MAX_TOKENS, |chunk| {
+        let result = chat_stream(Purpose::User, &messages, ASK_MAX_TOKENS, |chunk| {
             print!("{chunk}");
             let _ = io::stdout().flush();
         });

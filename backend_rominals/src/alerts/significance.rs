@@ -5,6 +5,7 @@
 //! `score_prompt`, the threshold, and the lists the tags are chosen from.
 
 use crate::api::mlx::{answer_field, answer_score, complete_once};
+use crate::api::net::Purpose;
 use crate::api::news::NewsItem;
 use std::error::Error;
 use std::io;
@@ -100,7 +101,7 @@ pub struct Tags {
 }
 
 pub fn rate(item: &NewsItem) -> Result<Rating, Box<dyn Error>> {
-    let answer = complete_once(&score_prompt(item), SCORE_MAX_TOKENS)?;
+    let answer = complete_once(Purpose::Background, &score_prompt(item), SCORE_MAX_TOKENS)?;
     parse_rating(&answer).ok_or_else(|| {
         io::Error::other(format!("could not read a score from the answer: {answer}")).into()
     })
@@ -108,7 +109,11 @@ pub fn rate(item: &NewsItem) -> Result<Rating, Box<dyn Error>> {
 
 pub fn tag(item: &NewsItem, watchlist: &[String]) -> Result<Tags, Box<dyn Error>> {
     let extra = extra_tickers(item, watchlist);
-    let answer = complete_once(&tags_prompt(item, &extra), TAGS_MAX_TOKENS)?;
+    let answer = complete_once(
+        Purpose::Background,
+        &tags_prompt(item, &extra),
+        TAGS_MAX_TOKENS,
+    )?;
     let mut tags = parse_tags(&answer, &extra);
     let mut companies = named_companies(&item.headline);
     for company in tags.companies {
@@ -417,7 +422,11 @@ mod tests {
                 Ok(rating) if rating.score >= DEFAULT_MIN_SCORE && !rating.commentary => {
                     let tags = tag(&items[index], &[]).unwrap();
                     if tags == Tags::default() {
-                        let answer = complete_once(&tags_prompt(&items[index], &[]), 100);
+                        let answer = complete_once(
+                            Purpose::Background,
+                            &tags_prompt(&items[index], &[]),
+                            100,
+                        );
                         println!("no tags, model said: {answer:?}");
                     }
                     Some(tags)

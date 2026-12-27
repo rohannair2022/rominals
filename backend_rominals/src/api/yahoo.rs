@@ -1,10 +1,17 @@
+use super::net::{self, Shared};
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use serde::Deserialize;
 use std::error::Error;
 use std::io;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 /// A daily candle younger than this may still be changing.
 const SESSION_OVER_SECONDS: i64 = 8 * 60 * 60;
+const USER_AGENT: &str = "Mozilla/5.0 (rust-yfinance/0.1)";
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Finished days don't change, so this only has to notice a new one.
+const HISTORY_KEPT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Deserialize)]
 struct ChartResponse {
@@ -331,8 +338,14 @@ pub fn fetch_daily_candles(ticker: &str) -> Result<Vec<Candle>, Box<dyn Error>> 
 }
 
 /// The same five years, with dates and volumes. Prices are adjusted for
-/// splits, not for dividends.
+/// splits, not for dividends. Kept for some minutes: the watchlist, a loaded
+/// ticker and every comparison with the market use the same ones.
 pub fn fetch_daily_history(ticker: &str) -> Result<DailyHistory, Box<dyn Error>> {
+    static HISTORIES: LazyLock<Shared<DailyHistory>> = LazyLock::new(|| Shared::new(HISTORY_KEPT));
+    HISTORIES.get(ticker, || download_daily_history(ticker))
+}
+
+fn download_daily_history(ticker: &str) -> Result<DailyHistory, Box<dyn Error>> {
     let result = first_result(fetch_response(ticker, "5y", "1d")?, ticker)?;
     daily_history(&result, Utc::now().timestamp())
         .ok_or_else(|| io::Error::other(format!("Yahoo sent bad dates for {ticker}")).into())
@@ -378,12 +391,10 @@ fn fetch_response(
 ) -> Result<ChartResponse, Box<dyn Error>> {
     let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{ticker}");
 
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("Mozilla/5.0 (rust-yfinance/0.1)")
-        .build()?;
-
-    let resp = client
+    let resp = net::http()
         .get(&url)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .timeout(TIMEOUT)
         .query(&[("range", range), ("interval", interval)])
         .send()?;
 

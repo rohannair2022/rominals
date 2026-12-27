@@ -3,6 +3,7 @@
 //! no storing of its data, so answers are only kept while they are on screen.
 //! The calls themselves are counted in `news.db`, across restarts and copies.
 
+use super::net;
 use super::news_store::state_dir;
 use crate::env::env_value;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -109,11 +110,9 @@ fn get(path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
         return Err("today's API Ninjas calls are used up".to_string());
     }
     let failed = |err: reqwest::Error| format!("API Ninjas request failed: {err}");
-    let response = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(failed)?
+    let response = net::http()
         .get(format!("{BASE_URL}/{path}"))
+        .timeout(Duration::from_secs(12))
         .query(query)
         .header("X-Api-Key", key)
         .send()

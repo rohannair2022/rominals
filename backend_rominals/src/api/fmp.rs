@@ -3,6 +3,7 @@
 //! saved in `news.db` and every call is counted there, across restarts and
 //! copies of Rominals.
 
+use super::net::{self, Shared};
 use super::news_store::state_dir;
 use crate::env::env_value;
 use crate::forecast::Target;
@@ -10,6 +11,8 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc, Wee
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
+use std::thread;
 use std::time::Duration;
 
 const BASE_URL: &str = "https://financialmodelingprep.com/stable";
@@ -50,6 +53,9 @@ struct FmpStore {
 
 impl FmpStore {
     fn open(path: &Path) -> rusqlite::Result<Self> {
+        /// Switching a new file to WAL fails when two threads do it at once.
+        static OPENING: Mutex<()> = Mutex::new(());
+        let _one_at_a_time = OPENING.lock();
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(10))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
@@ -204,11 +210,9 @@ pub fn fetch_uncached(path: &str) -> Result<Vec<Value>, String> {
 /// The key goes in a header, so that it can't end up in an error message.
 fn request(path: &str, key: &str) -> Result<String, (u16, String)> {
     let failed = |err: reqwest::Error| (0, format!("FMP request failed: {err}"));
-    let response = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(failed)?
+    let response = net::http()
         .get(format!("{BASE_URL}/{path}"))
+        .timeout(Duration::from_secs(10))
         .header("apikey", key)
         .send()
         .map_err(failed)?;
@@ -262,18 +266,35 @@ pub fn target_text(target: &Target) -> String {
 /// model. About a dozen calls a day at most, whatever number of stocks is
 /// loaded.
 pub fn market_backdrop() -> Result<String, String> {
-    let treasury = rows("treasury-rates", 6 * HOUR)
-        .and_then(|rows| treasury_text(&rows).ok_or_else(|| "no yields".to_string()));
-    let economy = [
-        ("Consumer prices (CPI index)", "CPI", ""),
-        ("Fed funds rate", "federalFunds", "%"),
-        ("Unemployment", "unemploymentRate", "%"),
-    ]
-    .map(|(label, name, unit)| {
+    static BACKDROP: LazyLock<Shared<String>> =
+        LazyLock::new(|| Shared::new(Duration::from_secs(5 * 60)));
+    BACKDROP.get("", ask_market_backdrop)
+}
+
+fn ask_market_backdrop() -> Result<String, String> {
+    let indicator = |(label, name, unit): (&str, &str, &str)| {
         rows(&format!("economic-indicators?name={name}"), DAY)
             .map(|rows| indicator_text(label, unit, &rows).unwrap_or(format!("{label}: no data")))
+    };
+    let (treasury, economy, sectors) = thread::scope(|scope| {
+        let economy = [
+            ("Consumer prices (CPI index)", "CPI", ""),
+            ("Fed funds rate", "federalFunds", "%"),
+            ("Unemployment", "unemploymentRate", "%"),
+        ]
+        .map(|series| scope.spawn(move || indicator(series)));
+        let sectors = scope.spawn(|| sector_rows(Utc::now()));
+        let treasury = rows("treasury-rates", 6 * HOUR)
+            .and_then(|rows| treasury_text(&rows).ok_or_else(|| "no yields".to_string()));
+        let panicked = |_| Err("the FMP fetch panicked".to_string());
+        (
+            treasury,
+            economy.map(|call| call.join().unwrap_or_else(panicked)),
+            sectors
+                .join()
+                .unwrap_or_else(|_| Err("the FMP fetch panicked".to_string())),
+        )
     });
-    let sectors = sector_rows(Utc::now());
 
     if let (Err(error), Err(_), true) = (&treasury, &sectors, economy.iter().all(Result::is_err)) {
         return Err(error.clone());

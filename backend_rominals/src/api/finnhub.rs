@@ -1,5 +1,7 @@
 use super::fmp;
-use super::news::without_blocked;
+use super::google_news::run_parallel;
+use super::net::{self, FINNHUB_CALLS, Purpose, SUPERSEDED, Shared};
+use super::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE, without_blocked};
 use super::ninjas;
 use crate::env::parse_env_bool;
 use crate::forecast::{Prospects, Ratings};
@@ -8,7 +10,9 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::error::Error;
 use std::io::{self, Read};
+use std::sync::{LazyLock, Mutex};
 use std::thread;
+use std::time::Duration;
 
 const DEFAULT_FINNHUB_BASE_URL: &str = "https://finnhub.io/api/v1";
 const FINNHUB_LOOKBACK_DAYS: i64 = 365;
@@ -20,7 +24,7 @@ const DEFAULT_LINK_CONTEXT_MAX_TOTAL_CHARS_PER_SCOPE: usize = 1_400;
 const DEFAULT_LINK_CONTEXT_MAX_FETCH_BYTES: usize = 90_000;
 pub const OUTLOOK_TITLE: &str = "Outlook";
 pub const BACKDROP_TITLE: &str = "Rates & Sectors";
-/// In the order `fetch_finnhub_snapshot` fetches them.
+/// In the order the panels and the model get them.
 const DATASET_TITLES: [&str; 18] = [
     "Stock Profile",
     "Market News (General)",
@@ -43,6 +47,9 @@ const DATASET_TITLES: [&str; 18] = [
 ];
 /// How far ahead to look for earnings reports: the forecast needs the next four.
 const EARNINGS_AHEAD_DAYS: i64 = 366;
+const TIMEOUT: Duration = Duration::from_secs(15);
+/// Articles are an extra for the model, so a slow site is left out.
+const LINK_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug)]
 pub struct FinnhubDatasetSnapshot {
@@ -51,15 +58,23 @@ pub struct FinnhubDatasetSnapshot {
     pub is_error: bool,
 }
 
+/// What a ticker load passes on while the rest is still under way.
+pub enum FinnhubUpdate {
+    Dataset(FinnhubDatasetSnapshot),
+    /// For the forecast and the technical analysis. Sent once, also when
+    /// Finnhub has neither.
+    Outlook {
+        prospects: Option<Prospects>,
+        /// The next earnings report, if one is listed.
+        next_earnings: Option<NaiveDate>,
+    },
+}
+
+/// What is left once every dataset has been passed on.
 #[derive(Clone, Debug)]
 pub struct FinnhubSnapshot {
     pub macro_context: String,
     pub micro_context: String,
-    pub datasets: Vec<FinnhubDatasetSnapshot>,
-    /// `None` when Finnhub could not be asked.
-    pub prospects: Option<Prospects>,
-    /// The next earnings report, if one is listed.
-    pub next_earnings: Option<NaiveDate>,
     /// FMP calls left today, with an FMP key.
     pub fmp_calls_left: Option<u32>,
     /// API Ninjas calls left today, with a key.
@@ -79,7 +94,7 @@ struct LinkContextConfig {
 pub struct FinnhubClient {
     api_key: String,
     base_url: String,
-    http: reqwest::blocking::Client,
+    purpose: Purpose,
 }
 
 impl FinnhubClient {
@@ -105,23 +120,32 @@ impl FinnhubClient {
     ) -> Result<Self, Box<dyn Error>> {
         let api_key = non_empty_param("api_key", &api_key.into())?;
         let base_url = non_empty_param("base_url", &base_url.into())?;
-        let http = reqwest::blocking::Client::builder().build()?;
 
         Ok(Self {
             api_key,
             base_url,
-            http,
+            purpose: Purpose::User,
         })
+    }
+
+    pub fn working_for(self, purpose: Purpose) -> Self {
+        Self { purpose, ..self }
     }
 
     pub fn stock_profile(&self, symbol: &str) -> Result<Value, Box<dyn Error>> {
         self.get_json("stock/profile2", symbol_only_params(symbol)?)
     }
 
-    pub fn news(&self, category: &str) -> Result<Value, Box<dyn Error>> {
-        let category = non_empty_param("category", category)?;
-        self.get_json("news", vec![("category", category)])
-            .map(without_blocked)
+    /// The same for every ticker, so one answer serves all who ask within a
+    /// minute.
+    pub fn general_news(&self) -> Result<Value, Box<dyn Error>> {
+        /// Shorter than the time between two checks for new stories.
+        static NEWS: LazyLock<Shared<Value>> =
+            LazyLock::new(|| Shared::new(Duration::from_secs(45)));
+        NEWS.get("", || {
+            self.get_json("news", vec![("category", "general".to_string())])
+                .map(without_blocked)
+        })
     }
 
     pub fn company_news(
@@ -235,28 +259,43 @@ impl FinnhubClient {
         let today = Utc::now().date_naive();
         let ahead = today + ChronoDuration::days(EARNINGS_AHEAD_DAYS);
         let symbol_param = || ("symbol", symbol.to_string());
-        let earnings = self.get_json(
-            "calendar/earnings",
-            vec![
-                symbol_param(),
-                ("from", today.to_string()),
-                ("to", ahead.to_string()),
-            ],
-        );
-        let ratings = self.get_json("stock/recommendation", vec![symbol_param()]);
-        let metrics = self.get_json(
-            "stock/metric",
-            vec![symbol_param(), ("metric", "all".to_string())],
-        );
-        if let (Err(error), Err(_), Err(_)) = (&earnings, &ratings, &metrics) {
-            return Err(error.to_string());
-        }
-        let target = if fmp::enabled() {
-            fmp::price_target(symbol)
-        } else {
-            Err("needs an FMP key".to_string())
+        let get = |endpoint: &str, params| {
+            self.get_json(endpoint, params)
+                .map_err(|error| error.to_string())
         };
-        let known = |data: &Result<Value, _>| data.as_ref().ok().cloned().unwrap_or_default();
+        let panicked = || "the fetch panicked".to_string();
+        let (earnings, ratings, metrics, target) = thread::scope(|scope| {
+            let ratings = scope.spawn(|| get("stock/recommendation", vec![symbol_param()]));
+            let metrics = scope.spawn(|| {
+                let all = ("metric", "all".to_string());
+                get("stock/metric", vec![symbol_param(), all])
+            });
+            let target = scope.spawn(|| {
+                if fmp::enabled() {
+                    fmp::price_target(symbol)
+                } else {
+                    Err("needs an FMP key".to_string())
+                }
+            });
+            let earnings = get(
+                "calendar/earnings",
+                vec![
+                    symbol_param(),
+                    ("from", today.to_string()),
+                    ("to", ahead.to_string()),
+                ],
+            );
+            (
+                earnings,
+                ratings.join().unwrap_or_else(|_| Err(panicked())),
+                metrics.join().unwrap_or_else(|_| Err(panicked())),
+                target.join().unwrap_or_else(|_| Err(panicked())),
+            )
+        });
+        if let (Err(error), Err(_), Err(_)) = (&earnings, &ratings, &metrics) {
+            return Err(error.clone());
+        }
+        let known = |data: &Result<Value, String>| data.as_ref().ok().cloned().unwrap_or_default();
         let prospects = Prospects::new(
             target.clone(),
             ratings.as_ref().ok().and_then(rating_counts),
@@ -270,7 +309,7 @@ impl FinnhubClient {
             .and_then(|data| next_earnings(data, today))
             .map(|(date, _)| date);
         let section =
-            |title: &str, data: Result<Value, _>, text: &dyn Fn(&Value) -> Option<String>| {
+            |title: &str, data: Result<Value, String>, text: &dyn Fn(&Value) -> Option<String>| {
                 let text = match data {
                     Ok(data) => text(&data).unwrap_or_else(|| "none listed".to_string()),
                     Err(_) => "unavailable right now".to_string(),
@@ -302,11 +341,28 @@ impl FinnhubClient {
         query_params.push(("token", self.api_key.clone()));
         let url = self.build_url(&endpoint, &query_params)?;
 
-        let resp = self.http.get(url).send().map_err(|e| {
-            io::Error::other(format!(
-                "Finnhub request failed for endpoint {endpoint}: {e}"
-            ))
-        })?;
+        let send = || {
+            if !FINNHUB_CALLS.wait(self.purpose) {
+                return Err(io::Error::other(SUPERSEDED));
+            }
+            net::http()
+                .get(url.clone())
+                .timeout(TIMEOUT)
+                .send()
+                // The address has the API key in it.
+                .map_err(|e| {
+                    io::Error::other(format!(
+                        "Finnhub request failed for endpoint {endpoint}: {}",
+                        e.without_url()
+                    ))
+                })
+        };
+        let mut resp = send()?;
+        if resp.status().as_u16() == 429 {
+            // Calls from before a restart, or by another copy, count too.
+            FINNHUB_CALLS.pause(until_reset(&resp));
+            resp = send()?;
+        }
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -321,7 +377,8 @@ impl FinnhubClient {
 
         resp.json().map_err(|e| {
             io::Error::other(format!(
-                "Failed to parse JSON from Finnhub endpoint {endpoint}: {e}"
+                "Failed to parse JSON from Finnhub endpoint {endpoint}: {}",
+                e.without_url()
             ))
             .into()
         })
@@ -351,104 +408,139 @@ pub fn finnhub_dataset_titles() -> Vec<String> {
     DATASET_TITLES.map(str::to_string).to_vec()
 }
 
-pub fn fetch_finnhub_snapshot(symbol: &str) -> Result<FinnhubSnapshot, Box<dyn Error>> {
+/// Fetches everything about a stock side by side. Each dataset goes to
+/// `on_update` as soon as it is there; the result is for the model.
+pub fn fetch_finnhub_snapshot(
+    symbol: &str,
+    purpose: Purpose,
+    on_update: impl Fn(FinnhubUpdate) + Sync,
+) -> Result<FinnhubSnapshot, Box<dyn Error>> {
     let symbol = non_empty_param("symbol", symbol)?;
-    let client = FinnhubClient::from_env()?;
-    let (from, to) = default_date_window();
-    let mut datasets = Vec::with_capacity(DATASET_TITLES.len());
-
-    // On threads of their own, as they ask other sites.
-    let backdrop = fmp::enabled().then(|| thread::spawn(fmp::market_backdrop));
-    let ticker = symbol.clone();
-    let ninjas_panels = thread::spawn(move || ninjas::stock_panels(&ticker));
-
-    push_dataset(&mut datasets, "Stock Profile", || {
-        client.stock_profile(&symbol)
-    });
-    push_dataset(&mut datasets, "Market News (General)", || {
-        client.news("general")
-    });
-    push_dataset(&mut datasets, "Company News", || {
-        client.company_news(&symbol, &from, &to)
-    });
-    let surprises = client.earnings_surprises(&symbol);
-    let past = surprises.as_ref().ok().cloned().unwrap_or_default();
-    let (outlook, prospects, next_earnings) = match client.outlook(&symbol, &past) {
-        Ok((text, prospects, report)) => (Ok(text), Some(prospects), report),
-        Err(error) => (Err(error), None, None),
-    };
-    push_text(&mut datasets, OUTLOOK_TITLE, outlook);
-    push_text(
-        &mut datasets,
-        BACKDROP_TITLE,
-        match backdrop {
-            Some(handle) => handle
-                .join()
-                .unwrap_or_else(|_| Err("the FMP fetch panicked".to_string())),
-            None => Err("set ROMINALS_FMP_API_KEY to see these".to_string()),
-        },
-    );
-    push_dataset(&mut datasets, "Peers", || client.peers(&symbol));
-    push_dataset(&mut datasets, "Insider Transactions", || {
-        client.insider_transactions(&symbol, &from, &to)
-    });
-    push_dataset(&mut datasets, "Insider Sentiment", || {
-        client.insider_sentiments(&symbol, &from, &to)
-    });
-    push_dataset(&mut datasets, "Financials Reported", || {
-        client.financials_reported(&symbol, &from, &to)
-    });
-    push_dataset(&mut datasets, "SEC Filings", || {
-        client.sec_filings(&symbol, &from, &to)
-    });
-    push_dataset(&mut datasets, "Earnings Surprises", || surprises);
-    push_dataset(&mut datasets, "USPTO Patents", || {
-        client.uspto_patents(&symbol, &from, &to)
-    });
-    push_dataset(&mut datasets, "Stock Lobbying", || {
-        client.stock_lobbying(&symbol, &from, &to)
-    });
-    push_dataset(&mut datasets, "USA Spending", || {
-        client.stock_usa_spending(&symbol, &from, &to)
-    });
-    let panels = ninjas_panels
-        .join()
-        .unwrap_or_else(|_| [(); 4].map(|()| Err("the API Ninjas fetch panicked".to_string())));
-    for (title, text) in ninjas::STOCK_TITLES.into_iter().zip(panels) {
-        push_text(&mut datasets, title, text);
-    }
-
-    let mut macro_context =
-        build_scoped_finnhub_context(&symbol, &from, &to, &datasets, "Macro", is_macro_dataset);
-    let mut micro_context =
-        build_scoped_finnhub_context(&symbol, &from, &to, &datasets, "Micro", is_micro_dataset);
-
-    let link_config = link_context_config_from_env();
-    if link_config.enabled {
-        let macro_link_context =
-            build_scoped_link_context(&datasets, "Macro", is_macro_dataset, &link_config);
-        if !macro_link_context.is_empty() {
-            macro_context.push_str("\n\n");
-            macro_context.push_str(&macro_link_context);
-        }
-
-        let micro_link_context =
-            build_scoped_link_context(&datasets, "Micro", is_micro_dataset, &link_config);
-        if !micro_link_context.is_empty() {
-            micro_context.push_str("\n\n");
-            micro_context.push_str(&micro_link_context);
-        }
-    }
-
+    let client = FinnhubClient::from_env()?.working_for(purpose);
+    let (macro_context, micro_context) = fetch_contexts(&client, &symbol, on_update);
     Ok(FinnhubSnapshot {
         macro_context,
         micro_context,
-        datasets,
-        prospects,
-        next_earnings,
         fmp_calls_left: fmp::calls_left(),
         ninjas_calls_left: ninjas::calls_left(),
     })
+}
+
+/// The macro and micro context.
+fn fetch_contexts(
+    client: &FinnhubClient,
+    symbol: &str,
+    on_update: impl Fn(FinnhubUpdate) + Sync,
+) -> (String, String) {
+    type Fetch = fn(&FinnhubClient, &str, &str, &str) -> Result<Value, Box<dyn Error>>;
+    const ONE_CALL_EACH: [(&str, Fetch); 8] = [
+        ("Peers", |client, symbol, _, _| client.peers(symbol)),
+        ("Insider Transactions", FinnhubClient::insider_transactions),
+        ("Insider Sentiment", FinnhubClient::insider_sentiments),
+        ("Financials Reported", FinnhubClient::financials_reported),
+        ("SEC Filings", FinnhubClient::sec_filings),
+        ("USPTO Patents", FinnhubClient::uspto_patents),
+        ("Stock Lobbying", FinnhubClient::stock_lobbying),
+        ("USA Spending", FinnhubClient::stock_usa_spending),
+    ];
+    let (from, to) = &default_date_window();
+    let links = &link_context_config_from_env();
+    let finished = Mutex::new(Vec::with_capacity(DATASET_TITLES.len()));
+    let publish = &|dataset: FinnhubDatasetSnapshot| {
+        on_update(FinnhubUpdate::Dataset(dataset.clone()));
+        finished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(dataset);
+    };
+    let on_update = &on_update;
+
+    let (macro_links, micro_links) = thread::scope(|scope| {
+        for (title, fetch) in ONE_CALL_EACH {
+            scope.spawn(move || publish(json_dataset(title, fetch(client, symbol, from, to))));
+        }
+        scope.spawn(move || {
+            let backdrop = if fmp::enabled() {
+                fmp::market_backdrop()
+            } else {
+                Err("set ROMINALS_FMP_API_KEY to see these".to_string())
+            };
+            publish(text_dataset(BACKDROP_TITLE, backdrop));
+        });
+        scope.spawn(move || {
+            for (title, text) in ninjas::STOCK_TITLES
+                .into_iter()
+                .zip(ninjas::stock_panels(symbol))
+            {
+                publish(text_dataset(title, text));
+            }
+        });
+        scope.spawn(move || {
+            let surprises = client.earnings_surprises(symbol);
+            let past = surprises.as_ref().ok().cloned().unwrap_or_default();
+            publish(json_dataset("Earnings Surprises", surprises));
+            let (text, prospects, next_earnings) = match client.outlook(symbol, &past) {
+                Ok((text, prospects, report)) => (Ok(text), Some(prospects), report),
+                Err(error) => (Err(error), None, None),
+            };
+            on_update(FinnhubUpdate::Outlook {
+                prospects,
+                next_earnings,
+            });
+            publish(text_dataset(OUTLOOK_TITLE, text));
+        });
+
+        // The articles are read as soon as the news that links to them is in.
+        let macro_links = scope.spawn(move || {
+            let news = json_dataset(MARKET_NEWS_TITLE, client.general_news());
+            publish(news.clone());
+            link_context(client.purpose, &[news], "Macro", links)
+        });
+        let micro_links = scope.spawn(move || {
+            let profile = scope.spawn(move || {
+                let profile = json_dataset("Stock Profile", client.stock_profile(symbol));
+                publish(profile.clone());
+                profile
+            });
+            let news = json_dataset(COMPANY_NEWS_TITLE, client.company_news(symbol, from, to));
+            publish(news.clone());
+            let sources: Vec<_> = profile.join().into_iter().chain([news]).collect();
+            link_context(client.purpose, &sources, "Micro", links)
+        });
+        (
+            macro_links.join().unwrap_or_default(),
+            micro_links.join().unwrap_or_default(),
+        )
+    });
+
+    let mut datasets = finished
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    datasets.sort_by_key(|dataset| {
+        DATASET_TITLES
+            .iter()
+            .position(|title| *title == dataset.title)
+    });
+    let context = |scope_label, include: fn(&str) -> bool, links: String| {
+        let context =
+            build_scoped_finnhub_context(symbol, from, to, &datasets, scope_label, include);
+        format!("{context}\n\n{links}").trim_end().to_string()
+    };
+    (
+        context("Macro", is_macro_dataset, macro_links),
+        context("Micro", is_micro_dataset, micro_links),
+    )
+}
+
+/// How long Finnhub wants no more calls, from a refusal.
+fn until_reset(response: &reqwest::blocking::Response) -> Duration {
+    const UNKNOWN: u64 = 15;
+    let reset = response
+        .headers()
+        .get("x-ratelimit-reset")
+        .and_then(|value| value.to_str().ok()?.parse::<i64>().ok())
+        .and_then(|reset| u64::try_from(reset - Utc::now().timestamp()).ok());
+    Duration::from_secs(reset.unwrap_or(UNKNOWN).clamp(1, 60))
 }
 
 fn default_date_window() -> (String, String) {
@@ -460,40 +552,20 @@ fn default_date_window() -> (String, String) {
     )
 }
 
-fn push_dataset<F>(datasets: &mut Vec<FinnhubDatasetSnapshot>, title: &str, fetch: F)
-where
-    F: FnOnce() -> Result<Value, Box<dyn Error>>,
-{
-    match fetch() {
-        Ok(value) => {
-            let content =
-                serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
-            datasets.push(FinnhubDatasetSnapshot {
-                title: title.to_string(),
-                content,
-                is_error: false,
-            });
-        }
-        Err(err) => {
-            datasets.push(FinnhubDatasetSnapshot {
-                title: title.to_string(),
-                content: format!("Error: {err}"),
-                is_error: true,
-            });
-        }
-    }
+fn json_dataset(title: &str, data: Result<Value, Box<dyn Error>>) -> FinnhubDatasetSnapshot {
+    let text = data
+        .map(|value| serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()))
+        .map_err(|error| error.to_string());
+    text_dataset(title, text)
 }
 
-fn push_text(
-    datasets: &mut Vec<FinnhubDatasetSnapshot>,
-    title: &str,
-    text: Result<String, String>,
-) {
-    datasets.push(FinnhubDatasetSnapshot {
+fn text_dataset(title: &str, text: Result<String, String>) -> FinnhubDatasetSnapshot {
+    let is_error = text.is_err();
+    FinnhubDatasetSnapshot {
         title: title.to_string(),
-        is_error: text.is_err(),
         content: text.unwrap_or_else(|error| format!("Error: {error}")),
-    });
+        is_error,
+    }
 }
 
 fn next_earnings(data: &Value, today: NaiveDate) -> Option<(NaiveDate, &Value)> {
@@ -676,27 +748,27 @@ fn link_context_config_from_env() -> LinkContextConfig {
     }
 }
 
-fn build_scoped_link_context<F>(
+/// Reads the articles that the datasets link to, all at once.
+fn link_context(
+    purpose: Purpose,
     datasets: &[FinnhubDatasetSnapshot],
     scope_label: &str,
-    include_dataset: F,
     config: &LinkContextConfig,
-) -> String
-where
-    F: Fn(&str) -> bool,
-{
-    let candidate_urls = extract_scoped_urls(datasets, include_dataset, config);
-    if candidate_urls.is_empty() {
+) -> String {
+    if !config.enabled || !purpose.is_wanted() {
         return String::new();
     }
-
-    let http = match reqwest::blocking::Client::builder().build() {
-        Ok(client) => client,
-        Err(_) => return String::new(),
-    };
-
-    build_link_context_from_urls(scope_label, &candidate_urls, config, |url| {
-        fetch_url_snippet(&http, url, config)
+    let mut urls = extract_scoped_urls(datasets, |_| true, config);
+    urls.truncate(config.max_urls_per_scope);
+    let mut snippets = run_parallel(urls.len(), urls.len(), |index| {
+        fetch_url_snippet(&urls[index], config)
+    })
+    .into_iter();
+    // Takes them in the order of the addresses.
+    build_link_context_from_urls(scope_label, &urls, config, |_| {
+        snippets
+            .next()
+            .unwrap_or_else(|| Err(io::Error::other("not fetched")))
     })
 }
 
@@ -800,8 +872,11 @@ fn collect_urls_from_value(value: &Value, urls: &mut Vec<String>) {
             }
         }
         Value::Object(map) => {
-            for item in map.values() {
-                collect_urls_from_value(item, urls);
+            for (name, item) in map {
+                // Pictures say nothing to the model.
+                if !matches!(name.as_str(), "image" | "logo") {
+                    collect_urls_from_value(item, urls);
+                }
             }
         }
         Value::String(text) => {
@@ -828,14 +903,14 @@ fn extract_http_urls_from_text(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn fetch_url_snippet(
-    http: &reqwest::blocking::Client,
-    url: &str,
-    config: &LinkContextConfig,
-) -> Result<String, io::Error> {
-    let response = http.get(url).send().map_err(|err| {
-        io::Error::other(format!("failed to fetch link context from {url}: {err}"))
-    })?;
+fn fetch_url_snippet(url: &str, config: &LinkContextConfig) -> Result<String, io::Error> {
+    let response = net::http()
+        .get(url)
+        .timeout(LINK_TIMEOUT)
+        .send()
+        .map_err(|err| {
+            io::Error::other(format!("failed to fetch link context from {url}: {err}"))
+        })?;
     if !response.status().is_success() {
         return Err(io::Error::other(format!(
             "non-success HTTP {} while fetching {url}",
@@ -966,6 +1041,53 @@ mod tests {
         assert!(url_text.starts_with("https://finnhub.io/api/v1/stock/profile2?"));
         assert!(url_text.contains("symbol=AAPL"));
         assert!(url_text.contains("token=demo-key"));
+    }
+
+    /// Answers one request after another with these, and closes.
+    fn serve(answers: Vec<String>) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn a_refused_call_waits_and_is_made_again() {
+        let answer = |status: &str, headers: &str, body: &str| {
+            let length = body.len();
+            format!(
+                "HTTP/1.1 {status}\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+        };
+        let reset = format!("X-Ratelimit-Reset: {}\r\n", Utc::now().timestamp() + 1);
+        let address = serve(vec![
+            answer("429 Too Many Requests", &reset, "{}"),
+            answer("200 OK", "", "[\"AMD\"]"),
+            answer("200 OK", "", "not json"),
+        ]);
+        let client = FinnhubClient::with_base_url("secret-key", address).unwrap();
+        assert_eq!(client.peers("NVDA").unwrap(), json!(["AMD"]));
+        // Errors are shown and go to the model, so the key must not be in them.
+        let error = client.peers("NVDA").unwrap_err().to_string();
+        assert!(error.contains("Failed to parse") && !error.contains("secret-key"));
+        let error = client.peers("NVDA").unwrap_err().to_string();
+        assert!(error.contains("request failed") && !error.contains("secret-key"));
+    }
+
+    #[test]
+    fn article_links_leave_out_pictures() {
+        let news = r#"[{"image": "https://a.com/photo.jpg", "url": "https://a.com/story"}]"#;
+        assert_eq!(
+            extract_urls_from_json_content(news),
+            ["https://a.com/story"]
+        );
     }
 
     #[test]

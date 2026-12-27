@@ -1,7 +1,7 @@
 use super::candles;
 use super::indicators::{self, EntrySetup, Overlay};
 use crate::analysts::{Rating, Update};
-use crate::api::finnhub::{FinnhubSnapshot, finnhub_dataset_titles};
+use crate::api::finnhub::{FinnhubDatasetSnapshot, finnhub_dataset_titles};
 use crate::api::google_news::{Story, key_words, same_story};
 use crate::api::mlx::worker_section_titles;
 use crate::api::news::{MARKET_NEWS_TITLE, NewsItem};
@@ -670,21 +670,29 @@ impl App {
         self.new_movers = 0;
     }
 
-    pub(crate) fn apply_finnhub_snapshot(&mut self, snapshot: FinnhubSnapshot) {
-        self.reset_finnhub_datasets();
-        self.fmp_calls_left = snapshot.fmp_calls_left;
-        self.ninjas_calls_left = snapshot.ninjas_calls_left;
-        for (slot, data) in self
+    /// Fills one panel. Market News may already have stories from other
+    /// sources, which are kept.
+    pub(crate) fn apply_dataset(&mut self, data: FinnhubDatasetSnapshot) {
+        let Some(slot) = self
             .finnhub_datasets
             .iter_mut()
             .skip(1)
-            .zip(snapshot.datasets)
-        {
-            slot.title = data.title;
-            slot.content = Some(data.content);
-            slot.is_error = data.is_error;
+            .find(|slot| slot.title == data.title)
+        else {
+            return;
+        };
+        let earlier: Vec<Value> = slot
+            .content
+            .as_deref()
+            .filter(|_| data.title == MARKET_NEWS_TITLE && !slot.is_error)
+            .and_then(|content| serde_json::from_str(content).ok())
+            .unwrap_or_default();
+        if data.is_error && !earlier.is_empty() {
+            return;
         }
-        self.add_news(MARKET_NEWS_TITLE, self.feed_rows.clone(), false);
+        slot.content = Some(data.content);
+        slot.is_error = data.is_error;
+        self.add_news(MARKET_NEWS_TITLE, earlier, false);
     }
 
     pub(crate) fn set_active_finnhub_dataset_index(&mut self, index: usize) {
@@ -770,6 +778,41 @@ mod tests {
         );
         assert_eq!(headlines(&app).len(), 3);
         assert_eq!(headlines(&app)[0], "Same number, other source");
+    }
+
+    #[test]
+    fn panels_fill_in_any_order_and_keep_what_is_there() {
+        let mut app = App::default();
+        let data = |title: &str, content: &str, is_error| FinnhubDatasetSnapshot {
+            title: title.to_string(),
+            content: content.to_string(),
+            is_error,
+        };
+        let slot = |app: &App, title: &str| {
+            let slot = app.finnhub_datasets.iter().find(|slot| slot.title == title);
+            let slot = slot.unwrap();
+            (slot.content.clone(), slot.is_error)
+        };
+        app.set_market_movers(Ok("[]".to_string()));
+        app.set_active_finnhub_dataset_index(4);
+        app.add_news(
+            MARKET_NEWS_TITLE,
+            vec![json!({"headline": "Oil jumps after pipeline blast", "source": "CNBC"})],
+            false,
+        );
+
+        app.apply_dataset(data("Peers", "[\"AMD\"]", false));
+        assert_eq!(slot(&app, "Peers").0.as_deref(), Some("[\"AMD\"]"));
+        // A failed fetch does not hide the stories that are there.
+        app.apply_dataset(data(MARKET_NEWS_TITLE, "Error: HTTP 500", true));
+        assert!(!slot(&app, MARKET_NEWS_TITLE).1);
+        let finnhub = r#"[{"id": 5, "headline": "Fed cuts rates in surprise move"}]"#;
+        app.apply_dataset(data(MARKET_NEWS_TITLE, finnhub, false));
+        let news = slot(&app, MARKET_NEWS_TITLE).0.unwrap();
+        assert!(news.contains("Oil jumps") && news.contains("Fed cuts"));
+
+        assert_eq!(app.finnhub_datasets[0].content.as_deref(), Some("[]"));
+        assert_eq!(app.active_finnhub_dataset_index, 4);
     }
 
     #[test]

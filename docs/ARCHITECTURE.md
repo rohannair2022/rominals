@@ -52,6 +52,7 @@ rominals/
 │           ├── finnhub.rs         # Finnhub client + 14 datasets + scoped context
 │           ├── fmp.rs             # rates, sectors, price targets; saved answers and call counter
 │           ├── ninjas.rs          # API Ninjas: stock panels, Radar data, call counter
+│           ├── net.rs             # shared HTTP client, call limits, short-lived answers
 │           ├── news.rs            # typed news items, from Finnhub and the feeds
 │           ├── feeds.rs           # RSS/Atom polling and parsing, check-feeds
 │           ├── edgar.rs           # SEC filings of the AI companies
@@ -86,7 +87,7 @@ flowchart LR
 
     QA --> YT[Yahoo fetch sub-thread]
     QA --> FF[finnhub::fetch_finnhub_snapshot]
-    FF --> FE1[15 Finnhub endpoints]
+    FF --> FE1[15 Finnhub endpoints, side by side]
     FF --> FE2[optional link scraping + truncation]
 
     QA --> GN[google_news topic + company searches]
@@ -119,10 +120,11 @@ flowchart LR
 | Execution unit                     | Type                                       | Spawned from             | Runs what                                                                               | Parallel behavior                    |
 | ---------------------------------- | ------------------------------------------ | ------------------------ | --------------------------------------------------------------------------------------- | ------------------------------------ |
 | TUI loop                           | Main OS thread                             | Process start            | Input polling, drawing, periodic Yahoo stream refresh, event draining                   | Single-threaded loop                 |
-| Model preload thread (optional)    | Rust thread                                | `queue_model_preload`    | Starts or connects to the model server when the app starts with no ticker               | Runs in background once              |
-| Analysis request thread            | Rust thread per explicit fetch             | `queue_analysis_request` | Orchestrates the fetches and headline screening, then the analysis workers              | One per explicit analysis trigger    |
-| Yahoo sub-thread (inside analysis) | Rust thread                                | Analysis thread          | Fetches Yahoo snapshot concurrently                                                     | Runs in parallel with Finnhub fetch  |
-| Finnhub fetch path                 | Analysis thread itself                     | Analysis thread          | Calls 15 Finnhub endpoints, builds macro/micro context, optional URL snippet extraction | Sequential in current implementation |
+| Model preload thread | Rust thread | `queue_model_preload` | Starts or connects to the model server when the dashboard opens | Runs in background once |
+| Shared data threads | Four Rust threads | `prefetch_shared_data` | Fetch SPY history, general news, rates and sectors, and the news topics when the dashboard opens | Side by side; a ticker load waits for a call under way instead of repeating it |
+| Analysis request thread | Rust thread per explicit fetch | `queue_analysis_request` | Starts the threads below, combines what they find, then runs the analysis workers | Gives up when another ticker is loaded |
+| Quote and daily history | Two Rust threads | Analysis thread | Fetch the quote and five years of prices; each result goes to the screen at once | Side by side with every other source |
+| Finnhub fetch | Rust thread, and one per call | `fetch_finnhub_snapshot` | 15 Finnhub calls, FMP, API Ninjas, and up to four articles once the news linking to them is in | All side by side, within the limits of `net::FINNHUB_CALLS` |
 | Google News topic thread           | Rust thread                                | Analysis thread          | Searches 30 topics, cached for 15 minutes                                               | Two searches at a time               |
 | Headline screening                 | Rust threads                               | `google_news::screen`    | Asks the model to score each candidate story                                            | Up to four at a time                 |
 | Market Movers watcher              | Rust thread per ticker load                | Analysis thread          | Checks the company and five topics for new stories every minute                         | Stops when another ticker is loaded  |
@@ -144,18 +146,19 @@ sequenceDiagram
 
     UI->>AT: spawn analysis request (request_id)
 
-    par Yahoo, Finnhub and Google News topics in parallel
+    par Every source has a thread of its own
         AT->>GN: spawn topic searches
     and
-        AT->>YT: spawn Yahoo fetch
-        YT->>YT: fetch_quote_snapshot(range, interval)
-        YT-->>AT: YahooComplete(result)
+        AT->>YT: spawn quote and daily history
+        YT-->>UI: YahooComplete, OutlookReady, TechnicalReady
     and
         AT->>FH: fetch_finnhub_snapshot(symbol)
-        FH->>FH: 15 endpoint calls (serial), FMP alongside
-        FH->>FH: build macro/micro context
-        FH->>FH: optional URL snippet enrichment
-        FH-->>AT: FinnhubComplete(result)
+        FH->>FH: 15 endpoint calls, FMP and API Ninjas side by side
+        FH-->>UI: DatasetReady for each panel as it arrives
+        FH-->>AT: earnings dates and estimates
+        AT-->>UI: ForecastReady
+        FH->>FH: up to four articles, four seconds at most
+        FH-->>AT: macro and micro context
     end
 
     GN-->>AT: topic stories
@@ -178,7 +181,11 @@ sequenceDiagram
 
 - `App` in `tui/state.rs` is the single UI state store (ticker, quote, candles, Finnhub datasets, statuses, errors, live price points).
 - `analysis_request_id` prevents stale/background thread events from older requests from mutating current UI state.
-- `LATEST_REQUEST` holds the newest request id; news watchers for older tickers see it and stop.
+- `net::Load` marks the newest ticker load. Watchers, waiting calls and answers the model is still writing for an older one see that and stop.
+- `net::Purpose` says who a call is for. Finnhub calls and model requests for the ticker on screen go ahead of alerts and regular checks.
+- `net::FINNHUB_CALLS` keeps every Finnhub call of the program under 55 a minute, 35 of them for background work. After a refusal (HTTP 429) all calls wait until the time Finnhub gives, and the refused one is made again.
+- `net::Shared` keeps answers that several threads want for a short time: daily prices for ten minutes, rates and sectors for five, general news for 45 seconds. While one thread asks, the others wait for its answer.
+- `net::http` is the one client for blocking requests, so connections stay open between calls.
 - The regular 2-second Yahoo refresh runs on a thread of its own, one at a time. An answer for a stock or range that is no longer on screen is dropped.
 - A server Rominals starts is stopped on exit. On Windows a job object also stops it if the process is killed. A server that was already running is left alone.
 - Live price points are pruned to a rolling 10-minute window. `candles::draw` shows the newest of them at the right end of the day chart, on the scale of the candles, while the last candle is under ten minutes old. `candles::major_move` finds a five-minute change of at least 0.3% and three times the day's usual one, which widens that part.
