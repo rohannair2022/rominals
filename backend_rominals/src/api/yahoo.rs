@@ -1,10 +1,10 @@
-use super::net::{self, Shared};
+use super::net::{self, Gate, LastGood, Purpose, Refusal, Shared, Turn};
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use serde::Deserialize;
 use std::error::Error;
 use std::io;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A daily candle younger than this may still be changing.
 const SESSION_OVER_SECONDS: i64 = 8 * 60 * 60;
@@ -12,6 +12,21 @@ const USER_AGENT: &str = "Mozilla/5.0 (rust-yfinance/0.1)";
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Finished days don't change, so this only has to notice a new one.
 const HISTORY_KEPT: Duration = Duration::from_secs(10 * 60);
+
+/// Yahoo names no limit for this address. This is room for the chart on
+/// screen, 30 calls a minute, and a long watchlist. Background work gets two
+/// thirds, so that it can't hold up the ticker on screen.
+const CALLS_PER_MINUTE: usize = 120;
+const CALLS_PER_SECOND: usize = 8;
+const BACKGROUND_PER_MINUTE: usize = 80;
+/// How long a caller without anything to show waits for its turn.
+const PATIENCE: Duration = Duration::from_secs(8);
+const RETRIES: usize = 2;
+/// Older prices are not shown, even with a mark.
+const OLDEST_QUOTE: Duration = Duration::from_secs(24 * 60 * 60);
+const OLDEST_HISTORY: Duration = Duration::from_secs(12 * 60 * 60);
+const SAVED_QUOTES: usize = 200;
+const SAVED_HISTORIES: usize = 100;
 
 #[derive(Debug, Deserialize)]
 struct ChartResponse {
@@ -60,6 +75,8 @@ pub struct Meta {
     pub long_name: Option<String>,
     pub short_name: Option<String>,
     pub regular_market_price: Option<f64>,
+    /// When that price was traded.
+    pub regular_market_time: Option<i64>,
     pub chart_previous_close: Option<f64>,
     pub regular_market_day_high: Option<f64>,
     pub regular_market_day_low: Option<f64>,
@@ -69,6 +86,10 @@ pub struct Meta {
     /// Seconds between the exchange's time and UTC.
     #[serde(rename = "gmtoffset")]
     pub gmt_offset: Option<i64>,
+    /// How old this is, in seconds, when Yahoo gave no new answer and the last
+    /// good one is shown instead. `None` for a new answer.
+    #[serde(skip)]
+    pub stale_seconds: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -176,12 +197,31 @@ pub fn percent_change(current: Option<f64>, baseline: Option<f64>) -> Option<f64
     safe_ratio(current - baseline, baseline).map(|value| value * 100.0)
 }
 
+/// A new answer from Yahoo, or an error.
 pub fn fetch_quote_snapshot(
     ticker: &str,
     candle_range: CandleRange,
 ) -> Result<QuoteSnapshot, Box<dyn Error>> {
-    let (range, interval) = candle_range.yahoo_query();
-    fetch_chart(ticker, range, interval)
+    fetch_quote_live(ticker, candle_range, Purpose::User)
+}
+
+/// The same for a caller that says who waits for it.
+pub fn fetch_quote_live(
+    ticker: &str,
+    candle_range: CandleRange,
+    purpose: Purpose,
+) -> Result<QuoteSnapshot, Box<dyn Error>> {
+    Ok(YAHOO.quote(ticker, candle_range, purpose, false)?)
+}
+
+/// A new answer, or while Yahoo gives none the last good one, which then has
+/// `meta.stale_seconds` set. For the screen only: alerts need new prices.
+pub fn fetch_quote_or_last(
+    ticker: &str,
+    candle_range: CandleRange,
+    purpose: Purpose,
+) -> Result<QuoteSnapshot, Box<dyn Error>> {
+    Ok(YAHOO.quote(ticker, candle_range, purpose, true)?)
 }
 
 /// Five years of finished daily candles, oldest first.
@@ -193,13 +233,33 @@ pub fn fetch_daily_candles(ticker: &str) -> Result<Vec<Candle>, Box<dyn Error>> 
 /// splits, not for dividends. Kept for some minutes: the watchlist, a loaded
 /// ticker and every comparison with the market use the same ones.
 pub fn fetch_daily_history(ticker: &str) -> Result<DailyHistory, Box<dyn Error>> {
-    static HISTORIES: LazyLock<Shared<DailyHistory>> = LazyLock::new(|| Shared::new(HISTORY_KEPT));
-    HISTORIES.get(ticker, || download_daily_history(ticker))
+    static SHARED: LazyLock<Shared<DailyHistory>> = LazyLock::new(|| Shared::new(HISTORY_KEPT));
+    let answer = SHARED.get(ticker, || {
+        let saved = HISTORIES.get(ticker, Instant::now()).is_some();
+        let history = download_daily_history(ticker, saved)?;
+        HISTORIES.put(ticker, history.clone(), Instant::now());
+        Ok(history)
+    });
+    // Outside of `SHARED`, which would keep it like a new one.
+    answer.or_else(|err| match HISTORIES.get(ticker, Instant::now()) {
+        Some((age, history)) if age < OLDEST_HISTORY => Ok(history),
+        _ => Err(err),
+    })
 }
 
-fn download_daily_history(ticker: &str) -> Result<DailyHistory, Box<dyn Error>> {
-    let result = first_result(fetch_response(ticker, "5y", "1d")?, ticker)?;
-    daily_history(&result, Utc::now().timestamp())
+static HISTORIES: LazyLock<LastGood<DailyHistory>> =
+    LazyLock::new(|| LastGood::new(SAVED_HISTORIES));
+
+/// The age of a ticker's daily prices when they are older than they should be
+/// because Yahoo gave no new ones.
+pub fn stale_history(ticker: &str) -> Option<Duration> {
+    let (age, _) = HISTORIES.get(ticker, Instant::now())?;
+    (age > HISTORY_KEPT).then_some(age)
+}
+
+fn download_daily_history(ticker: &str, saved: bool) -> Result<DailyHistory, Box<dyn Error>> {
+    let body = YAHOO.chart(ticker, "5y", "1d", Purpose::User, saved)?;
+    daily_history(&first_result(body, ticker)?, Utc::now().timestamp())
         .ok_or_else(|| io::Error::other(format!("Yahoo sent bad dates for {ticker}")).into())
 }
 
@@ -231,37 +291,192 @@ fn daily_history(result: &ChartResult, now: i64) -> Option<DailyHistory> {
     Some(DailyHistory { bars, today })
 }
 
-fn fetch_chart(ticker: &str, range: &str, interval: &str) -> Result<QuoteSnapshot, Box<dyn Error>> {
-    let body = fetch_response(ticker, range, interval)?;
-    extract_snapshot(body, ticker).map_err(Into::into)
+struct Reply {
+    status: u16,
+    retry_after: Option<String>,
+    body: String,
 }
 
-fn fetch_response(
-    ticker: &str,
-    range: &str,
-    interval: &str,
-) -> Result<ChartResponse, Box<dyn Error>> {
-    let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{ticker}");
+type Send = dyn Fn(&str, &str, &str) -> Result<Reply, String> + std::marker::Send + Sync;
 
+/// Every call to Yahoo goes through here. The clock and the network can be
+/// swapped in tests.
+struct Yahoo {
+    gate: Gate,
+    quotes: LastGood<QuoteSnapshot>,
+    send: Box<Send>,
+    now: Box<dyn Fn() -> Instant + std::marker::Send + Sync>,
+    sleep: Box<dyn Fn(Duration) + std::marker::Send + Sync>,
+}
+
+static YAHOO: LazyLock<Yahoo> = LazyLock::new(|| {
+    Yahoo::new(
+        Box::new(|ticker, range, interval| {
+            send("https://query1.finance.yahoo.com", ticker, range, interval)
+        }),
+        Box::new(Instant::now),
+        Box::new(std::thread::sleep),
+    )
+});
+
+fn send(site: &str, ticker: &str, range: &str, interval: &str) -> Result<Reply, String> {
     let resp = net::http()
-        .get(&url)
+        .get(format!("{site}/v8/finance/chart/{ticker}"))
         .header(reqwest::header::USER_AGENT, USER_AGENT)
         .timeout(TIMEOUT)
         .query(&[("range", range), ("interval", interval)])
-        .send()?;
+        .send()
+        .map_err(|err| err.to_string())?;
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| Some(value.to_str().ok()?.to_string()));
+    Ok(Reply {
+        status: resp.status().as_u16(),
+        retry_after,
+        body: resp.text().map_err(|err| err.to_string())?,
+    })
+}
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let error_body = resp
-            .text()
-            .unwrap_or_else(|err| format!("<failed to read error body: {err}>"));
-        return Err(io::Error::other(format!(
-            "HTTP {status} from Yahoo for {ticker}: {error_body}"
-        ))
-        .into());
+/// An error, and whether a later try could go better.
+struct Failure {
+    text: String,
+    passing: bool,
+}
+
+impl From<Failure> for Box<dyn Error> {
+    fn from(failure: Failure) -> Self {
+        io::Error::other(failure.text).into()
+    }
+}
+
+impl Yahoo {
+    fn new(
+        send: Box<Send>,
+        now: Box<dyn Fn() -> Instant + std::marker::Send + Sync>,
+        sleep: Box<dyn Fn(Duration) + std::marker::Send + Sync>,
+    ) -> Self {
+        Self {
+            gate: Gate::new(CALLS_PER_MINUTE, CALLS_PER_SECOND, BACKGROUND_PER_MINUTE),
+            quotes: LastGood::new(SAVED_QUOTES),
+            send,
+            now,
+            sleep,
+        }
     }
 
-    Ok(resp.json()?)
+    fn quote(
+        &self,
+        ticker: &str,
+        candle_range: CandleRange,
+        purpose: Purpose,
+        or_last: bool,
+    ) -> Result<QuoteSnapshot, Failure> {
+        let (range, interval) = candle_range.yahoo_query();
+        let key = format!("{ticker} {range}");
+        let last = || {
+            let saved = self.quotes.get(&key, (self.now)());
+            saved.filter(|(age, _)| or_last && *age < OLDEST_QUOTE)
+        };
+        let answer = self
+            .chart(ticker, range, interval, purpose, last().is_some())
+            .and_then(|body| {
+                extract_snapshot(body, ticker).map_err(|err| Failure {
+                    text: err.to_string(),
+                    passing: false,
+                })
+            });
+        match answer {
+            Ok(snapshot) => {
+                self.quotes.put(&key, snapshot.clone(), (self.now)());
+                Ok(snapshot)
+            }
+            Err(failure) => match last().filter(|_| failure.passing) {
+                Some((age, mut snapshot)) => {
+                    snapshot.meta.stale_seconds = Some(age.as_secs());
+                    Ok(snapshot)
+                }
+                None => Err(failure),
+            },
+        }
+    }
+
+    /// Sleeps while it waits for its turn, so never call it from the thread
+    /// that draws. With something `saved` to show, it gives up at once while
+    /// Yahoo is in trouble.
+    fn chart(
+        &self,
+        ticker: &str,
+        range: &str,
+        interval: &str,
+        purpose: Purpose,
+        saved: bool,
+    ) -> Result<ChartResponse, Failure> {
+        const LOOK_AGAIN: Duration = Duration::from_millis(250);
+        let passing = |text: String| Failure {
+            text,
+            passing: true,
+        };
+        let deadline = (self.now)() + PATIENCE;
+        let mut retries = if saved { 0 } else { RETRIES };
+        loop {
+            if !purpose.is_wanted() {
+                return Err(passing(net::SUPERSEDED.to_string()));
+            }
+            let started = (self.now)();
+            let (wait, closed) = match self.gate.turn(purpose, started) {
+                Turn::Go => (Duration::ZERO, false),
+                Turn::Wait(wait) => (wait, false),
+                Turn::Closed(wait) => (wait, true),
+            };
+            if !wait.is_zero() {
+                if (closed && saved) || started + wait > deadline {
+                    let seconds = wait.as_secs() + 1;
+                    return Err(passing(format!(
+                        "Yahoo calls are paused, next try in {seconds} s"
+                    )));
+                }
+                (self.sleep)(wait.min(LOOK_AGAIN));
+                continue;
+            }
+            let (refusal, text) = match (self.send)(ticker, range, interval) {
+                Err(err) => (Refusal::Unreachable, format!("Yahoo did not answer: {err}")),
+                Ok(reply) => {
+                    let asked = reply
+                        .retry_after
+                        .and_then(|header| net::retry_after(&header, Utc::now()));
+                    let text = || {
+                        // Error pages can be whole HTML documents.
+                        let body: String = reply.body.chars().take(200).collect();
+                        format!("HTTP {} from Yahoo for {ticker}: {body}", reply.status)
+                    };
+                    match reply.status {
+                        200..=299 => {
+                            self.gate.answered(started);
+                            return serde_json::from_str(&reply.body).map_err(|err| {
+                                passing(format!("Yahoo sent a bad answer for {ticker}: {err}"))
+                            });
+                        }
+                        429 => (Refusal::TooMany(asked), text()),
+                        500..=599 => (Refusal::Broken(asked), text()),
+                        _ => {
+                            self.gate.answered(started);
+                            return Err(Failure {
+                                text: text(),
+                                passing: false,
+                            });
+                        }
+                    }
+                }
+            };
+            let now = (self.now)();
+            self.gate.refused(refusal, started, now, net::random());
+            if retries == 0 || now >= deadline {
+                return Err(passing(text));
+            }
+            retries -= 1;
+        }
+    }
 }
 
 fn extract_snapshot(body: ChartResponse, ticker: &str) -> Result<QuoteSnapshot, io::Error> {
@@ -361,6 +576,8 @@ fn series_value(series: &Option<Vec<Option<f64>>>, index: usize) -> Option<f64> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     fn sample_meta(symbol: &str) -> Meta {
         Meta {
@@ -487,5 +704,167 @@ mod tests {
         let sunday = SUNDAY_23H - 23 * 3600;
         assert_eq!(days(&bitcoin, sunday + 20 * 3600), ["2026-12-19"]);
         assert_eq!(days(&bitcoin, sunday + DAY).len(), 2);
+    }
+
+    const GOOD: &str = r#"{"chart":{"result":[{"meta":{"symbol":"AAPL","regularMarketPrice":210.0},
+        "timestamp":null,"indicators":null}],"error":null}}"#;
+
+    fn reply(status: u16, retry_after: Option<&str>) -> Result<Reply, String> {
+        Ok(Reply {
+            status,
+            retry_after: retry_after.map(str::to_string),
+            body: if status == 200 { GOOD } else { "no" }.to_string(),
+        })
+    }
+
+    /// Yahoo with a clock that only moves when something sleeps, or by hand.
+    struct Fake {
+        yahoo: Arc<Yahoo>,
+        clock: Arc<Mutex<Instant>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Fake {
+        /// `answer` gets the number of the call, from 0.
+        fn new(
+            answer: impl Fn(usize) -> Result<Reply, String> + std::marker::Send + Sync + 'static,
+        ) -> Self {
+            let clock = Arc::new(Mutex::new(Instant::now()));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (count, read, slept) = (calls.clone(), clock.clone(), clock.clone());
+            let yahoo = Yahoo::new(
+                Box::new(move |_, _, _| answer(count.fetch_add(1, Ordering::SeqCst))),
+                Box::new(move || *read.lock().unwrap()),
+                Box::new(move |wait| *slept.lock().unwrap() += wait),
+            );
+            Self {
+                yahoo: Arc::new(yahoo),
+                clock,
+                calls,
+            }
+        }
+
+        fn pass(&self, seconds: u64) {
+            *self.clock.lock().unwrap() += Duration::from_secs(seconds);
+        }
+
+        fn quote(&self, or_last: bool) -> Result<QuoteSnapshot, String> {
+            let quote = self
+                .yahoo
+                .quote("AAPL", CandleRange::Day, Purpose::User, or_last);
+            quote.map_err(|failure| failure.text)
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn while_yahoo_refuses_the_last_quote_is_shown_with_its_age() {
+        let fake = Fake::new(|call| match call {
+            0 => reply(200, None),
+            1 => reply(429, Some("60")),
+            _ => reply(200, None),
+        });
+        assert_eq!(fake.quote(true).unwrap().meta.stale_seconds, None);
+        fake.pass(10);
+        let old = fake.quote(true).unwrap();
+        assert_eq!(old.meta.stale_seconds, Some(10));
+        assert_eq!(old.meta.regular_market_price, Some(210.0));
+        // During the pause nothing is asked and nobody waits.
+        fake.pass(40);
+        assert_eq!(fake.quote(true).unwrap().meta.stale_seconds, Some(50));
+        assert_eq!(fake.calls(), 2);
+        // Alerts never get an old price.
+        assert!(fake.quote(false).unwrap_err().contains("paused"));
+        fake.pass(30);
+        assert_eq!(fake.quote(true).unwrap().meta.stale_seconds, None);
+        assert_eq!(fake.calls(), 3);
+    }
+
+    #[test]
+    fn a_first_load_tries_again_and_gives_up_in_time() {
+        let recovers = Fake::new(|call| reply(if call < 2 { 503 } else { 200 }, None));
+        assert!(recovers.quote(true).is_ok());
+        assert_eq!(recovers.calls(), 3);
+
+        let down = Fake::new(|_| Err("no route".to_string()));
+        let start = *down.clock.lock().unwrap();
+        assert!(down.quote(true).unwrap_err().contains("no route"));
+        assert_eq!(down.calls(), 3);
+        assert!(*down.clock.lock().unwrap() - start <= PATIENCE);
+    }
+
+    #[test]
+    fn an_unknown_ticker_is_an_error_and_not_a_pause() {
+        let fake = Fake::new(|call| reply(if call == 1 { 404 } else { 200 }, None));
+        fake.quote(true).unwrap();
+        // Not the last good one: Yahoo did answer.
+        assert!(fake.quote(true).unwrap_err().contains("HTTP 404"));
+        assert!(fake.quote(true).is_ok());
+    }
+
+    #[test]
+    fn a_long_watchlist_does_not_hold_up_the_quote_on_screen() {
+        let fake = Fake::new(|_| reply(200, None));
+        let start = *fake.clock.lock().unwrap();
+        for second in 0..120 {
+            let now = start + Duration::from_secs(second);
+            // More background calls than there is room for.
+            for _ in 0..7 {
+                fake.yahoo.gate.turn(Purpose::Background, now);
+            }
+            if second % 2 == 0 {
+                assert_eq!(
+                    fake.yahoo.gate.turn(Purpose::User, now),
+                    Turn::Go,
+                    "{second}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn threads_share_one_limit() {
+        let fake = Fake::new(|_| reply(200, None));
+        let now = *fake.clock.lock().unwrap();
+        let gone = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..10 {
+                        if fake.yahoo.gate.turn(Purpose::User, now) == Turn::Go {
+                            gone.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(gone.load(Ordering::SeqCst), CALLS_PER_SECOND);
+    }
+
+    #[test]
+    fn a_refusal_is_read_from_a_real_answer() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", server.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut request = [0; 2048];
+            let size = stream.read(&mut request).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 4\r\n\
+                      Connection: close\r\n\r\nslow",
+                )
+                .unwrap();
+            String::from_utf8_lossy(&request[..size]).to_string()
+        });
+        let reply = send(&site, "AAPL", "1d", "1m").unwrap();
+        assert_eq!((reply.status, reply.body.as_str()), (429, "slow"));
+        assert_eq!(reply.retry_after.as_deref(), Some("7"));
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("GET /v8/finance/chart/AAPL?range=1d&interval=1m "));
     }
 }

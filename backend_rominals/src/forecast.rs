@@ -210,7 +210,6 @@ pub(crate) enum Validation {
     NotValidated,
 }
 
-#[allow(dead_code)] // Until the screen shows it.
 impl Validation {
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -245,7 +244,6 @@ pub(crate) struct Forecast {
     pub(crate) ratings: Option<Ratings>,
     pub(crate) estimate: Option<Estimate>,
     /// Of our own estimate, and so of the average with the analysts too.
-    #[allow(dead_code)] // Until the screen shows it.
     pub(crate) validation: Validation,
 }
 
@@ -280,7 +278,6 @@ impl Forecast {
     }
 
     /// From the lowest to the highest that either view allows.
-    #[allow(dead_code)] // Until the screen shows it.
     pub(crate) fn combined_range(&self) -> Option<(f64, f64)> {
         let target = self.target.as_ref().ok()?;
         let (low, high) = self.estimate.as_ref()?.range?;

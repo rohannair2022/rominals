@@ -43,6 +43,12 @@ impl Outlook {
     }
 }
 
+/// Only the price range of `Outlook`, for measuring how often it holds.
+#[cfg(test)]
+pub(crate) fn price_range(candles: &[Candle]) -> Option<(f64, f64)> {
+    Some(Garch::fit(&returns(candles))?.range(candles.last()?.close))
+}
+
 /// The usual size of a day's change in percent, from finished daily candles.
 pub(crate) fn usual_move(candles: &[Candle]) -> Option<f64> {
     Garch::fit(&returns(candles)).map(|garch| garch.next_move())

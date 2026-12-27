@@ -1,5 +1,8 @@
+use super::keymap::{self, Command, Entry};
+use super::palette::{self, Outcome, Popup};
 use super::state::{App, MainTab};
 use crate::api::yahoo::CandleRange;
+use crate::holdings::Change;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 const INVALID_TICKER_ERROR: &str = "Ticker can only include letters, numbers, '.', '-', and '^'.";
@@ -40,6 +43,93 @@ where
     }
 }
 
+/// Loads a stock and remembers it for the way back.
+fn load<F>(app: &mut App, ticker: &str, fetch_quote: F)
+where
+    F: Fn(&mut App, &str, bool),
+{
+    app.visit(ticker);
+    fetch_quote(app, ticker, true);
+}
+
+/// Does what a palette row says: the stock first, then the function.
+fn choose<F>(app: &mut App, entry: Entry, fetch_quote: F) -> bool
+where
+    F: Fn(&mut App, &str, bool),
+{
+    if let Some(change) = entry.change {
+        app.active_tab = match change {
+            Change::Write(_) | Change::Close { .. } => MainTab::Journal,
+            _ => MainTab::Portfolio,
+        };
+        app.book_changes.push(change);
+        return true;
+    }
+    let Some(ticker) = entry.ticker else {
+        return match entry.command {
+            // From the palette a tab is opened, never closed.
+            Some(Command::Tab(tab)) => {
+                app.active_tab = tab;
+                true
+            }
+            Some(command) => run_command(app, command, fetch_quote),
+            None => true,
+        };
+    };
+    match entry.command {
+        Some(Command::Watch) => {
+            app.watch(&ticker);
+            return true;
+        }
+        Some(Command::Tab(tab)) => app.active_tab = tab,
+        Some(Command::Range(range)) => {
+            app.active_tab = MainTab::Market;
+            app.set_yahoo_range(range);
+        }
+        _ => app.active_tab = MainTab::Market,
+    }
+    load(app, &ticker, fetch_quote);
+    true
+}
+
+/// Gives false to quit.
+fn run_command<F>(app: &mut App, command: Command, fetch_quote: F) -> bool
+where
+    F: Fn(&mut App, &str, bool),
+{
+    match command {
+        Command::Tab(tab) => app.toggle(tab),
+        Command::Range(range) => change_range(app, range, fetch_quote),
+        Command::Refresh => {
+            if let Some(ticker) = app.active_ticker.clone() {
+                fetch_quote(app, &ticker, true);
+            }
+        }
+        Command::NextOverlay => app.overlay = app.overlay.next(),
+        Command::NextTheme => app.theme = app.theme.next(),
+        Command::NewMovers => app.open_new_movers(),
+        Command::Watch => {
+            let typed = normalize_ticker(&app.input);
+            app.input.clear();
+            if let Some(ticker) = typed.or_else(|| app.active_ticker.clone()) {
+                app.watch(&ticker);
+            }
+        }
+        Command::Back | Command::Forward => {
+            if let Some(ticker) = app.step_trail(command == Command::Forward) {
+                fetch_quote(app, &ticker, true);
+            }
+        }
+        Command::Palette => palette::open_with(app),
+        Command::Health => app.popup = Popup::Health,
+        Command::Export => app.export(),
+        Command::Explain => app.popup = Popup::Explain { selected: 0 },
+        Command::Help => app.popup = Popup::Help { scroll: 0 },
+        Command::Quit => return false,
+    }
+    true
+}
+
 fn handle_key_event<F>(app: &mut App, key_event: KeyEvent, fetch_quote: F) -> bool
 where
     F: Fn(&mut App, &str, bool),
@@ -49,17 +139,20 @@ where
     }
 
     app.input_cursor_visible = true;
+    app.notice = None;
+
+    match palette::handle(app, &key_event) {
+        Outcome::Done => return true,
+        Outcome::Chosen(entry) => return choose(app, entry, fetch_quote),
+        Outcome::Pass => {}
+    }
+    if let Some(command) = keymap::command_for(&key_event) {
+        return run_command(app, command, fetch_quote);
+    }
 
     match (key_event.code, key_event.modifiers) {
         (KeyCode::Esc, _) => false,
-        (KeyCode::Char('q' | 'Q'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => false,
         (KeyCode::Char('c' | 'C'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => false,
-        (KeyCode::Char('r' | 'R'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            if let Some(ticker) = app.active_ticker.clone() {
-                fetch_quote(app, &ticker, true);
-            }
-            true
-        }
         (KeyCode::Enter, _) => {
             // On these lists, Enter alone opens the selected stock.
             let selected = match app.active_tab {
@@ -73,12 +166,12 @@ where
             };
             if let Some(ticker) = selected {
                 app.active_tab = MainTab::Market;
-                fetch_quote(app, &ticker, true);
+                load(app, &ticker, fetch_quote);
                 return true;
             }
             if let Some(ticker) = normalize_ticker(&app.input) {
                 app.input.clear();
-                fetch_quote(app, &ticker, true);
+                load(app, &ticker, fetch_quote);
             } else {
                 app.error = Some(INVALID_TICKER_ERROR.to_string());
             }
@@ -108,50 +201,6 @@ where
             app.set_active_finnhub_dataset_index(2);
             true
         }
-        (KeyCode::Char('d' | 'D'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            change_range(app, CandleRange::Day, fetch_quote);
-            true
-        }
-        (KeyCode::Char('w' | 'W'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            change_range(app, CandleRange::Week, fetch_quote);
-            true
-        }
-        (KeyCode::Char('m' | 'M'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            change_range(app, CandleRange::Month, fetch_quote);
-            true
-        }
-        (KeyCode::Char('y' | 'Y'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            change_range(app, CandleRange::Year, fetch_quote);
-            true
-        }
-        (KeyCode::Char('a' | 'A'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            change_range(app, CandleRange::All, fetch_quote);
-            true
-        }
-        (KeyCode::Char('e' | 'E'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            app.overlay = app.overlay.next();
-            true
-        }
-        (KeyCode::Char('n' | 'N'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            app.open_new_movers();
-            true
-        }
-        (KeyCode::Char('t' | 'T'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            app.toggle_tab();
-            true
-        }
-        (KeyCode::Char('s' | 'S'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            app.toggle_technical();
-            true
-        }
-        (KeyCode::Char('b' | 'B'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            app.toggle_analysts();
-            true
-        }
-        (KeyCode::Char('g' | 'G'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            app.toggle_radar();
-            true
-        }
         (KeyCode::Char(c @ '1'..='9'), _) => {
             let index = (c as usize) - ('1' as usize);
             if index < app.finnhub_datasets.len() {
@@ -175,20 +224,22 @@ where
             app.scroll_by(8);
             true
         }
-        (KeyCode::Char('l' | 'L'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-            app.toggle_watchlist();
-            true
-        }
-        (KeyCode::Char('+'), _) => {
-            let typed = normalize_ticker(&app.input);
-            app.input.clear();
-            if let Some(ticker) = typed.or_else(|| app.active_ticker.clone()) {
-                app.watch(&ticker);
-            }
+        // After a ticker, a space asks what to show about it.
+        (KeyCode::Char(' '), _) if !app.input.is_empty() => {
+            palette::open_with(app);
             true
         }
         (KeyCode::Delete, _) if app.active_tab == MainTab::Watchlist => {
             app.unwatch_selected();
+            true
+        }
+        (KeyCode::Delete, _) if app.active_tab == MainTab::Portfolio => {
+            app.remove_trade();
+            true
+        }
+        (KeyCode::Home, _) if app.active_tab == MainTab::Portfolio => {
+            app.trade_to_remove = None;
+            app.trade_selected = 0;
             true
         }
         (KeyCode::Home, _) if app.active_tab == MainTab::Watchlist => {

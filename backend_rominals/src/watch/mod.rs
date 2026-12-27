@@ -17,10 +17,11 @@ use crate::alerts::parse_watchlist;
 use crate::api::funds::Fund;
 use crate::api::google_news::run_parallel;
 use crate::api::mlx::ensure_llm_ready;
+use crate::api::net::Purpose;
 use crate::api::news_store::state_dir;
 use crate::api::openclaw::{OpenClawSender, SendOutcome};
 use crate::api::yahoo::{
-    CandleRange, QuoteSnapshot, fetch_daily_candles, fetch_quote_snapshot, percent_change,
+    CandleRange, QuoteSnapshot, fetch_daily_candles, fetch_quote_live, percent_change,
 };
 use crate::env::env_value;
 use crate::quant;
@@ -219,8 +220,8 @@ pub(crate) fn run(
         let tickers = load_list();
         let results = run_parallel(PARALLEL_QUOTES, tickers.len(), |index| {
             let ticker = &tickers[index];
-            let snapshot =
-                fetch_quote_snapshot(ticker, CandleRange::Day).map_err(|err| err.to_string())?;
+            let snapshot = fetch_quote_live(ticker, CandleRange::Day, Purpose::Background)
+                .map_err(|err| err.to_string())?;
             let usual = snapshot
                 .candles
                 .first()
@@ -457,7 +458,7 @@ fn market_moves() -> Option<String> {
     let parts: Vec<String> = [("^GSPC", "S&P 500"), ("^IXIC", "Nasdaq")]
         .into_iter()
         .filter_map(|(symbol, name)| {
-            let snapshot = fetch_quote_snapshot(symbol, CandleRange::Day).ok()?;
+            let snapshot = fetch_quote_live(symbol, CandleRange::Day, Purpose::Background).ok()?;
             let change = watch_quote(&snapshot)?.change_pct;
             Some(format!("{name} {change:+.1}%"))
         })
@@ -505,7 +506,8 @@ pub(crate) mod tests {
     fn live_limits() {
         let usual_moves = UsualMoves::default();
         for ticker in load_list() {
-            let snapshot = fetch_quote_snapshot(&ticker, CandleRange::Day).unwrap();
+            let snapshot =
+                fetch_quote_live(&ticker, CandleRange::Day, Purpose::Background).unwrap();
             let open_at = snapshot.candles[0].timestamp;
             let usual = usual_moves.get(&ticker, open_at);
             assert_eq!(usual_moves.get(&ticker, open_at), usual);

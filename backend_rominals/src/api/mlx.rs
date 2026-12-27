@@ -1399,7 +1399,7 @@ ANSWER IN EXACTLY THIS LAYOUT\n{form}",
 }
 
 /// The token count that ends every answer.
-fn is_generation_footer(chunk: &str) -> bool {
+pub(crate) fn is_generation_footer(chunk: &str) -> bool {
     chunk.starts_with("\n\n[") && chunk.contains("tokens generated in")
 }
 

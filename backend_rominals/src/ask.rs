@@ -5,12 +5,14 @@
 use crate::analysts;
 use crate::api::finnhub::{FinnhubUpdate, fetch_finnhub_snapshot};
 use crate::api::google_news::{self, Story};
-use crate::api::mlx::{ChatMessage, chat_stream, ensure_llm_ready, shutdown_mlx_server};
+use crate::api::mlx::{
+    ChatMessage, chat_stream, ensure_llm_ready, is_generation_footer, shutdown_mlx_server,
+};
 use crate::api::net::Purpose;
 use crate::api::yahoo::{CandleRange, fetch_daily_history, fetch_quote_snapshot};
 use crate::facts::{self, Found};
 use crate::forecast::Forecast;
-use crate::guard::{RULES, Sheet, unknown_numbers};
+use crate::guard::{ProseCheck, ProseStream, RULES, Sheet, unknown_numbers};
 use crate::quant::{Outlook, yearly_move};
 use crate::technical::{BENCHMARK, Earnings, analyze};
 use crate::tui::controls::normalize_ticker;
@@ -27,6 +29,13 @@ const HISTORY_TURNS: usize = 6;
 struct Focus {
     ticker: String,
     context: String,
+}
+
+/// A focused stock with the facts that answers are checked against.
+struct Loaded {
+    focus: Focus,
+    subject: String,
+    sheet: Sheet,
 }
 
 const HELP: &str = "Commands: /ticker SYMBOL  focus a stock (or write $SYMBOL in a question)\n          /clear          forget the conversation\n          /quit           exit (Ctrl+C also works)";
@@ -112,7 +121,7 @@ fn judged_news(ticker: &str, company: Option<&str>) -> Result<Vec<Story>, Box<dy
     )?)
 }
 
-fn load_focus(ticker: &str) -> Result<Focus, Box<dyn Error>> {
+fn load_focus(ticker: &str) -> Result<Loaded, Box<dyn Error>> {
     println!("Loading {ticker}...");
     let (subject, sheet) = load_sheet(ticker, false)?;
     let ids: Vec<usize> = (1..=sheet.facts.len()).collect();
@@ -122,7 +131,7 @@ fn load_focus(ticker: &str) -> Result<Focus, Box<dyn Error>> {
         .map(|(_, what)| what.as_str())
         .collect();
     println!("Loaded {} facts about {ticker}.", ids.len());
-    Ok(Focus {
+    let focus = Focus {
         ticker: ticker.to_string(),
         context: format!(
             "{subject}\n\nFACTS\n{}\n\nNOT KNOWN: {}",
@@ -133,6 +142,11 @@ fn load_focus(ticker: &str) -> Result<Focus, Box<dyn Error>> {
                 missing.join(", ")
             }
         ),
+    };
+    Ok(Loaded {
+        focus,
+        subject,
+        sheet,
     })
 }
 
@@ -174,11 +188,49 @@ fn unchecked_numbers(answer: &str, focus: Option<&Focus>, messages: &str) -> Vec
     })
 }
 
-fn set_focus(focus: &mut Option<Focus>, ticker: &str) {
+fn set_focus(focus: &mut Option<Loaded>, ticker: &str) {
     match load_focus(ticker) {
         Ok(loaded) => *focus = Some(loaded),
         Err(err) => eprintln!("Could not load {ticker}: {err}"),
     }
+}
+
+/// Streams an answer to the screen. With a stock loaded, a sentence is shown
+/// once it has been checked, and one that fails is replaced by the facts.
+/// Returns what was shown, which is all that later questions build on.
+fn answer(
+    loaded: Option<&Loaded>,
+    question: &str,
+    asked: &str,
+    ask: impl FnOnce(&mut dyn FnMut(&str)) -> Result<String, Box<dyn Error>>,
+    show: &mut dyn FnMut(&str),
+) -> Result<String, Box<dyn Error>> {
+    let Some(loaded) = loaded else {
+        return ask(show);
+    };
+    let mut checked = ProseStream::new(ProseCheck {
+        sheet: &loaded.sheet,
+        subject: &loaded.subject,
+        also: asked,
+    });
+    let mut thinking = false;
+    ask(&mut |chunk| {
+        if chunk.starts_with("<think>") {
+            thinking = true;
+        }
+        if thinking {
+            thinking = !chunk.contains("</think>");
+        } else if !is_generation_footer(chunk) {
+            show(&checked.push(chunk));
+        }
+    })?;
+    show(&checked.finish());
+    let mut said = checked.kept.trim_end().to_string();
+    if let Some(note) = checked.note(question) {
+        show(&format!("\n{note}"));
+        said = format!("{said}\n{}", note.lines().last().unwrap_or_default());
+    }
+    Ok(said.trim().to_string())
 }
 
 pub fn run_ask(initial_ticker: Option<String>) -> Result<(), Box<dyn Error>> {
@@ -193,16 +245,17 @@ pub fn run_ask(initial_ticker: Option<String>) -> Result<(), Box<dyn Error>> {
     println!("Rominals ask mode.\n{HELP}\n");
     ensure_llm_ready(|status| println!("{status}"))?;
 
-    let mut focus: Option<Focus> = None;
+    let mut loaded: Option<Loaded> = None;
     if let Some(ticker) = initial_ticker {
-        set_focus(&mut focus, &ticker);
+        set_focus(&mut loaded, &ticker);
     }
     let mut history: Vec<ChatMessage> = Vec::new();
     let stdin = io::stdin();
     let mut line = String::new();
 
     loop {
-        let label = focus.as_ref().map(|f| f.ticker.as_str()).unwrap_or("-");
+        let focus = loaded.as_ref().map(|loaded| &loaded.focus);
+        let label = focus.map_or("-", |focus| focus.ticker.as_str());
         print!("\n[{label}] > ");
         io::stdout().flush()?;
         line.clear();
@@ -226,7 +279,7 @@ pub fn run_ask(initial_ticker: Option<String>) -> Result<(), Box<dyn Error>> {
         }
         if let Some(rest) = input.strip_prefix("/ticker") {
             match normalize_ticker(rest) {
-                Some(ticker) => set_focus(&mut focus, &ticker),
+                Some(ticker) => set_focus(&mut loaded, &ticker),
                 None => println!("Usage: /ticker SYMBOL"),
             }
             continue;
@@ -237,30 +290,38 @@ pub fn run_ask(initial_ticker: Option<String>) -> Result<(), Box<dyn Error>> {
         }
 
         if let Some(ticker) = mentioned_ticker(input)
-            && focus.as_ref().map(|f| f.ticker.as_str()) != Some(ticker.as_str())
+            && focus.map(|focus| focus.ticker.as_str()) != Some(ticker.as_str())
         {
-            set_focus(&mut focus, &ticker);
+            set_focus(&mut loaded, &ticker);
         }
 
-        let mut messages = vec![ChatMessage::system(system_prompt(focus.as_ref()))];
+        let focus = loaded.as_ref().map(|loaded| &loaded.focus);
+        let mut messages = vec![ChatMessage::system(system_prompt(focus))];
         let keep_from = history.len().saturating_sub(HISTORY_TURNS * 2);
         messages.extend(history[keep_from..].iter().cloned());
         messages.push(ChatMessage::user(input));
 
         println!();
-        let result = chat_stream(Purpose::User, &messages, ASK_MAX_TOKENS, |chunk| {
-            print!("{chunk}");
-            let _ = io::stdout().flush();
-        });
+        let asked: Vec<&str> = messages[1..]
+            .iter()
+            .filter(|message| message.role == "user")
+            .map(|message| message.content.as_str())
+            .collect();
+        let asked = asked.join("\n");
+        let result = answer(
+            loaded.as_ref(),
+            input,
+            &asked,
+            |on_chunk| chat_stream(Purpose::User, &messages, ASK_MAX_TOKENS, on_chunk),
+            &mut |text| {
+                print!("{text}");
+                let _ = io::stdout().flush();
+            },
+        );
         println!();
         match result {
             Ok(answer) => {
-                let asked: Vec<&str> = messages[1..]
-                    .iter()
-                    .filter(|message| message.role == "user")
-                    .map(|message| message.content.as_str())
-                    .collect();
-                let unchecked = unchecked_numbers(&answer, focus.as_ref(), &asked.join("\n"));
+                let unchecked = unchecked_numbers(&answer, focus, &asked);
                 if !unchecked.is_empty() {
                     println!(
                         "UNVERIFIED: not in the loaded data: {}",
@@ -316,5 +377,51 @@ mod tests {
         assert!(check("38.01 is above 30").is_empty());
         assert_eq!(check("Its average is 25"), ["25"]);
         assert!(unchecked_numbers("about 25", None, "").is_empty());
+    }
+
+    #[test]
+    fn a_wrong_sentence_is_replaced_by_the_facts_and_not_remembered() {
+        use crate::guard::{Lean, Scope};
+        let mut sheet = Sheet::default();
+        let text = "Revenue grew 15.06% in the last 12 months".to_string();
+        sheet.add(Scope::Micro, Lean::Good, "growth", text);
+        let loaded = Loaded {
+            focus: Focus {
+                ticker: "AAPL".to_string(),
+                context: String::new(),
+            },
+            subject: "AAPL (Apple Inc.)".to_string(),
+            sheet,
+        };
+        let run = |loaded: Option<&Loaded>, chunks: &[&str]| {
+            let mut shown = String::new();
+            let said = answer(
+                loaded,
+                "How is revenue?",
+                "How is revenue?",
+                |on_chunk| {
+                    chunks.iter().for_each(|chunk| on_chunk(chunk));
+                    Ok(chunks.concat())
+                },
+                &mut |text| shown.push_str(text),
+            );
+            (said.unwrap(), shown)
+        };
+        let footer = "\n\n[9 tokens generated in 1.00s -- 9.0 tokens/sec]";
+        let (said, shown) = run(Some(&loaded), &["Sales grew ", "15.06%.", footer]);
+        assert_eq!(
+            (said.as_str(), shown.as_str()),
+            ("Sales grew 15.06%.", "Sales grew 15.06%.")
+        );
+        let (said, shown) = run(
+            Some(&loaded),
+            &["<think>\n", "99?", "\n</think>\n\n", "It grew 25%. Good."],
+        );
+        assert!(shown.contains("LEFT OUT: 1 sentence") && !shown.contains("99"));
+        assert!(!shown.contains("It grew") && shown.contains("Good."));
+        assert!(shown.ends_with("says: Revenue grew 15.06% in the last 12 months."));
+        assert!(!said.contains("25") && said.contains("15.06%"));
+        // Nothing to check against.
+        assert_eq!(run(None, &["About 25%."]).1, "About 25%.");
     }
 }
