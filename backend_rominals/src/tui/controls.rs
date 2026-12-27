@@ -2,6 +2,7 @@ use super::keymap::{self, Command, Entry};
 use super::palette::{self, Outcome, Popup};
 use super::state::{App, MainTab};
 use crate::api::yahoo::CandleRange;
+use crate::holdings::Change;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 const INVALID_TICKER_ERROR: &str = "Ticker can only include letters, numbers, '.', '-', and '^'.";
@@ -56,6 +57,11 @@ fn choose<F>(app: &mut App, entry: Entry, fetch_quote: F) -> bool
 where
     F: Fn(&mut App, &str, bool),
 {
+    if let Some(trade) = entry.trade {
+        app.active_tab = MainTab::Portfolio;
+        app.book_changes.push(Change::Record(trade));
+        return true;
+    }
     let Some(ticker) = entry.ticker else {
         return match entry.command {
             // From the palette a tab is opened, never closed.
@@ -217,6 +223,15 @@ where
         }
         (KeyCode::Delete, _) if app.active_tab == MainTab::Watchlist => {
             app.unwatch_selected();
+            true
+        }
+        (KeyCode::Delete, _) if app.active_tab == MainTab::Portfolio => {
+            app.remove_trade();
+            true
+        }
+        (KeyCode::Home, _) if app.active_tab == MainTab::Portfolio => {
+            app.trade_to_remove = None;
+            app.trade_selected = 0;
             true
         }
         (KeyCode::Home, _) if app.active_tab == MainTab::Watchlist => {

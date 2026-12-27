@@ -4,6 +4,8 @@
 
 use super::state::{App, MainTab};
 use crate::api::yahoo::CandleRange;
+use crate::portfolio::{Trade, parse_trade};
+use chrono::Local;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +128,14 @@ pub(crate) const BINDINGS: &[Binding] = &[
         Some("Watchlist"),
     ),
     bind(
+        Command::Tab(MainTab::Portfolio),
+        "CTRL+O",
+        ctrl('o'),
+        "Portfolio: positions, gains and returns",
+        &["PORT", "PORTFOLIO", "POSITIONS"],
+        Some("Portfolio"),
+    ),
+    bind(
         Command::Refresh,
         "CTRL+R",
         ctrl('r'),
@@ -234,7 +244,11 @@ pub(crate) const OTHER_KEYS: &[(&str, &str)] = &[
     ),
     ("1-9  F1-F3", "Jump to a data section"),
     ("↑ ↓ PGUP PGDN HOME", "Scroll or select"),
-    ("DELETE", "Remove the selected stock, on the watchlist"),
+    (
+        "BUY 10 AAPL 190.50",
+        "In the palette: write a trade down (or SELL)",
+    ),
+    ("DELETE", "Remove the selected stock, or trade (twice)"),
     ("ESC", "Close this or the palette; otherwise quit"),
     ("CTRL+C", "Quit"),
 ];
@@ -251,10 +265,12 @@ pub(crate) fn command_for(event: &KeyEvent) -> Option<Command> {
 }
 
 /// What choosing a palette row does.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Entry {
     pub(crate) ticker: Option<String>,
     pub(crate) command: Option<Command>,
+    /// Writes this trade down.
+    pub(crate) trade: Option<Trade>,
     pub(crate) label: String,
     pub(crate) key: &'static str,
 }
@@ -316,6 +332,7 @@ fn commands(query: &str, ticker: Option<&str>) -> Vec<(i32, Entry)> {
                 Entry {
                     ticker: ticker.map(str::to_string),
                     command: Some(binding.command),
+                    trade: None,
                     label,
                     key: if ticker.is_none() { binding.key } else { "" },
                 },
@@ -330,14 +347,51 @@ fn load(ticker: &str, detail: &str) -> Entry {
     Entry {
         ticker: Some(ticker.to_string()),
         command: None,
+        trade: None,
         label: format!("{ticker:<8} {detail}"),
         key: "",
     }
 }
 
+/// The row for `BUY 10 AAPL 190.50`, or what is still wrong with it.
+fn trade_row(query: &str) -> Option<Entry> {
+    let first = query.split(' ').next()?;
+    if !["BUY", "BOUGHT", "SELL", "SOLD"].contains(&first) || first == query {
+        return None;
+    }
+    let (trade, label) = match parse_trade(query, Local::now().date_naive()) {
+        Ok(trade) => {
+            let side = if trade.shares > 0.0 { "bought" } else { "sold" };
+            let mut label = format!(
+                "Write down: {side} {} {} at {} {}",
+                trade.shares.abs(),
+                trade.ticker,
+                trade.price,
+                trade.currency
+            );
+            if trade.fee > 0.0 {
+                label += &format!(", fee {}", trade.fee);
+            }
+            label += &format!(", {} (no order is placed)", trade.day);
+            (Some(trade), label)
+        }
+        Err(problem) => (None, problem),
+    };
+    Some(Entry {
+        ticker: None,
+        command: None,
+        trade,
+        label,
+        key: "",
+    })
+}
+
 /// The palette's rows for what has been typed, best first.
 pub(crate) fn entries(app: &App, typed: &str) -> Vec<Entry> {
     let query = typed.trim().to_uppercase();
+    if let Some(row) = trade_row(&query) {
+        return vec![row];
+    }
     let known = |ticker: &str| {
         app.trail.iter().any(|seen| seen == ticker) || app.watchlist.iter().any(|t| t == ticker)
     };

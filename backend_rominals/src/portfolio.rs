@@ -4,7 +4,6 @@
 //! Cost is the average cost per currency, fees included, which is also the
 //! basis Canadian tax uses. Amounts in different currencies are never added
 //! without an exchange rate.
-#![allow(dead_code)] // Used by the Portfolio tab once it is in.
 
 use crate::db;
 use chrono::NaiveDate;

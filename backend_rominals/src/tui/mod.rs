@@ -5,6 +5,7 @@ mod datasets;
 pub(crate) mod indicators;
 mod keymap;
 mod palette;
+mod portfolio_tab;
 #[cfg(test)]
 mod preview;
 mod radar;
@@ -38,6 +39,7 @@ use crate::api::yahoo::{
 use crate::facts::{self, Found};
 use crate::forecast::{Forecast, Prospects};
 use crate::guard::Sheet;
+use crate::holdings::{self, Change, Report};
 use crate::quant::{self, Outlook};
 use crate::technical::{BENCHMARK, Earnings, Facts, Summary, analyze, summarize};
 use crate::watch::notes::{self, ChartNote, NotesRequest};
@@ -60,6 +62,8 @@ use view::draw_ui;
 
 const YAHOO_STREAM_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// How often the chart on screen is searched for new moves.
+/// How often the positions are priced while they are on screen.
+const PORTFOLIO_INTERVAL: Duration = Duration::from_secs(60);
 const NOTES_INTERVAL: Duration = Duration::from_secs(2 * 60);
 
 struct MlxShutdownGuard;
@@ -117,6 +121,7 @@ enum AnalysisEvent {
     Watch(WatchEvent),
     Analysts(analysts::Update),
     Radar(Box<ninjas::Panels>),
+    Portfolio(Box<Result<Report, String>>),
     /// News behind the moves on a chart.
     ChartNotes {
         ticker: String,
@@ -837,6 +842,7 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
         // The main loop handles these, because they can ring the bell.
         AnalysisEvent::Watch(_) => {}
         AnalysisEvent::Analysts(update) => app.set_analysts(update),
+        AnalysisEvent::Portfolio(result) => app.set_portfolio(*result),
         AnalysisEvent::Radar(panels) => {
             app.radar = Some(*panels);
             app.ninjas_calls_left = ninjas::calls_left();
@@ -1041,6 +1047,17 @@ fn start_chart_notes(tx: &Sender<AnalysisEvent>) -> Sender<NotesRequest> {
     ask
 }
 
+fn start_portfolio(tx: &Sender<AnalysisEvent>) -> Sender<Change> {
+    let (ask, asked) = mpsc::channel();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        holdings::run(&asked, |result| {
+            tx.send(AnalysisEvent::Portfolio(Box::new(result))).is_ok()
+        });
+    });
+    ask
+}
+
 /// A panic on the drawing thread would leave the console in raw mode with its
 /// message hidden. This puts the console back first. A panic on any other
 /// thread only ends that thread, so the screen is left alone.
@@ -1078,6 +1095,8 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let mut radar_asked: Option<Instant> = None;
         let wake_watchlist = start_watchlist(&analysis_tx);
         let ask_for_notes = start_chart_notes(&analysis_tx);
+        let book = start_portfolio(&analysis_tx);
+        let mut portfolio_asked: Option<Instant> = None;
         let mut notes_asked: Option<(String, CandleRange, Instant)> = None;
         let feeds_tx = analysis_tx.clone();
         thread::spawn(move || {
@@ -1129,6 +1148,15 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
                     app.error = Some(format!("The watchlist could not be saved: {err}"));
                 }
                 let _ = wake_watchlist.send(());
+            }
+            for change in app.book_changes.drain(..) {
+                let _ = book.send(change);
+            }
+            if app.active_tab != MainTab::Portfolio {
+                portfolio_asked = None;
+            } else if portfolio_asked.is_none_or(|time| time.elapsed() >= PORTFOLIO_INTERVAL) {
+                portfolio_asked = Some(Instant::now());
+                let _ = book.send(Change::Look);
             }
             // Only fetched while someone is looking, as calls are few.
             if app.active_tab == MainTab::Radar

@@ -10,6 +10,7 @@ use crate::api::news_store::clean_url;
 use crate::api::ninjas::Panels;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
 use crate::forecast::Forecast;
+use crate::holdings::{Change, Report};
 use crate::quant::Outlook;
 use crate::technical::{Facts, Summary};
 use crate::watch::notes::ChartNote;
@@ -50,6 +51,7 @@ pub(crate) enum MainTab {
     Technical,
     Analysts,
     Radar,
+    Portfolio,
     Summary,
 }
 
@@ -144,6 +146,13 @@ pub(crate) struct App {
     pub(crate) chart_notes: Vec<ChartNote>,
     /// The quote refresh under way, so that slow ones don't pile up.
     pub(crate) quote_in_flight: Option<(String, CandleRange)>,
+    /// The user's positions; `None` until the tab is first opened.
+    pub(crate) portfolio: Option<Result<Report, String>>,
+    pub(crate) trade_selected: usize,
+    /// Delete was pressed once on this trade.
+    pub(crate) trade_to_remove: Option<i64>,
+    /// Set by the keys; the main loop passes them to the book.
+    pub(crate) book_changes: Vec<Change>,
     /// Stocks looked at, oldest first, and the one on screen among them.
     pub(crate) trail: Vec<String>,
     pub(crate) trail_at: usize,
@@ -229,6 +238,10 @@ impl Default for App {
             unseen_moves: Vec::new(),
             chart_notes: Vec::new(),
             quote_in_flight: None,
+            portfolio: None,
+            trade_selected: 0,
+            trade_to_remove: None,
+            book_changes: Vec::new(),
             trail: Vec::new(),
             trail_at: 0,
             popup: Popup::None,
@@ -426,6 +439,38 @@ impl App {
         Some(ticker)
     }
 
+    pub(crate) fn trades(&self) -> &[crate::portfolio::Trade] {
+        match &self.portfolio {
+            Some(Ok(report)) => &report.trades,
+            _ => &[],
+        }
+    }
+
+    /// A refused change is reported without losing the positions on screen.
+    pub(crate) fn set_portfolio(&mut self, result: Result<Report, String>) {
+        match result {
+            Err(problem) if matches!(self.portfolio, Some(Ok(_))) => self.error = Some(problem),
+            result => self.portfolio = Some(result),
+        }
+        self.trade_to_remove = None;
+        self.trade_selected = self
+            .trade_selected
+            .min(self.trades().len().saturating_sub(1));
+    }
+
+    /// Removes the chosen trade when pressed a second time.
+    pub(crate) fn remove_trade(&mut self) {
+        let Some(id) = self.trades().get(self.trade_selected).map(|trade| trade.id) else {
+            return;
+        };
+        if self.trade_to_remove == Some(id) {
+            self.trade_to_remove = None;
+            self.book_changes.push(Change::Remove(id));
+        } else {
+            self.trade_to_remove = Some(id);
+        }
+    }
+
     /// Opens a tab, or goes back to the overview from it.
     pub(crate) fn toggle(&mut self, tab: MainTab) {
         match tab {
@@ -479,7 +524,7 @@ impl App {
         match self.active_tab {
             MainTab::Summary => Some(&mut self.summary.scroll),
             MainTab::Technical => Some(&mut self.technical_scroll),
-            MainTab::Watchlist | MainTab::Analysts | MainTab::Radar => None,
+            MainTab::Watchlist | MainTab::Analysts | MainTab::Radar | MainTab::Portfolio => None,
             MainTab::Market => self
                 .active_finnhub_dataset_mut()
                 .map(|dataset| &mut dataset.scroll),
@@ -501,6 +546,14 @@ impl App {
                 .analyst_selected
                 .saturating_add_signed(rows.into())
                 .min(self.analysts.len().saturating_sub(1));
+            return;
+        }
+        if self.active_tab == MainTab::Portfolio {
+            self.trade_to_remove = None;
+            self.trade_selected = self
+                .trade_selected
+                .saturating_add_signed(rows.into())
+                .min(self.trades().len().saturating_sub(1));
             return;
         }
         let max = self.scroll_max.get();

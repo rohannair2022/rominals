@@ -51,12 +51,13 @@ fn every_quit_key_quits_from_every_tab() {
     }
 }
 
-const TABS: [MainTab; 6] = [
+const TABS: [MainTab; 7] = [
     MainTab::Market,
     MainTab::Watchlist,
     MainTab::Technical,
     MainTab::Analysts,
     MainTab::Radar,
+    MainTab::Portfolio,
     MainTab::Summary,
 ];
 
@@ -68,6 +69,7 @@ fn every_tab_key_opens_its_tab_from_the_overview_and_goes_back() {
         ('b', MainTab::Analysts),
         ('g', MainTab::Radar),
         ('l', MainTab::Watchlist),
+        ('o', MainTab::Portfolio),
     ] {
         for key in [key, key.to_ascii_uppercase()] {
             let mut app = loaded();
@@ -230,6 +232,7 @@ fn every_tab_draws_its_own_screen_at_every_size() {
         MainTab::Technical => "TECHNICAL",
         MainTab::Analysts => "ANALYST",
         MainTab::Radar => "COMMODITIES",
+        MainTab::Portfolio => "PORTFOLIO",
         MainTab::Summary => "SUMMARY",
     };
     for loaded_ticker in [false, true] {
@@ -363,4 +366,53 @@ fn screen(app: &App, width: u16, height: u16) -> String {
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| draw_ui(frame, app)).unwrap();
     terminal.backend().to_string()
+}
+
+#[test]
+fn a_trade_is_written_down_from_the_palette_and_removed_on_a_second_press() {
+    use crate::holdings::Change;
+    let mut app = App::default();
+    ctrl(&mut app, 'p');
+    typed(&mut app, "buy 10 aapl");
+    // Not finished: Enter does nothing yet.
+    plain(&mut app, KeyCode::Enter);
+    assert!(app.book_changes.is_empty() && app.popup != Popup::None);
+    assert!(screen(&app, 100, 30).contains("The price is missing"));
+    typed(&mut app, " 190.5");
+    assert!(screen(&app, 100, 30).contains("no order is placed"));
+    assert_eq!(plain(&mut app, KeyCode::Enter), (true, Vec::new()));
+    assert_eq!(app.active_tab, MainTab::Portfolio);
+    let [Change::Record(trade)] = app.book_changes.as_slice() else {
+        panic!("{:?}", app.book_changes);
+    };
+    assert_eq!((trade.shares, trade.price), (10.0, 190.5));
+
+    app.book_changes.clear();
+    app.set_portfolio(Ok(crate::holdings::tests::sample()));
+    plain(&mut app, KeyCode::Delete);
+    assert!(screen(&app, 160, 40).contains("DEL again to remove"));
+    // Moving away takes it back.
+    plain(&mut app, KeyCode::Down);
+    plain(&mut app, KeyCode::Up);
+    plain(&mut app, KeyCode::Delete);
+    assert!(app.book_changes.is_empty());
+    plain(&mut app, KeyCode::Delete);
+    assert_eq!(app.book_changes, [Change::Remove(3)]);
+
+    // A refused change keeps the positions on screen.
+    app.set_portfolio(Err("sold too many".to_string()));
+    assert_eq!(app.trades().len(), 3);
+    let text = screen(&app, 160, 40);
+    for part in [
+        "sold too many",
+        "4,095.00",
+        "RY.TO",
+        "Time-weighted",
+        "SPY, same days",
+    ] {
+        assert!(text.contains(part), "{part} missing from\n{text}");
+    }
+    for (width, height) in [(1, 1), (30, 8), (80, 24), (99, 60)] {
+        screen(&app, width, height);
+    }
 }

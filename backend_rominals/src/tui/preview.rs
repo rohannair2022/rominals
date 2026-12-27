@@ -72,4 +72,7 @@ fn preview_screens() {
     app.popup = Popup::None;
     app.toggle(super::state::MainTab::Technical);
     save(&app, "technical");
+    app.set_portfolio(Ok(crate::holdings::tests::sample()));
+    app.toggle(super::state::MainTab::Portfolio);
+    save(&app, "portfolio");
 }

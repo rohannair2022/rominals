@@ -73,7 +73,11 @@ pub(crate) fn handle(app: &mut App, key: &KeyEvent) -> Outcome {
                 KeyCode::Char('p' | 'P') if ctrl => app.popup = Popup::None,
                 KeyCode::Enter => {
                     let chosen = entries.into_iter().nth((*selected).min(last));
-                    if let Some(entry) = chosen {
+                    // A row that only explains a problem can't be chosen.
+                    let does = |entry: &Entry| {
+                        entry.ticker.is_some() || entry.command.is_some() || entry.trade.is_some()
+                    };
+                    if let Some(entry) = chosen.filter(does) {
                         app.popup = Popup::None;
                         return Outcome::Chosen(entry);
                     }
@@ -143,7 +147,9 @@ fn render_palette(frame: &mut Frame, app: &App, query: &str, selected: usize) {
         Span::styled("█", theme::fg(YELLOW)),
     ];
     if query.is_empty() {
-        typed.push(dim(" a stock, a function, or both: AAPL TA"));
+        typed.push(dim(
+            " a stock, a function, both (AAPL TA), or a trade: BUY 10 AAPL 190",
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(typed)), input);
 
