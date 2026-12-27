@@ -2,6 +2,7 @@
 //! key someone already uses has changed.
 
 use super::controls::handle_event;
+use super::palette::Popup;
 use super::state::{App, MainTab};
 use super::view::draw_ui;
 use crate::api::yahoo::CandleRange;
@@ -256,4 +257,110 @@ fn every_tab_draws_its_own_screen_at_every_size() {
             }
         }
     }
+}
+
+fn typed(app: &mut App, text: &str) {
+    for c in text.chars() {
+        plain(app, KeyCode::Char(c));
+    }
+}
+
+#[test]
+fn a_ticker_a_space_and_a_function_open_it() {
+    let mut app = App::default();
+    typed(&mut app, "nvda ta");
+    assert_eq!(
+        plain(&mut app, KeyCode::Enter),
+        (true, vec![("NVDA".to_string(), true)])
+    );
+    assert_eq!(app.active_tab, MainTab::Technical);
+    assert_eq!(app.popup, Popup::None);
+    assert!(app.input.is_empty());
+}
+
+#[test]
+fn escape_closes_a_popup_before_it_quits() {
+    for open in ['p', '?'] {
+        let mut app = loaded();
+        if open == 'p' {
+            ctrl(&mut app, open);
+        } else {
+            typed(&mut app, "?");
+        }
+        assert_ne!(app.popup, Popup::None);
+        assert!(plain(&mut app, KeyCode::Esc).0);
+        assert_eq!(app.popup, Popup::None);
+        assert!(!plain(&mut app, KeyCode::Esc).0);
+        // Quitting outright works with a popup open.
+        ctrl(&mut app, 'p');
+        assert!(!ctrl(&mut app, 'c').0);
+    }
+}
+
+#[test]
+fn keys_typed_in_the_palette_do_not_reach_the_screen_below() {
+    let mut app = loaded();
+    ctrl(&mut app, 'p');
+    typed(&mut app, "12+[]?<>q");
+    ctrl(&mut app, 'd');
+    assert_eq!(app.active_finnhub_dataset_index, 0);
+    assert!(app.watchlist.is_empty() && app.input.is_empty());
+    let Popup::Palette { query, .. } = &app.popup else {
+        panic!("closed");
+    };
+    assert_eq!(query, "12+[]?<>q");
+}
+
+#[test]
+fn the_trail_goes_back_and_forward_like_a_browser() {
+    let mut app = App::default();
+    for ticker in ["A", "B", "B", "C"] {
+        typed(&mut app, ticker);
+        plain(&mut app, KeyCode::Enter);
+    }
+    assert_eq!(app.trail, ["A", "B", "C"]);
+    let went = |app: &mut App, key| plain(app, KeyCode::Char(key)).1.pop().map(|(t, _)| t);
+    assert_eq!(went(&mut app, '>'), None);
+    assert_eq!(went(&mut app, '<').as_deref(), Some("B"));
+    assert_eq!(went(&mut app, '<').as_deref(), Some("A"));
+    assert_eq!(went(&mut app, '<'), None);
+    assert_eq!(went(&mut app, '>').as_deref(), Some("B"));
+    typed(&mut app, "D");
+    plain(&mut app, KeyCode::Enter);
+    assert_eq!(app.trail, ["A", "B", "D"]);
+}
+
+#[test]
+fn popups_fit_every_size_and_show_the_real_keys() {
+    let mut app = loaded();
+    app.visit("AAPL");
+    for popup in [
+        Popup::Help { scroll: 0 },
+        Popup::Help { scroll: u16::MAX },
+        Popup::Palette {
+            query: String::new(),
+            selected: usize::MAX,
+        },
+        Popup::Palette {
+            query: "zz zz zz".to_string(),
+            selected: 3,
+        },
+    ] {
+        app.popup = popup;
+        for (width, height) in [(1, 1), (20, 4), (80, 24), (237, 56)] {
+            screen(&app, width, height);
+        }
+    }
+    app.popup = Popup::Help { scroll: 0 };
+    let help = screen(&app, 120, 50);
+    for binding in super::keymap::BINDINGS {
+        assert!(help.contains(binding.name), "{}\n{help}", binding.name);
+    }
+}
+
+fn screen(app: &App, width: u16, height: u16) -> String {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| draw_ui(frame, app)).unwrap();
+    terminal.backend().to_string()
 }

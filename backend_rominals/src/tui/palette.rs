@@ -1,0 +1,213 @@
+//! The command palette and the help screen, drawn over whatever is open.
+
+use super::controls::normalize_ticker;
+use super::keymap::{self, BINDINGS, Command, Entry, OTHER_KEYS};
+use super::state::App;
+use super::theme::{self, AMBER, DIM, VALUE, YELLOW};
+use super::view::{dim, label, panel, rows, scroll_position, value};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph};
+
+/// Longest thing that can be typed in the palette.
+const MAX_QUERY: usize = 60;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Popup {
+    #[default]
+    None,
+    Palette {
+        query: String,
+        selected: usize,
+    },
+    Help {
+        scroll: u16,
+    },
+}
+
+/// What a key pressed over a popup comes to.
+pub(crate) enum Outcome {
+    /// The popup dealt with it.
+    Done,
+    Chosen(Entry),
+    /// Not for the popup: handle it as usual.
+    Pass,
+}
+
+/// Quit keys always pass, so that nothing can trap the user.
+pub(crate) fn handle(app: &mut App, key: &KeyEvent) -> Outcome {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && matches!(key.code, KeyCode::Char('c' | 'C' | 'q' | 'Q')) {
+        return Outcome::Pass;
+    }
+    let max = app.scroll_max.get();
+    let entries = match &app.popup {
+        Popup::Palette { query, .. } => keymap::entries(app, query),
+        _ => Vec::new(),
+    };
+    match &mut app.popup {
+        Popup::None => Outcome::Pass,
+        Popup::Help { scroll } => {
+            let step = match key.code {
+                KeyCode::Up => -1,
+                KeyCode::Down => 1,
+                KeyCode::PageUp => -8,
+                KeyCode::PageDown => 8,
+                _ => {
+                    app.popup = Popup::None;
+                    return match key.code {
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?' | ' ') => Outcome::Done,
+                        _ => Outcome::Pass,
+                    };
+                }
+            };
+            *scroll = (*scroll).min(max).saturating_add_signed(step).min(max);
+            Outcome::Done
+        }
+        Popup::Palette { query, selected } => {
+            let last = entries.len().saturating_sub(1);
+            match key.code {
+                KeyCode::Esc => app.popup = Popup::None,
+                KeyCode::Char('p' | 'P') if ctrl => app.popup = Popup::None,
+                KeyCode::Enter => {
+                    let chosen = entries.into_iter().nth((*selected).min(last));
+                    if let Some(entry) = chosen {
+                        app.popup = Popup::None;
+                        return Outcome::Chosen(entry);
+                    }
+                }
+                KeyCode::Up | KeyCode::BackTab => *selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Tab => *selected = (*selected + 1).min(last),
+                KeyCode::PageUp => *selected = selected.saturating_sub(8),
+                KeyCode::PageDown => *selected = (*selected + 8).min(last),
+                KeyCode::Home => *selected = 0,
+                KeyCode::Backspace => {
+                    query.pop();
+                    *selected = 0;
+                }
+                KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                    if query.chars().count() < MAX_QUERY {
+                        query.push(c);
+                    }
+                    *selected = 0;
+                }
+                _ => {}
+            }
+            Outcome::Done
+        }
+    }
+}
+
+/// The middle of the screen, or all of a small one.
+fn window(area: Rect, width: u16, height: u16) -> Rect {
+    let (width, height) = (width.min(area.width), height.min(area.height));
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 3,
+        width,
+        height,
+    }
+}
+
+pub(super) fn render(frame: &mut Frame, app: &App) {
+    match &app.popup {
+        Popup::None => {}
+        Popup::Palette { query, selected } => render_palette(frame, app, query, *selected),
+        Popup::Help { scroll } => render_help(frame, app, *scroll),
+    }
+}
+
+fn render_palette(frame: &mut Frame, app: &App, query: &str, selected: usize) {
+    let area = window(frame.area(), 76, 20);
+    frame.render_widget(Clear, area);
+    let body = panel(
+        frame,
+        area,
+        "FIND",
+        dim("↑↓ choose  ENTER go  ESC close ").into(),
+    );
+    let [input, list] = rows(body, [Constraint::Length(2), Constraint::Min(0)]);
+    let mut typed = vec![
+        label("> "),
+        Span::styled(query.to_string(), theme::bold(YELLOW)),
+        Span::styled("█", theme::fg(YELLOW)),
+    ];
+    if query.is_empty() {
+        typed.push(dim(" a stock, a function, or both: AAPL TA"));
+    }
+    frame.render_widget(Paragraph::new(Line::from(typed)), input);
+
+    let entries = keymap::entries(app, query);
+    if entries.is_empty() {
+        frame.render_widget(Paragraph::new(dim("Nothing matches.")), list);
+        return;
+    }
+    let selected = selected.min(entries.len() - 1);
+    let height = usize::from(list.height).max(1);
+    let first = (selected + 1).saturating_sub(height);
+    let lines: Vec<Line> = entries
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(height)
+        .map(|(index, entry)| {
+            let room = usize::from(list.width).saturating_sub(entry.key.chars().count() + 1);
+            let text: String = entry.label.chars().take(room).collect();
+            if index == selected {
+                Line::styled(format!("{text:<room$} {}", entry.key), theme::block(AMBER))
+            } else {
+                Line::from(vec![value(format!("{text:<room$} ")), label(entry.key)])
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), list);
+}
+
+fn help_lines() -> Vec<Line<'static>> {
+    let row = |key: &str, name: &str, word: &str| {
+        Line::from(vec![
+            Span::styled(format!("{key:<20}"), theme::bold(YELLOW)),
+            Span::styled(format!("{name:<48}"), theme::fg(VALUE)),
+            Span::styled(word.to_string(), theme::fg(DIM)),
+        ])
+    };
+    let mut lines = vec![Line::from(label("COMMANDS"))];
+    lines.extend(
+        BINDINGS
+            .iter()
+            .map(|binding| row(binding.key, binding.name, binding.words[0])),
+    );
+    lines.push(Line::default());
+    lines.push(Line::from(label("ON EVERY SCREEN")));
+    lines.extend(OTHER_KEYS.iter().map(|(key, name)| row(key, name, "")));
+    lines
+}
+
+fn render_help(frame: &mut Frame, app: &App, scroll: u16) {
+    let lines = help_lines();
+    let area = window(frame.area(), 80, lines.len() as u16 + 1);
+    frame.render_widget(Clear, area);
+    let (scroll, hint) = scroll_position(app, scroll, lines.len(), area.height.saturating_sub(1));
+    let body = panel(frame, area, "KEYS", dim(format!("{hint}ESC close ")).into());
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
+}
+
+/// Opens the palette with a ticker already typed, for `AAPL TA`.
+pub(crate) fn open_with(app: &mut App) {
+    let query = match normalize_ticker(&app.input) {
+        Some(ticker) => format!("{ticker} "),
+        None => String::new(),
+    };
+    app.input.clear();
+    app.popup = Popup::Palette { query, selected: 0 };
+}
+
+/// The key line's commands, in the table's order.
+pub(super) fn key_line_commands() -> impl Iterator<Item = (&'static str, &'static str)> {
+    BINDINGS
+        .iter()
+        .filter(|binding| binding.command != Command::Quit)
+        .filter_map(|binding| Some((binding.key, binding.short?)))
+}

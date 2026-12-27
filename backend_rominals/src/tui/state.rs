@@ -1,5 +1,6 @@
 use super::candles;
 use super::indicators::{self, EntrySetup, Overlay};
+use super::palette::Popup;
 use crate::analysts::{Rating, Update};
 use crate::api::finnhub::{FinnhubDatasetSnapshot, finnhub_dataset_titles};
 use crate::api::google_news::{Story, key_words, same_story};
@@ -143,6 +144,11 @@ pub(crate) struct App {
     pub(crate) chart_notes: Vec<ChartNote>,
     /// The quote refresh under way, so that slow ones don't pile up.
     pub(crate) quote_in_flight: Option<(String, CandleRange)>,
+    /// Stocks looked at, oldest first, and the one on screen among them.
+    pub(crate) trail: Vec<String>,
+    pub(crate) trail_at: usize,
+    /// The palette or the help, over everything else.
+    pub(crate) popup: Popup,
     pub(crate) error: Option<String>,
 }
 
@@ -223,6 +229,9 @@ impl Default for App {
             unseen_moves: Vec::new(),
             chart_notes: Vec::new(),
             quote_in_flight: None,
+            trail: Vec::new(),
+            trail_at: 0,
+            popup: Popup::None,
             error: None,
         }
     }
@@ -390,28 +399,48 @@ impl App {
             .retain(|point| point.timestamp_ms >= cutoff);
     }
 
+    /// Remembers a stock for the way back. Going somewhere new from the middle
+    /// of the trail drops what was ahead, as in a browser.
+    pub(crate) fn visit(&mut self, ticker: &str) {
+        const LONGEST: usize = 50;
+        if self.trail.get(self.trail_at).is_some_and(|t| t == ticker) {
+            return;
+        }
+        self.trail.truncate(self.trail_at + 1);
+        self.trail.push(ticker.to_string());
+        if self.trail.len() > LONGEST {
+            self.trail.remove(0);
+        }
+        self.trail_at = self.trail.len() - 1;
+    }
+
+    /// The stock one step along the trail, if there is one that way.
+    pub(crate) fn step_trail(&mut self, forward: bool) -> Option<String> {
+        let to = if forward {
+            self.trail_at + 1
+        } else {
+            self.trail_at.checked_sub(1)?
+        };
+        let ticker = self.trail.get(to)?.clone();
+        self.trail_at = to;
+        Some(ticker)
+    }
+
+    /// Opens a tab, or goes back to the overview from it.
+    pub(crate) fn toggle(&mut self, tab: MainTab) {
+        match tab {
+            MainTab::Watchlist => self.toggle_watchlist(),
+            // From any other tab this key has always led to the overview.
+            MainTab::Summary => self.toggle_tab(),
+            _ if self.active_tab == tab => self.active_tab = MainTab::Market,
+            _ => self.active_tab = tab,
+        }
+    }
+
     pub(crate) fn toggle_tab(&mut self) {
         self.active_tab = match self.active_tab {
             MainTab::Market => MainTab::Summary,
             _ => MainTab::Market,
-        };
-    }
-
-    /// Opens the analysts' ratings, or goes back to the overview.
-    pub(crate) fn toggle_analysts(&mut self) {
-        self.active_tab = if self.active_tab == MainTab::Analysts {
-            MainTab::Market
-        } else {
-            MainTab::Analysts
-        };
-    }
-
-    /// Opens the market-wide Radar tab, or goes back to the overview.
-    pub(crate) fn toggle_radar(&mut self) {
-        self.active_tab = if self.active_tab == MainTab::Radar {
-            MainTab::Market
-        } else {
-            MainTab::Radar
         };
     }
 
@@ -429,15 +458,6 @@ impl App {
             .unwrap_or(0);
         self.analysts = update.ratings;
         self.analysts_status = Some(update.status);
-    }
-
-    /// Opens the technical analysis, or goes back to the overview.
-    pub(crate) fn toggle_technical(&mut self) {
-        self.active_tab = if self.active_tab == MainTab::Technical {
-            MainTab::Market
-        } else {
-            MainTab::Technical
-        };
     }
 
     pub(crate) fn reset_technical(&mut self) {

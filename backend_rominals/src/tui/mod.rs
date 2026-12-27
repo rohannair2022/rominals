@@ -3,6 +3,8 @@ pub(crate) mod candles;
 pub(crate) mod controls;
 mod datasets;
 pub(crate) mod indicators;
+mod keymap;
+mod palette;
 mod radar;
 #[cfg(test)]
 mod regression;
@@ -1037,9 +1039,27 @@ fn start_chart_notes(tx: &Sender<AnalysisEvent>) -> Sender<NotesRequest> {
     ask
 }
 
+/// A panic on the drawing thread would leave the console in raw mode with its
+/// message hidden. This puts the console back first. A panic on any other
+/// thread only ends that thread, so the screen is left alone.
+fn restore_terminal_on_panic() {
+    let drawing = thread::current().id();
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if thread::current().id() == drawing {
+            let _ = terminal::disable_raw_mode();
+            let _ = execute!(io::stdout(), cursor::Show, terminal::LeaveAlternateScreen);
+            report(info);
+        } else {
+            alerts::log_to_file(&format!("a background thread stopped: {info}"));
+        }
+    }));
+}
+
 pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Error>> {
     let _mlx_shutdown_guard = MlxShutdownGuard;
     let mut stdout = io::stdout();
+    restore_terminal_on_panic();
 
     terminal::enable_raw_mode()?;
     execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide)?;
@@ -1088,6 +1108,7 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         queue_model_preload(&analysis_tx);
         prefetch_shared_data();
         if let Some(ticker) = initial_ticker {
+            app.visit(&ticker);
             fetch_and_store_quote(&mut app, &ticker, &analysis_tx, true);
             last_stream_poll = Instant::now();
         } else {

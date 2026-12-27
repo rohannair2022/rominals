@@ -2,6 +2,7 @@ use super::analysts_tab;
 use super::candles;
 use super::datasets::{dataset_lines, prose_lines, short_title, wrap};
 use super::indicators::{self, Curve, Overlay, Verdict};
+use super::palette;
 use super::radar;
 use super::state::{App, MARKET_MOVERS_TITLE, MainTab, SummaryStatus};
 use super::technical;
@@ -1159,18 +1160,12 @@ fn status_line(app: &App) -> Line<'static> {
 
 fn key_line() -> Line<'static> {
     let mut spans = vec![Span::styled(" ENTER ", theme::block(UP)), value(" Go  ")];
-    for (key, action) in [
-        ("CTRL+T", "Overview / AI"),
-        ("CTRL+S", "Technical"),
-        ("CTRL+B", "Analysts"),
-        ("CTRL+G", "Radar"),
-        ("CTRL+L", "Watchlist"),
-        ("CTRL+R", "Refresh"),
+    let on_every_screen = [
         ("CTRL+D W M Y A", "Range"),
-        ("CTRL+E", "Lines"),
         ("TAB", "Data"),
         ("↑ ↓", "Scroll"),
-    ] {
+    ];
+    for (key, action) in palette::key_line_commands().chain(on_every_screen) {
         spans.push(Span::styled(format!(" {key} "), theme::block(YELLOW)));
         spans.push(value(format!(" {action}  ")));
     }
@@ -1207,6 +1202,7 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
     }
     frame.render_widget(Paragraph::new(status_line(app)), status);
     frame.render_widget(Paragraph::new(key_line()), keys);
+    palette::render(frame, app);
 }
 
 #[cfg(test)]
