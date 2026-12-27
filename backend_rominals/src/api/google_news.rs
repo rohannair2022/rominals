@@ -1407,23 +1407,37 @@ mod tests {
     fn live_sentiment() {
         crate::api::mlx::ensure_llm_ready(|_| {}).unwrap();
         let (right, all, opposite) = score_headlines("Tuning set", &labelled(TUNING), true);
+        assert!(right * 10 >= all * 8 && opposite <= 3);
+    }
+
+    /// The score on headlines the prompts were not tuned on, one at a time so
+    /// that a dashboard sharing the server hardly notices:
+    /// `cargo test live_held_out -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the local model"]
+    fn live_held_out() {
+        crate::api::mlx::ensure_llm_ready(|_| {}).unwrap();
         score_headlines(
             "Held-out set, labels unreviewed",
             &labelled(HELD_OUT),
             false,
         );
-        assert!(right * 10 >= all * 8 && opposite <= 3);
     }
 
     /// How many were right, of how many, and how many the wrong way round.
     fn score_headlines(name: &str, cases: &[Vec<&str>], show_misses: bool) -> (usize, usize, u32) {
-        let answers = run_parallel(PARALLEL_JUDGES, cases.len(), |index| {
+        // Only the held-out run hides its misses, and it can wait.
+        let (judges, purpose) = if show_misses {
+            (PARALLEL_JUDGES, Purpose::User)
+        } else {
+            (1, Purpose::Background)
+        };
+        let answers = run_parallel(judges, cases.len(), |index| {
             let case = &cases[index];
             let story = story("COMPANY", case[3], case[4], 1);
             let prompt = screen_prompt(case[1], Some(case[2]), &story);
             let answer =
-                complete_in_form(Purpose::User, &prompt, SCREEN_MAX_TOKENS, SCREEN_GRAMMAR)
-                    .unwrap();
+                complete_in_form(purpose, &prompt, SCREEN_MAX_TOKENS, SCREEN_GRAMMAR).unwrap();
             let (score, story) =
                 parse_judgement(&answer, &story, &subject(case[1], Some(case[2]))).unwrap();
             (
