@@ -1,0 +1,259 @@
+//! Holds the dashboard to its published keys and tabs. A failure here means a
+//! key someone already uses has changed.
+
+use super::controls::handle_event;
+use super::state::{App, MainTab};
+use super::view::draw_ui;
+use crate::api::yahoo::CandleRange;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use std::cell::RefCell;
+
+/// Presses a key; gives whether the dashboard keeps running and what it fetched.
+fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> (bool, Vec<(String, bool)>) {
+    let fetched = RefCell::new(Vec::new());
+    let running = handle_event(
+        app,
+        Event::Key(KeyEvent::new(code, modifiers)),
+        |_, ticker, analysis| fetched.borrow_mut().push((ticker.to_string(), analysis)),
+    );
+    (running, fetched.into_inner())
+}
+
+fn ctrl(app: &mut App, key: char) -> (bool, Vec<(String, bool)>) {
+    press(app, KeyCode::Char(key), KeyModifiers::CONTROL)
+}
+
+fn plain(app: &mut App, code: KeyCode) -> (bool, Vec<(String, bool)>) {
+    press(app, code, KeyModifiers::NONE)
+}
+
+fn loaded() -> App {
+    App {
+        active_ticker: Some("AAPL".to_string()),
+        ..App::default()
+    }
+}
+
+#[test]
+fn every_quit_key_quits_from_every_tab() {
+    for tab in TABS {
+        for (code, modifiers) in [
+            (KeyCode::Esc, KeyModifiers::NONE),
+            (KeyCode::Char('q'), KeyModifiers::CONTROL),
+            (KeyCode::Char('Q'), KeyModifiers::CONTROL),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let mut app = loaded();
+            app.active_tab = tab;
+            assert!(!press(&mut app, code, modifiers).0, "{tab:?} {code:?}");
+        }
+    }
+}
+
+const TABS: [MainTab; 6] = [
+    MainTab::Market,
+    MainTab::Watchlist,
+    MainTab::Technical,
+    MainTab::Analysts,
+    MainTab::Radar,
+    MainTab::Summary,
+];
+
+#[test]
+fn every_tab_key_opens_its_tab_from_the_overview_and_goes_back() {
+    for (key, tab) in [
+        ('t', MainTab::Summary),
+        ('s', MainTab::Technical),
+        ('b', MainTab::Analysts),
+        ('g', MainTab::Radar),
+        ('l', MainTab::Watchlist),
+    ] {
+        for key in [key, key.to_ascii_uppercase()] {
+            let mut app = loaded();
+            assert_eq!(ctrl(&mut app, key), (true, Vec::new()));
+            assert_eq!(app.active_tab, tab);
+            assert_eq!(ctrl(&mut app, key), (true, Vec::new()));
+            assert_eq!(app.active_tab, MainTab::Market);
+            assert!(app.input.is_empty());
+        }
+    }
+}
+
+#[test]
+fn every_range_key_sets_its_range_and_refetches_without_analysis() {
+    for (key, range) in [
+        ('d', CandleRange::Day),
+        ('w', CandleRange::Week),
+        ('m', CandleRange::Month),
+        ('y', CandleRange::Year),
+        ('a', CandleRange::All),
+    ] {
+        let mut app = loaded();
+        app.yahoo_range = if range == CandleRange::Day {
+            CandleRange::Week
+        } else {
+            CandleRange::Day
+        };
+        assert_eq!(
+            ctrl(&mut app, key),
+            (true, vec![("AAPL".to_string(), false)])
+        );
+        assert_eq!(app.yahoo_range, range);
+        // The same range again fetches nothing.
+        assert_eq!(ctrl(&mut app, key), (true, Vec::new()));
+    }
+}
+
+#[test]
+fn enter_loads_the_typed_ticker_and_refuses_an_empty_one() {
+    let mut app = App::default();
+    for c in "brk-b".chars() {
+        plain(&mut app, KeyCode::Char(c));
+    }
+    assert_eq!(app.input, "BRK-B");
+    plain(&mut app, KeyCode::Backspace);
+    assert_eq!(app.input, "BRK-");
+    plain(&mut app, KeyCode::Char('A'));
+    assert_eq!(
+        plain(&mut app, KeyCode::Enter),
+        (true, vec![("BRK-A".to_string(), true)])
+    );
+    assert!(app.input.is_empty() && app.error.is_none());
+    assert_eq!(plain(&mut app, KeyCode::Enter), (true, Vec::new()));
+    assert!(app.error.is_some());
+}
+
+#[test]
+fn every_letter_and_ticker_sign_can_be_typed() {
+    for c in ('a'..='z').chain(['0', '.', '-', '^']) {
+        let mut app = loaded();
+        assert_eq!(plain(&mut app, KeyCode::Char(c)), (true, Vec::new()));
+        assert_eq!(app.input, c.to_ascii_uppercase().to_string());
+        assert_eq!(app.active_tab, MainTab::Market);
+    }
+}
+
+#[test]
+fn every_section_key_moves_to_its_section() {
+    let mut app = App::default();
+    let count = app.finnhub_datasets.len();
+    assert!(count >= 9);
+    for digit in 1..=9 {
+        plain(&mut app, KeyCode::Char(char::from(b'0' + digit)));
+        assert_eq!(app.active_finnhub_dataset_index, usize::from(digit) - 1);
+    }
+    for (index, key) in [(0, 1), (1, 2), (2, 3)] {
+        plain(&mut app, KeyCode::F(key));
+        assert_eq!(app.active_finnhub_dataset_index, index);
+    }
+    for (code, modifiers, step) in [
+        (KeyCode::Tab, KeyModifiers::NONE, 1),
+        (KeyCode::Right, KeyModifiers::NONE, 1),
+        (KeyCode::Char(']'), KeyModifiers::NONE, 1),
+        (KeyCode::Tab, KeyModifiers::SHIFT, -1),
+        (KeyCode::BackTab, KeyModifiers::SHIFT, -1),
+        (KeyCode::Left, KeyModifiers::NONE, -1),
+        (KeyCode::Char('['), KeyModifiers::NONE, -1),
+    ] {
+        app.set_active_finnhub_dataset_index(4);
+        press(&mut app, code, modifiers);
+        assert_eq!(app.active_finnhub_dataset_index as i32, 4 + step);
+        assert!(app.input.is_empty());
+    }
+}
+
+#[test]
+fn scroll_keys_move_by_their_published_steps() {
+    let mut app = loaded();
+    app.active_tab = MainTab::Technical;
+    app.scroll_max.set(100);
+    for (code, expected) in [
+        (KeyCode::Down, 1),
+        (KeyCode::PageDown, 9),
+        (KeyCode::Up, 8),
+        (KeyCode::PageUp, 0),
+        (KeyCode::PageDown, 8),
+        (KeyCode::Home, 0),
+    ] {
+        plain(&mut app, code);
+        assert_eq!(app.technical_scroll, expected, "{code:?}");
+    }
+}
+
+#[test]
+fn watchlist_keys_add_select_open_and_remove() {
+    let mut app = loaded();
+    plain(&mut app, KeyCode::Char('+'));
+    assert_eq!(app.watchlist, ["AAPL"]);
+    for c in "msft".chars() {
+        plain(&mut app, KeyCode::Char(c));
+    }
+    plain(&mut app, KeyCode::Char('+'));
+    assert!(app.watchlist.contains(&"MSFT".to_string()) && app.input.is_empty());
+    ctrl(&mut app, 'l');
+    plain(&mut app, KeyCode::Home);
+    let first = app.watchlist[0].clone();
+    assert_eq!(
+        plain(&mut app, KeyCode::Enter),
+        (true, vec![(first.clone(), true)])
+    );
+    assert_eq!(app.active_tab, MainTab::Market);
+    // Delete does nothing anywhere but on the watchlist.
+    plain(&mut app, KeyCode::Delete);
+    assert_eq!(app.watchlist.len(), 2);
+    ctrl(&mut app, 'l');
+    plain(&mut app, KeyCode::Home);
+    plain(&mut app, KeyCode::Delete);
+    assert!(app.watchlist.len() == 1 && !app.watchlist.contains(&first));
+}
+
+#[test]
+fn refresh_and_movers_keys_work_and_do_not_type() {
+    let mut app = loaded();
+    assert_eq!(
+        ctrl(&mut app, 'r'),
+        (true, vec![("AAPL".to_string(), true)])
+    );
+    app.new_movers = 3;
+    app.set_active_finnhub_dataset_index(5);
+    ctrl(&mut app, 'n');
+    assert_eq!((app.new_movers, app.active_finnhub_dataset_index), (0, 0));
+    assert!(app.input.is_empty());
+}
+
+#[test]
+fn every_tab_draws_its_own_screen_at_every_size() {
+    let title = |tab| match tab {
+        MainTab::Market => "COMPANY DATA",
+        MainTab::Watchlist => "WATCHLIST",
+        MainTab::Technical => "TECHNICAL",
+        MainTab::Analysts => "ANALYST",
+        MainTab::Radar => "COMMODITIES",
+        MainTab::Summary => "SUMMARY",
+    };
+    for loaded_ticker in [false, true] {
+        for tab in TABS {
+            for (width, height) in [(1, 1), (40, 12), (80, 24), (120, 30), (190, 45), (237, 56)] {
+                let mut app = if loaded_ticker {
+                    loaded()
+                } else {
+                    App::default()
+                };
+                app.active_tab = tab;
+                let mut terminal =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                        .unwrap();
+                terminal.draw(|frame| draw_ui(frame, &app)).unwrap();
+                let screen = terminal.backend().to_string();
+                if width >= 80 {
+                    // Below the menu bar, which names every tab.
+                    let body: String = screen.lines().skip(4).collect::<Vec<_>>().join("\n");
+                    assert!(
+                        body.to_uppercase().contains(title(tab)),
+                        "{tab:?} at {width}x{height}\n{screen}"
+                    );
+                }
+            }
+        }
+    }
+}

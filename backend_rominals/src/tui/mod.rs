@@ -4,6 +4,8 @@ pub(crate) mod controls;
 mod datasets;
 pub(crate) mod indicators;
 mod radar;
+#[cfg(test)]
+mod regression;
 mod state;
 mod technical;
 mod theme;
