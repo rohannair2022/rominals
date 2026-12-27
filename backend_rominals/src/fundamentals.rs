@@ -614,6 +614,30 @@ impl CompanyFacts {
             .max_by_key(|fact| fact.filed)
     }
 
+    /// Whether the newest accounts have a line under one of these tags.
+    fn has_lately(&self, tags: &[&str], as_of: NaiveDate) -> bool {
+        let Some(newest) = self.newest_period(as_of) else {
+            return false;
+        };
+        tags.iter()
+            .filter_map(|tag| self.facts.get(*tag))
+            .flatten()
+            .any(|fact| fact.filed <= as_of && (newest - fact.end).num_days() < 400)
+    }
+
+    /// Takes customers' deposits, or reports income the way banks do.
+    pub(crate) fn looks_like_a_bank(&self, as_of: NaiveDate) -> bool {
+        self.has_lately(
+            &["Deposits", "DepositsFromCustomers", "NoninterestIncome"],
+            as_of,
+        )
+    }
+
+    /// Earns insurance premiums.
+    pub(crate) fn looks_like_an_insurer(&self, as_of: NaiveDate) -> bool {
+        self.has_lately(&["PremiumsEarnedNet"], as_of)
+    }
+
     /// The days on which accounts were filed, oldest first.
     pub(crate) fn filing_days(&self, as_of: NaiveDate) -> Vec<NaiveDate> {
         let mut days: Vec<NaiveDate> = MAIN_FLOWS

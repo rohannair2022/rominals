@@ -120,7 +120,8 @@ pub(crate) enum Kind {
 
 impl Kind {
     /// From Yahoo's `instrumentType`, the SEC's industry code and the name.
-    /// The code can be missing, so an unknown bank may pass as a company.
+    /// The code can be missing, so an unknown bank may pass as a company; the
+    /// report also looks for deposits and premiums in its accounts.
     pub(crate) fn new(instrument: &str, industry: Option<u32>, name: &str) -> Self {
         if matches!(instrument, "ETF" | "MUTUALFUND" | "CLOSEDENDFUND") {
             let name = name.to_ascii_lowercase();

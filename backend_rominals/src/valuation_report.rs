@@ -1246,6 +1246,16 @@ fn implied(books: &Books, model: &Result<Model, String>, price: f64) -> Vec<Impl
 
 /// Works out the whole report.
 pub(crate) fn build(facts: &CompanyFacts, market: &Market) -> Report {
+    // Without an industry code a bank would pass as a company.
+    let kind = match market.kind {
+        Kind::Company if facts.looks_like_a_bank(market.today) => Kind::Bank,
+        Kind::Company if facts.looks_like_an_insurer(market.today) => Kind::Insurer,
+        kind => kind,
+    };
+    let market = &Market {
+        kind,
+        ..market.clone()
+    };
     let books = Books {
         facts,
         day: market.today,
@@ -1640,6 +1650,32 @@ mod tests {
         let nothing = build(&CompanyFacts::default(), &made_up_market(&closes));
         assert!(nothing.cases.is_err() && nothing.newest.is_none());
         assert!(nothing.quality.iter().all(|line| line.value.is_err()));
+    }
+
+    #[test]
+    fn a_bank_is_known_by_its_deposits() {
+        let row = |start: Option<&str>, value: f64| {
+            let mut row = serde_json::json!({"end": "2025-12-31", "val": value, "form": "10-K",
+                "filed": "2026-02-15", "accn": "a"});
+            if let Some(start) = start {
+                row["start"] = serde_json::json!(start);
+            }
+            serde_json::json!({"units": {"USD": [row]}})
+        };
+        let body = serde_json::json!({"cik": 1, "entityName": "Bank", "facts": {"us-gaap": {
+            "Deposits": row(None, 9e9), "NetIncomeLoss": row(Some("2025-01-01"), 1e8),
+        }}});
+        let facts = CompanyFacts::parse(body.to_string().as_bytes()).unwrap();
+        let market = Market {
+            industry: None,
+            ..made_up_market(&[])
+        };
+        let report = build(&facts, &market);
+        assert_eq!(
+            report.cases.unwrap_err(),
+            Decline::Bank.to_string(),
+            "without an industry code"
+        );
     }
 
     #[test]
