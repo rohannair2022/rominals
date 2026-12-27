@@ -2,6 +2,7 @@ use super::candles;
 use super::datasets::{dataset_lines, prose_lines, short_title, wrap};
 use super::indicators::{self, Curve, Overlay, Verdict};
 use super::state::{App, MARKET_MOVERS_TITLE, MainTab, SummaryStatus, YahooLivePoint};
+use super::technical;
 use super::theme::{self, AMBER, DIM, DOWN, UP, VALUE, YELLOW};
 use super::watchlist;
 use crate::api::fmp::DAILY_CALLS;
@@ -145,7 +146,7 @@ pub(super) fn panel(frame: &mut Frame, area: Rect, title: &str, right: Line<'sta
 
 /// Clamps a stored scroll position to the content. Returns it with the last
 /// line number visible, for the panel title.
-fn scroll_position(app: &App, stored: u16, lines: usize, height: u16) -> (u16, String) {
+pub(super) fn scroll_position(app: &App, stored: u16, lines: usize, height: u16) -> (u16, String) {
     let max = lines.saturating_sub(usize::from(height));
     app.scroll_max.set(max.min(usize::from(u16::MAX)) as u16);
     let scroll = usize::from(stored).min(max);
@@ -311,7 +312,7 @@ fn live_price_points(points: &[YahooLivePoint]) -> Vec<(f64, f64)> {
         .collect()
 }
 
-fn padded_bounds(values: &[f64]) -> Option<(f64, f64)> {
+pub(super) fn padded_bounds(values: &[f64]) -> Option<(f64, f64)> {
     if values.is_empty() {
         return None;
     }
@@ -957,6 +958,8 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
         Span::raw(" "),
         tab(" WATCHLIST ", MainTab::Watchlist),
         Span::raw(" "),
+        tab(technical::tab_title(app), MainTab::Technical),
+        Span::raw(" "),
         tab(summary_title, MainTab::Summary),
     ]);
     if let Some(ticker) = app.unseen_moves.last()
@@ -1073,9 +1076,10 @@ fn key_line() -> Line<'static> {
     let mut spans = vec![Span::styled(" ENTER ", theme::block(UP)), value(" Go  ")];
     for (key, action) in [
         ("CTRL+T", "Market / AI"),
+        ("CTRL+S", "Technical"),
         ("CTRL+L", "Watchlist"),
         ("CTRL+R", "Refresh"),
-        ("CTRL+D W M Y A", "Chart range"),
+        ("CTRL+D W M Y A", "Range"),
         ("CTRL+E", "Indicators"),
         ("TAB", "Next data"),
         ("↑ ↓", "Scroll"),
@@ -1109,6 +1113,7 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
     match app.active_tab {
         MainTab::Market => render_market_view(frame, app, body),
         MainTab::Watchlist => watchlist::render_tab(frame, app, body),
+        MainTab::Technical => technical::render_tab(frame, app, body),
         MainTab::Summary => render_summary_tab(frame, app, body),
     }
     frame.render_widget(Paragraph::new(status_line(app)), status);

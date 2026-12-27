@@ -4,6 +4,7 @@ mod ask;
 mod env;
 mod forecast;
 mod quant;
+mod technical;
 mod tui;
 mod watch;
 

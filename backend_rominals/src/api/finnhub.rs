@@ -53,6 +53,8 @@ pub struct FinnhubSnapshot {
     pub datasets: Vec<FinnhubDatasetSnapshot>,
     /// `None` when Finnhub could not be asked.
     pub prospects: Option<Prospects>,
+    /// The next earnings report, if one is listed.
+    pub next_earnings: Option<NaiveDate>,
     /// FMP calls left today, with an FMP key.
     pub fmp_calls_left: Option<u32>,
 }
@@ -216,8 +218,13 @@ impl FinnhubClient {
     }
 
     /// The next earnings date, analyst ratings, price target and valuation, as
-    /// text for the panel and the model, and what a forecast needs of them.
-    fn outlook(&self, symbol: &str, past: &Value) -> Result<(String, Prospects), String> {
+    /// text for the panel and the model, what a forecast needs of them, and
+    /// that earnings date.
+    fn outlook(
+        &self,
+        symbol: &str,
+        past: &Value,
+    ) -> Result<(String, Prospects, Option<NaiveDate>), String> {
         let today = Utc::now().date_naive();
         let ahead = today + ChronoDuration::days(EARNINGS_AHEAD_DAYS);
         let symbol_param = || ("symbol", symbol.to_string());
@@ -250,6 +257,11 @@ impl FinnhubClient {
             &known(&metrics),
             past,
         );
+        let report = earnings
+            .as_ref()
+            .ok()
+            .and_then(|data| next_earnings(data, today))
+            .map(|(date, _)| date);
         let section =
             |title: &str, data: Result<Value, _>, text: &dyn Fn(&Value) -> Option<String>| {
                 let text = match data {
@@ -271,7 +283,7 @@ impl FinnhubClient {
             ));
         }
         sections.push(section("VALUATION AND GROWTH", metrics, &valuation_text));
-        Ok((sections.join("\n\n"), prospects))
+        Ok((sections.join("\n\n"), prospects, report))
     }
 
     fn get_json(
@@ -352,9 +364,9 @@ pub fn fetch_finnhub_snapshot(symbol: &str) -> Result<FinnhubSnapshot, Box<dyn E
     });
     let surprises = client.earnings_surprises(&symbol);
     let past = surprises.as_ref().ok().cloned().unwrap_or_default();
-    let (outlook, prospects) = match client.outlook(&symbol, &past) {
-        Ok((text, prospects)) => (Ok(text), Some(prospects)),
-        Err(error) => (Err(error), None),
+    let (outlook, prospects, next_earnings) = match client.outlook(&symbol, &past) {
+        Ok((text, prospects, report)) => (Ok(text), Some(prospects), report),
+        Err(error) => (Err(error), None, None),
     };
     push_text(&mut datasets, OUTLOOK_TITLE, outlook);
     push_text(
@@ -418,6 +430,7 @@ pub fn fetch_finnhub_snapshot(symbol: &str) -> Result<FinnhubSnapshot, Box<dyn E
         micro_context,
         datasets,
         prospects,
+        next_earnings,
         fmp_calls_left: fmp::calls_left(),
     })
 }
@@ -467,15 +480,19 @@ fn push_text(
     });
 }
 
-fn next_earnings_text(data: &Value, today: NaiveDate) -> Option<String> {
-    let (date, row) = data["earningsCalendar"]
+fn next_earnings(data: &Value, today: NaiveDate) -> Option<(NaiveDate, &Value)> {
+    data["earningsCalendar"]
         .as_array()?
         .iter()
         .filter_map(|row| {
             let date = NaiveDate::parse_from_str(row["date"].as_str()?, "%Y-%m-%d").ok()?;
             (date >= today).then_some((date, row))
         })
-        .min_by_key(|(date, _)| *date)?;
+        .min_by_key(|(date, _)| *date)
+}
+
+fn next_earnings_text(data: &Value, today: NaiveDate) -> Option<String> {
+    let (date, row) = next_earnings(data, today)?;
     let when = match (date - today).num_days() {
         0 => "today".to_string(),
         1 => "tomorrow".to_string(),
@@ -1012,7 +1029,7 @@ mod tests {
         for ticker in tickers.split(',') {
             use crate::api::yahoo::{CandleRange, fetch_daily_candles, fetch_quote_snapshot};
             let past = client.earnings_surprises(ticker).unwrap_or_default();
-            let (text, prospects) = client.outlook(ticker, &past).unwrap();
+            let (text, prospects, _) = client.outlook(ticker, &past).unwrap();
             let quote = fetch_quote_snapshot(ticker, CandleRange::Day).unwrap();
             let price = quote.meta.regular_market_price.unwrap();
             let yearly = crate::quant::yearly_move(&fetch_daily_candles(ticker).unwrap());

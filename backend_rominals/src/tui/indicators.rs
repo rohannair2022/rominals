@@ -53,9 +53,9 @@ impl Curve {
 
 /// The MACD line and its signal line, at the newest candle.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Macd {
-    pub(super) line: f64,
-    pub(super) signal: f64,
+pub(crate) struct Macd {
+    pub(crate) line: f64,
+    pub(crate) signal: f64,
 }
 
 pub(super) fn curves(candles: &[Candle], overlay: Overlay) -> Vec<Curve> {
@@ -265,7 +265,7 @@ pub(crate) fn latest_rsi(candles: &[Candle]) -> Option<f64> {
     Some(100.0 * gain / (gain + loss))
 }
 
-pub(super) fn latest_macd(candles: &[Candle]) -> Option<Macd> {
+pub(crate) fn latest_macd(candles: &[Candle]) -> Option<Macd> {
     let closes = closes(candles);
     let line: Vec<f64> = ema(&closes, MACD_FAST)
         .into_iter()

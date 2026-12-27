@@ -134,6 +134,10 @@ where
             app.toggle_tab();
             true
         }
+        (KeyCode::Char('s' | 'S'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.toggle_technical();
+            true
+        }
         (KeyCode::Char(c @ '1'..='9'), _) => {
             let index = (c as usize) - ('1' as usize);
             if index < app.finnhub_datasets.len() {
@@ -264,6 +268,23 @@ mod tests {
 
         assert!(keep_running);
         assert!(called.get());
+    }
+
+    #[test]
+    fn ctrl_s_opens_and_closes_the_technical_tab() {
+        let mut app = App::default();
+        let press = |app: &mut App| {
+            let event = Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+            handle_event(app, event, |_app, _ticker, _run_analysis| {})
+        };
+        assert!(press(&mut app));
+        assert_eq!(app.active_tab, MainTab::Technical);
+        app.scroll_max.set(5);
+        app.scroll_by(2);
+        assert_eq!(app.technical_scroll, 2);
+        assert!(press(&mut app));
+        assert_eq!(app.active_tab, MainTab::Market);
+        assert!(app.input.is_empty());
     }
 
     #[test]

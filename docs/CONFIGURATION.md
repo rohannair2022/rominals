@@ -311,6 +311,7 @@ answers are shown instead.
 | Type a ticker, then `Enter` | Load a stock and run the AI analysis |
 | `Ctrl+R` | Refresh the current stock and rerun the analysis |
 | `Ctrl+T` | Switch between the Market and AI Summary tabs |
+| `Ctrl+S` | Open or close the Technical tab |
 | `Tab` / `Shift+Tab`, `←` / `→`, `[` / `]` | Next or previous section |
 | `1`-`9` | Jump to one of the first nine sections |
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
@@ -321,6 +322,45 @@ answers are shown instead.
 | `Delete` | Remove the selected stock, on the watchlist |
 | `↑` / `↓`, `PageUp` / `PageDown`, `Home` | Scroll |
 | `Esc`, `Ctrl+C` or `Ctrl+Q` | Quit |
+
+### Technical analysis
+
+Loading a ticker also fills the Technical tab (`Ctrl+S`), for long trades held
+about five trading days. It uses up to three years of finished daily candles,
+adjusted for splits but not dividends, so today's prices count only once
+Yahoo's day is over (around midnight, New York time, for US stocks). If the
+data is stale or has impossible prices, it says so and shows nothing else.
+
+- **SETUP**: the price fell below the prior week's low, then closed back above
+  it in the same week, within the last five days. Entry is that close, the stop
+  is the low of the dip minus half the ATR, and the target is the nearest
+  resistance above: a zone, the prior week's high or the 52-week high. Under
+  2:1 reward to risk it is rejected. It ends when the stop or target is hit.
+  The tab then reads `TECHNICAL (SETUP)`. `NONE` is the usual result.
+- **BIAS**: adds up the trend, swings, strength against SPY, MACD, RSI, volume
+  and nearby levels, with the three strongest reasons and the best argument
+  against it. `WRONG AT` is the price that proves it wrong.
+- **TREND**: `UP` when the close is above the 50-day average and that is above
+  the 200-day; `DOWN` when both are the other way round.
+- **SUPPORT** and **RESISTANCE**: prices where at least two swing highs or lows
+  of the last year lie within half an ATR. A swing counts only after three more
+  days have closed.
+- **EARNINGS**: from Finnhub. A report within seven days becomes the main risk
+  of a setup; `unverified` means none is listed.
+- **IN WORDS**: the local model's summary. Every number in it must be in the
+  facts, or it is asked once more and then marked `UNVERIFIED`. The check can't
+  tell whether a number was used for the right thing, so trust the figures above
+  it over the text.
+
+On terminals at least 110 columns wide, a chart of the last 60 days shows up to
+six labelled levels.
+
+Replayed over about four years for 30 large US stocks and funds, the setup came
+up 174 times; most reclaims were rejected for too little reward. 49% made money,
+with an average gain of 0.29 times the risk (standard error 0.13), or 0.77% a
+trade against 0.45% for any five days. That is weak evidence: the trades
+overlap, costs are left out, and the stocks were picked today, knowing they did
+well. To repeat it: `cargo test --release setup_backtest -- --ignored --nocapture`.
 
 ### TA verdict
 
