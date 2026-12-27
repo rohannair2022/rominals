@@ -938,6 +938,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn simple_averages_and_volume_use_the_right_days() {
+        let prices: Vec<_> = (1..=30).map(f64::from).map(|c| (c, c, c)).collect();
+        let mut days = bars("2026-12-23", &prices);
+        // The last four closes are 27, 28, 29 and 30.
+        assert_eq!(simple_average(&days, 4), Some(28.5));
+        assert_eq!(simple_average(&days, 30), Some(15.5));
+        assert_eq!(simple_average(&days, 31), None);
+
+        // 19 of the 20 days before the last had 1000 and one had 3000, so the
+        // usual is 1100. Neither the last day nor the 21st before it counts.
+        days[29].volume = Some(2200.0);
+        days[9].volume = Some(3000.0);
+        days[8].volume = Some(1e9);
+        assert_eq!(volume_ratio(&days), Some(2.0));
+        assert_eq!(volume_ratio(&days[..20]), None);
+        days[15].volume = None;
+        assert_eq!(volume_ratio(&days), None);
+    }
+
+    #[test]
     fn a_swing_counts_only_after_three_more_candles_have_closed() {
         let mut prices = vec![(11.0, 9.0, 10.0); 10];
         prices[6] = (15.0, 9.0, 10.0);

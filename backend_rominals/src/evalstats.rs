@@ -755,6 +755,16 @@ mod tests {
         assert!((lucky - 0.2 * (0.422_784 * 1.281_552 + (1.0 - 0.422_784) * 1.789_2)).abs() < 1e-4);
         assert_eq!(lucky_sharpe(0.04, 1), 0.0);
 
+        // The worked example in Bailey and Lopez de Prado: a yearly ratio of
+        // 2.5 over 1250 days, 46 tries with variance 1/2, gives 0.9505.
+        let example = Moments {
+            sharpe: 2.5 / 250.0_f64.sqrt(),
+            skew: -3.0,
+            kurtosis: 10.0,
+        };
+        let printed = deflated_sharpe(example, 1250, 0.5 / 250.0, 46).unwrap();
+        assert!((printed - 0.9505).abs() < 1e-4, "{printed}");
+
         let mut draws = Draws(6);
         for round in 0..50 {
             let list = draws.list(30 + round);
