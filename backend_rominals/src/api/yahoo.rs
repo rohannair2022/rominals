@@ -60,6 +60,8 @@ pub struct Meta {
     pub long_name: Option<String>,
     pub short_name: Option<String>,
     pub regular_market_price: Option<f64>,
+    /// When that price was traded.
+    pub regular_market_time: Option<i64>,
     pub chart_previous_close: Option<f64>,
     pub regular_market_day_high: Option<f64>,
     pub regular_market_day_low: Option<f64>,

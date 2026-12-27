@@ -1,6 +1,7 @@
 //! The command palette and the help screen, drawn over whatever is open.
 
 use super::controls::normalize_ticker;
+use super::explain;
 use super::keymap::{self, BINDINGS, Command, Entry, OTHER_KEYS};
 use super::state::App;
 use super::theme::{self, AMBER, DIM, VALUE, YELLOW};
@@ -25,6 +26,10 @@ pub(crate) enum Popup {
     Help {
         scroll: u16,
     },
+    /// The figures on the open tab, one of them explained.
+    Explain {
+        selected: usize,
+    },
 }
 
 /// What a key pressed over a popup comes to.
@@ -47,8 +52,30 @@ pub(crate) fn handle(app: &mut App, key: &KeyEvent) -> Outcome {
         Popup::Palette { query, .. } => keymap::entries(app, query),
         _ => Vec::new(),
     };
+    let figures = match app.popup {
+        Popup::Explain { .. } => explain::items(app).len(),
+        _ => 0,
+    };
     match &mut app.popup {
         Popup::None => Outcome::Pass,
+        Popup::Explain { selected } => {
+            let last = figures.saturating_sub(1);
+            *selected = match key.code {
+                KeyCode::Up => selected.saturating_sub(1),
+                KeyCode::Down => (*selected + 1).min(last),
+                KeyCode::PageUp => selected.saturating_sub(8),
+                KeyCode::PageDown => (*selected + 8).min(last),
+                KeyCode::Home => 0,
+                _ => {
+                    app.popup = Popup::None;
+                    return match key.code {
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('=' | ' ') => Outcome::Done,
+                        _ => Outcome::Pass,
+                    };
+                }
+            };
+            Outcome::Done
+        }
         Popup::Help { scroll } => {
             let step = match key.code {
                 KeyCode::Up => -1,
@@ -129,6 +156,12 @@ pub(super) fn render(frame: &mut Frame, app: &App) {
         Popup::None => {}
         Popup::Palette { query, selected } => render_palette(frame, app, query, *selected),
         Popup::Help { scroll } => render_help(frame, app, *scroll),
+        Popup::Explain { selected } => {
+            let area = window(frame, 78, 34);
+            let close = dim("↑↓ choose  ESC close ").into();
+            let body = panel(frame, area, "WHAT IS THIS NUMBER", close);
+            explain::render(frame, app, body, *selected);
+        }
     }
 }
 

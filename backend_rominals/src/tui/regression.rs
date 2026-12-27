@@ -344,6 +344,8 @@ fn popups_fit_every_size_and_show_the_real_keys() {
     let mut app = loaded();
     app.visit("AAPL");
     for popup in [
+        Popup::Explain { selected: 0 },
+        Popup::Explain { selected: 99 },
         Popup::Help { scroll: 0 },
         Popup::Help { scroll: u16::MAX },
         Popup::Palette {

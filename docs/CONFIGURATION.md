@@ -446,6 +446,7 @@ answers are shown instead.
 | `Ctrl+P` | Find a command, a stock or both: `AAPL TA`. Also where trades and theses are written down |
 | `Space` after a ticker | The same, with the ticker filled in |
 | `?` | Every key, from the same table the program uses |
+| `=` | What each number on the tab is: how it is worked out, its source, its age and how far to trust it |
 | `<` / `>` | The stock before or after this one |
 | `Ctrl+O` | Open or close the Portfolio tab |
 | `Ctrl+K` | Open or close the Journal tab |

@@ -63,8 +63,10 @@ fn note(signal: Signal) -> &'static str {
 }
 
 fn lines(width: usize) -> Vec<Line<'static>> {
-    let intro =
-        format!("{INTRO} {TRIALS} things were tried, so one or two would look good by luck.");
+    let intro = format!(
+        "{INTRO} {TRIALS} things were tried, and luck alone would take about {} past a 95% test.",
+        TRIALS / 20 + 1
+    );
     let mut lines: Vec<Line> = wrap(&intro, width)
         .into_iter()
         .map(|line| Line::from(dim(line)))

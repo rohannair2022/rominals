@@ -121,6 +121,7 @@ where
             }
         }
         Command::Palette => palette::open_with(app),
+        Command::Explain => app.popup = Popup::Explain { selected: 0 },
         Command::Help => app.popup = Popup::Help { scroll: 0 },
         Command::Quit => return false,
     }

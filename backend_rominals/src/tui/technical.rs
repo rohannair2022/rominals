@@ -151,7 +151,10 @@ fn fact_lines(facts: &Facts, width: usize) -> Vec<Line<'static>> {
 
     lines.push(Line::from(vec![
         name("CHART"),
-        Span::styled(facts.bias.bias(), theme::bold(color(facts.bias))),
+        Span::styled(
+            facts.bias.bias().trim_start_matches("CHART "),
+            theme::bold(color(facts.bias)),
+        ),
         evidence_tab::tag(bias_signal(facts.bias)),
     ]));
     for reason in &facts.reasons {
@@ -416,17 +419,20 @@ fn side_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let trend = facts.trend;
     lines.push(Line::from(vec![
         name("DAILY CHART"),
-        Span::styled(facts.bias.bias(), theme::bold(color(facts.bias))),
+        Span::styled(
+            facts.bias.bias().trim_start_matches("CHART "),
+            theme::bold(color(facts.bias)),
+        ),
         evidence_tab::tag(bias_signal(facts.bias)),
-    ]));
-    lines.push(Line::from(vec![
-        name("TREND"),
-        Span::styled(trend.trend(), theme::bold(color(trend))),
     ]));
     for reason in &facts.reasons {
         lines.extend(entry("", &format!("- {reason}"), VALUE, width));
     }
     lines.extend(entry("AGAINST IT", &facts.counter, YELLOW, width));
+    lines.push(Line::from(vec![
+        name("TREND"),
+        Span::styled(trend.trend(), theme::bold(color(trend))),
+    ]));
     lines.push(Line::default());
     lines.extend(setup_lines(facts, width));
     lines.push(Line::default());

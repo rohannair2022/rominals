@@ -23,6 +23,7 @@ pub(crate) enum Command {
     Forward,
     Palette,
     Help,
+    Explain,
     NextTheme,
     Quit,
 }
@@ -81,6 +82,14 @@ pub(crate) const BINDINGS: &[Binding] = &[
         "All keys",
         &["HELP", "KEYS"],
         Some("Keys"),
+    ),
+    bind(
+        Command::Explain,
+        "=",
+        plain('='),
+        "What is this number: method, source, age, trust",
+        &["EXPLAIN", "WHAT", "SOURCE"],
+        Some("Explain"),
     ),
     bind(
         Command::Tab(MainTab::Market),

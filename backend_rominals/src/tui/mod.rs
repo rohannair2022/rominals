@@ -3,6 +3,7 @@ pub(crate) mod candles;
 pub(crate) mod controls;
 mod datasets;
 mod evidence_tab;
+mod explain;
 pub(crate) mod indicators;
 mod journal_tab;
 mod keymap;
