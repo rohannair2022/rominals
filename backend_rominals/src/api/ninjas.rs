@@ -44,7 +44,8 @@ impl CallCounter {
     fn open(path: &Path) -> rusqlite::Result<Self> {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(10))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        // The other stores switch the file to WAL. Doing it here too would fail
+        // on a new file, as these calls start at the same moment.
         db.execute_batch(SCHEMA)?;
         Ok(Self { db })
     }
@@ -476,6 +477,24 @@ mod tests {
         assert_eq!(counter.left(1_000 + DAY).unwrap(), DAILY_CALLS - 1);
         // The plan's own limits.
         const { assert!(DAILY_CALLS * 31 <= 3_000 && DAILY_CALLS <= 100) };
+    }
+
+    #[test]
+    fn copies_can_start_at_once_on_a_new_database() {
+        let dir = std::env::temp_dir().join(format!("rominals-race-{}", std::process::id()));
+        for round in 0..20 {
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("{round}.db"));
+            let results: Vec<_> = thread::scope(|scope| {
+                let all: Vec<_> = (0..12)
+                    .map(|_| scope.spawn(|| CallCounter::open(&path)?.take(1_000)))
+                    .collect();
+                all.into_iter().map(|one| one.join().unwrap()).collect()
+            });
+            let failed: Vec<_> = results.iter().filter(|r| !matches!(r, Ok(true))).collect();
+            assert!(failed.is_empty(), "round {round}: {failed:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
