@@ -330,13 +330,20 @@ gets the same numbers.
   AI model. It starts from a usual year (+7%) and adds part of the growth in
   earnings and sales that analysts expect over the next four reports, and part
   of the way back to the stock's usual P/E and P/S of the last three years. The
-  range follows from how much the stock moved in the last year.
+  range is the estimate give or take 1.28 times the stock's volatility over the
+  last year. Around a plain 7% a year, a range that wide held 79% of the
+  12-month outcomes of 63 large US stocks since 2018, but only 49% of those that
+  started in the worst month. It was not measured around the estimate itself.
+  Without enough price history for a range there is no estimate.
 - **AVERAGE**: halfway between the two, when there are both.
 
-Tested on about 50 large US stocks since 2018, the estimate was typically 15%
-off after a year; assuming no change at all was 17% off. The test used the
-growth that really followed, so with analysts' estimates it will do worse, and
-it left out companies that have since disappeared. Treat it as a rough guide.
+**Our own estimate is not validated.** An earlier version of this page said it
+was typically 15% off after a year, against 17% for assuming no change. That
+test does not count: the formula was fitted on 2010-2025 and tested on
+2018-2025, inside the same years; it was given the growth that really followed,
+which nobody knew at the time; and it left out companies that have since
+disappeared. Until it beats a plain 7% a year on data it has not seen, treat it
+as an illustration, not a prediction.
 Funds have no forecast.
 
 ### Analyst ratings

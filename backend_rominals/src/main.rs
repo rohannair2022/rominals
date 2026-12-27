@@ -7,6 +7,7 @@ mod env;
 mod evalstats;
 mod facts;
 mod forecast;
+mod fundamentals;
 mod guard;
 mod holdings;
 mod journal;
@@ -14,6 +15,7 @@ mod portfolio;
 mod quant;
 mod technical;
 mod tui;
+mod valuation;
 mod watch;
 
 use std::error::Error;
