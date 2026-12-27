@@ -27,10 +27,11 @@ use crate::api::news;
 use crate::api::news_store::NewsStore;
 use crate::api::ninjas;
 use crate::api::yahoo::{
-    CandleRange, DailyHistory, QuoteSnapshot, build_analysis_context, fetch_daily_history,
-    fetch_quote_snapshot,
+    CandleRange, DailyHistory, Meta, QuoteSnapshot, fetch_daily_history, fetch_quote_snapshot,
 };
+use crate::facts::{self, Found};
 use crate::forecast::{Forecast, Prospects};
+use crate::guard::Sheet;
 use crate::quant::{self, Outlook};
 use crate::technical::{BENCHMARK, Earnings, Facts, Summary, analyze, summarize};
 use crate::watch::notes::{self, ChartNote, NotesRequest};
@@ -392,11 +393,9 @@ fn queue_analysis_request(
     });
 }
 
-/// What the rest of a load needs of the first quote.
-struct Quoted {
-    price: Option<f64>,
-    company: Option<String>,
-    context: String,
+/// The company's name, the way Yahoo writes it.
+fn company_name(meta: &Meta) -> Option<String> {
+    meta.long_name.clone().or_else(|| meta.short_name.clone())
 }
 
 /// Loads a ticker. Every source has a thread of its own and sends what it
@@ -412,15 +411,20 @@ fn run_analysis_request(
     let purpose = Purpose::Load(load);
     let (outlook_tx, outlook_rx) = mpsc::channel();
 
-    let contexts = thread::scope(|scope| {
+    let (subject, sheet) = thread::scope(|scope| {
         let quote = scope.spawn(|| load_quote(request_id, ticker, yahoo_range, tx));
         let topics = google_news::enabled().then(|| scope.spawn(google_news::fetch_topic_stories));
         let daily = scope.spawn(|| load_daily(request_id, ticker, tx));
+        let comparison = scope.spawn(|| {
+            let name = comparison_ticker.filter(|name| *name != ticker)?;
+            Some((name, fetch_daily_history(name).ok()?))
+        });
         let finnhub = scope.spawn(move || load_finnhub(load, request_id, ticker, tx, &outlook_tx));
 
         // The search needs the company's name.
         let quoted = quote.join().ok().flatten();
-        let company = quoted.as_ref().and_then(|quoted| quoted.company.clone());
+        let company = quoted.as_ref().and_then(company_name);
+        let subject = google_news::subject(ticker, company.as_deref());
         let movers = topics.map(|topics| {
             scope.spawn(move || {
                 let topics = topics
@@ -430,23 +434,18 @@ fn run_analysis_request(
             })
         });
 
-        let mut micro_context = Vec::new();
-        let (price, quote_context) = match quoted {
-            Some(quoted) => (quoted.price, quoted.context),
-            None => (None, String::new()),
-        };
-        micro_context.push(quote_context);
+        let price = quoted.as_ref().and_then(|meta| meta.regular_market_price);
         // Closed without a message when Finnhub can't be used at all.
         let (prospects, next_earnings) = outlook_rx.recv().unwrap_or_default();
-        let yearly_move = match daily.join() {
+        let (technical, outlook, yearly_move) = match daily.join() {
             Ok(daily) => {
                 let result = daily.technical(ticker, Earnings::from(next_earnings));
-                let facts = result.as_ref().ok().cloned();
+                let technical = result.as_ref().ok().cloned();
                 let _ = tx.send(AnalysisEvent::TechnicalReady {
                     request_id,
                     result: Box::new(result),
                 });
-                if let Some(facts) = facts {
+                if let Some(facts) = technical.clone() {
                     let tx = tx.clone();
                     thread::spawn(move || {
                         // Another ticker may have been loaded in the meantime.
@@ -456,68 +455,56 @@ fn run_analysis_request(
                         }
                     });
                 }
-                if let Some(outlook) = &daily.outlook {
-                    micro_context.push(outlook.context());
-                }
-                daily.yearly_move
+                (technical, daily.outlook, daily.yearly_move)
             }
             Err(_) => {
                 let _ = tx.send(AnalysisEvent::TechnicalReady {
                     request_id,
                     result: Box::new(Err("The analysis stopped unexpectedly".to_string())),
                 });
-                None
+                (None, None, None)
             }
         };
-        if let (Some(prospects), Some(price)) = (prospects, price)
-            && let Some(forecast) = Forecast::new(&prospects, price, yearly_move)
-        {
-            micro_context.push(forecast.context());
+        let forecast = prospects
+            .zip(price)
+            .and_then(|(prospects, price)| Forecast::new(&prospects, price, yearly_move));
+        if let Some(forecast) = forecast.clone() {
             let _ = tx.send(AnalysisEvent::ForecastReady {
                 request_id,
                 forecast,
             });
         }
 
-        let (macro_context, finnhub_context) = finnhub.join().ok().flatten().unwrap_or_default();
-        micro_context.push(finnhub_context);
+        let datasets = finnhub.join().unwrap_or_default();
         let movers = movers
             .and_then(|movers| movers.join().ok())
             .unwrap_or_default();
-        // Ahead of the Finnhub data, which is long and cut off.
-        let with_movers = |about_company, context: String| {
-            let movers = google_news::context_block(&movers, about_company).unwrap_or_default();
-            joined(&[movers, context])
-        };
-        (
-            with_movers(false, macro_context),
-            with_movers(true, joined(&micro_context)),
-        )
+        let comparison = comparison.join().ok().flatten();
+        let sheet: Sheet = facts::sheet(&Found {
+            ticker,
+            today: Utc::now().date_naive(),
+            meta: quoted.as_ref(),
+            technical: technical.as_ref(),
+            outlook: outlook.as_ref(),
+            forecast: forecast.as_ref(),
+            datasets: &datasets,
+            movers: &movers,
+            ratings: &analysts::saved(ticker),
+            comparison: comparison.as_ref().map(|(name, prices)| (*name, prices)),
+        });
+        (subject, sheet)
     });
     if !load.is_newest() {
         return;
     }
 
-    let (macro_context, micro_context) = &contexts;
-    let known = |context: &'_ String| !context.is_empty();
-    let result = analyze_company_workers(
-        purpose,
-        ticker,
-        comparison_ticker,
-        Some(macro_context)
-            .filter(|context| known(context))
-            .map(String::as_str),
-        Some(micro_context)
-            .filter(|context| known(context))
-            .map(String::as_str),
-        |update| {
-            let _ = tx.send(AnalysisEvent::Analysis {
-                request_id,
-                ticker: ticker.to_string(),
-                update,
-            });
-        },
-    )
+    let result = analyze_company_workers(purpose, &subject, sheet, |update| {
+        let _ = tx.send(AnalysisEvent::Analysis {
+            request_id,
+            ticker: ticker.to_string(),
+            update,
+        });
+    })
     .map_err(|err| err.to_string());
     let _ = tx.send(AnalysisEvent::Complete {
         request_id,
@@ -526,31 +513,14 @@ fn run_analysis_request(
     });
 }
 
-/// The parts that say something, with a blank line between them.
-fn joined(parts: &[String]) -> String {
-    let parts: Vec<&str> = parts
-        .iter()
-        .map(|part| part.trim())
-        .filter(|part| !part.is_empty())
-        .collect();
-    parts.join("\n\n")
-}
-
 fn load_quote(
     request_id: u64,
     ticker: &str,
     range: CandleRange,
     tx: &Sender<AnalysisEvent>,
-) -> Option<Quoted> {
+) -> Option<Meta> {
     let result = fetch_quote_snapshot(ticker, range).map_err(|err| err.to_string());
-    let quoted = result.as_ref().ok().map(|snapshot| {
-        let meta = &snapshot.meta;
-        Quoted {
-            price: meta.regular_market_price,
-            company: meta.long_name.clone().or_else(|| meta.short_name.clone()),
-            context: build_analysis_context(meta),
-        }
-    });
+    let quoted = result.as_ref().ok().map(|snapshot| snapshot.meta.clone());
     let _ = tx.send(AnalysisEvent::YahooComplete {
         request_id,
         ticker: ticker.to_string(),
@@ -607,7 +577,7 @@ fn load_daily(request_id: u64, ticker: &str, tx: &Sender<AnalysisEvent>) -> Dail
     })
 }
 
-/// Fills the data panels and returns the macro and micro context. What the
+/// Fills the data panels and returns what is in them. What the
 /// forecast needs goes to `outlook` as soon as it is there.
 fn load_finnhub(
     load: Load,
@@ -615,7 +585,7 @@ fn load_finnhub(
     ticker: &str,
     tx: &Sender<AnalysisEvent>,
     outlook: &Sender<(Option<Prospects>, Option<NaiveDate>)>,
-) -> Option<(String, String)> {
+) -> Vec<FinnhubDatasetSnapshot> {
     let result = fetch_finnhub_snapshot(ticker, Purpose::Load(load), |update| match update {
         FinnhubUpdate::Dataset(dataset) => {
             let _ = tx.send(AnalysisEvent::DatasetReady {
@@ -631,23 +601,21 @@ fn load_finnhub(
         }
     })
     .map_err(|err| err.to_string());
-    let contexts = result.as_ref().ok().map(|snapshot| {
-        (
-            snapshot.macro_context.clone(),
-            snapshot.micro_context.clone(),
-        )
-    });
+    let datasets = result
+        .as_ref()
+        .map(|snapshot| snapshot.datasets.clone())
+        .unwrap_or_default();
     let _ = tx.send(AnalysisEvent::FinnhubComplete {
         request_id,
         ticker: ticker.to_string(),
         result,
     });
-    if contexts.is_some() {
+    if !datasets.is_empty() {
         let tx = tx.clone();
         let ticker = ticker.to_string();
         thread::spawn(move || watch_finnhub_news(load, request_id, &ticker, &tx));
     }
-    contexts
+    datasets
 }
 
 /// Finds the news that moves the stock, and goes on watching for more.

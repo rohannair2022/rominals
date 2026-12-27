@@ -41,31 +41,6 @@ impl Outlook {
             odds: Odds::after_latest(candles),
         })
     }
-
-    /// For the model, in words: it misreads bare numbers.
-    pub(crate) fn context(&self) -> String {
-        let mut lines = vec![
-            "Statistics from daily prices (sizes of moves, not their direction):".to_string(),
-            format!(
-                "- Usual daily move now: about {:.1}% up or down",
-                self.usual_move
-            ),
-        ];
-        if let Some(regime) = self.regime {
-            lines.push(format!(
-                "- Volatility regime: {} ({:.0}% sure), {:.0}% chance of switching on a given day",
-                regime.name().to_lowercase(),
-                regime.sure() * 100.0,
-                regime.switch * 100.0
-            ));
-        }
-        lines.push(format!(
-            "- Simulated range {RANGE_DAYS} trading days after the last close: \
-{:.2} to {:.2} in 9 of 10 cases",
-            self.range.0, self.range.1
-        ));
-        lines.join("\n")
-    }
 }
 
 /// The usual size of a day's change in percent, from finished daily candles.

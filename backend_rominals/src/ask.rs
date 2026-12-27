@@ -1,24 +1,28 @@
 //! Ask mode: a plain terminal chat with the local model. Focus a ticker with
-//! `/ticker AAPL` (or mention `$AAPL` in a question) to give the model its
-//! live Yahoo quote and recent Finnhub headlines.
+//! `/ticker AAPL` (or mention `$AAPL` in a question) to give the model the
+//! same facts about it as the dashboard's AI summary gets.
 
-use crate::api::finnhub::FinnhubClient;
+use crate::analysts;
+use crate::api::finnhub::{FinnhubUpdate, fetch_finnhub_snapshot};
+use crate::api::google_news::{self, Story};
 use crate::api::mlx::{ChatMessage, chat_stream, ensure_llm_ready, shutdown_mlx_server};
 use crate::api::net::Purpose;
-use crate::api::news::fetch_company_news;
-use crate::api::yahoo::{
-    CandleRange, build_analysis_context, fetch_daily_candles, fetch_quote_snapshot,
-};
-use crate::quant::Outlook;
+use crate::api::yahoo::{CandleRange, fetch_daily_history, fetch_quote_snapshot};
+use crate::facts::{self, Found};
+use crate::forecast::Forecast;
+use crate::guard::{RULES, Sheet, unknown_numbers};
+use crate::quant::{Outlook, yearly_move};
+use crate::technical::{BENCHMARK, Earnings, analyze};
 use crate::tui::controls::normalize_ticker;
+use chrono::Utc;
 use std::error::Error;
 use std::io::{self, BufRead, Write};
+use std::sync::Mutex;
 use std::thread;
 
 const ASK_MAX_TOKENS: u32 = 700;
 /// Question/answer pairs kept as conversation history.
 const HISTORY_TURNS: usize = 6;
-const FOCUS_HEADLINES: usize = 8;
 
 struct Focus {
     ticker: String,
@@ -27,43 +31,108 @@ struct Focus {
 
 const HELP: &str = "Commands: /ticker SYMBOL  focus a stock (or write $SYMBOL in a question)\n          /clear          forget the conversation\n          /quit           exit (Ctrl+C also works)";
 
-fn load_focus(ticker: &str) -> Result<Focus, Box<dyn Error>> {
-    let (snapshot, candles, news) = thread::scope(|scope| {
-        let candles = scope.spawn(|| fetch_daily_candles(ticker).ok());
-        let news = scope.spawn(|| {
-            let client = FinnhubClient::from_env().ok()?;
-            fetch_company_news(&client, ticker, 3).ok()
+/// Everything the app can find out about a stock, and how prompts name it.
+/// `judge` has the model judge the news too, which takes a while.
+pub(crate) fn load_sheet(ticker: &str, judge: bool) -> Result<(String, Sheet), Box<dyn Error>> {
+    let prospects = Mutex::new(None);
+    let (quote, history, benchmark, finnhub) = thread::scope(|scope| {
+        let history = scope.spawn(|| fetch_daily_history(ticker).ok());
+        let benchmark = scope.spawn(|| fetch_daily_history(BENCHMARK).ok());
+        let finnhub = scope.spawn(|| {
+            fetch_finnhub_snapshot(ticker, Purpose::User, |update| {
+                if let FinnhubUpdate::Outlook {
+                    prospects: found,
+                    next_earnings,
+                } = update
+                {
+                    *prospects
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some((found, next_earnings));
+                }
+            })
+            .map(|snapshot| snapshot.datasets)
+            .unwrap_or_default()
         });
         (
             fetch_quote_snapshot(ticker, CandleRange::Day),
-            candles.join().ok().flatten(),
-            news.join().ok().flatten(),
+            history.join().ok().flatten(),
+            benchmark.join().ok().flatten(),
+            finnhub.join().unwrap_or_default(),
         )
     });
-    let mut context = build_analysis_context(&snapshot?.meta);
-    if let Some(candles) = candles
-        && let Some(outlook) = Outlook::new(&candles)
-    {
-        context = format!("{context}\n\n{}", outlook.context());
-    }
-    let mut headline_count = 0;
-    if let Some(mut items) = news {
-        items.sort_by_key(|item| std::cmp::Reverse(item.datetime));
-        let lines: Vec<String> = items
-            .iter()
-            .take(FOCUS_HEADLINES)
-            .map(|item| format!("- {} ({})", item.headline, item.source))
-            .collect();
-        headline_count = lines.len();
-        if !lines.is_empty() {
-            context.push_str("\n\nRecent headlines (Finnhub):\n");
-            context.push_str(&lines.join("\n"));
-        }
-    }
-    println!("Loaded {ticker}: Yahoo quote + {headline_count} Finnhub headlines.");
+    let meta = quote?.meta;
+    let (prospects, next_earnings) = prospects
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_default();
+    let candles = history
+        .as_ref()
+        .map(|history| history.candles())
+        .unwrap_or_default();
+    let technical = history.as_ref().and_then(|history| {
+        let earnings = Earnings::from(next_earnings);
+        analyze(ticker, history, benchmark.as_ref(), earnings).ok()
+    });
+    let forecast = prospects
+        .zip(meta.regular_market_price)
+        .and_then(|(prospects, price)| Forecast::new(&prospects, price, yearly_move(&candles)));
+    let company = meta.long_name.as_deref().or(meta.short_name.as_deref());
+    let movers = if judge {
+        judged_news(ticker, company)?
+    } else {
+        Vec::new()
+    };
+    let sheet = facts::sheet(&Found {
+        ticker,
+        today: Utc::now().date_naive(),
+        meta: Some(&meta),
+        technical: technical.as_ref(),
+        outlook: Outlook::new(&candles).as_ref(),
+        forecast: forecast.as_ref(),
+        datasets: &finnhub,
+        movers: &movers,
+        ratings: &analysts::saved(ticker),
+        comparison: None,
+    });
+    Ok((google_news::subject(ticker, company), sheet))
+}
+
+fn judged_news(ticker: &str, company: Option<&str>) -> Result<Vec<Story>, Box<dyn Error>> {
+    let mut stories = google_news::fetch_company_stories(ticker, company)?;
+    stories.extend(google_news::fetch_topic_stories()?);
+    let now = Utc::now().timestamp();
+    let candidates = google_news::select_candidates(ticker, company, stories, now);
+    Ok(google_news::screen(
+        Purpose::User,
+        ticker,
+        company,
+        &candidates,
+        |_| {},
+    )?)
+}
+
+fn load_focus(ticker: &str) -> Result<Focus, Box<dyn Error>> {
+    println!("Loading {ticker}...");
+    let (subject, sheet) = load_sheet(ticker, false)?;
+    let ids: Vec<usize> = (1..=sheet.facts.len()).collect();
+    let missing: Vec<&str> = sheet
+        .missing
+        .iter()
+        .map(|(_, what)| what.as_str())
+        .collect();
+    println!("Loaded {} facts about {ticker}.", ids.len());
     Ok(Focus {
         ticker: ticker.to_string(),
-        context,
+        context: format!(
+            "{subject}\n\nFACTS\n{}\n\nNOT KNOWN: {}",
+            sheet.listed(&ids),
+            if missing.is_empty() {
+                "nothing listed".to_string()
+            } else {
+                missing.join(", ")
+            }
+        ),
     })
 }
 
@@ -79,19 +148,30 @@ fn mentioned_ticker(question: &str) -> Option<String> {
 }
 
 fn system_prompt(focus: Option<&Focus>) -> String {
-    let mut prompt = String::from(
-        "You are Rominals, a concise stock research assistant in a terminal. \
-         Answer in plain text without markdown. Use the market data below when it \
-         is relevant, say when data is missing instead of inventing numbers, and \
-         do not give personalized financial advice.",
-    );
-    if let Some(focus) = focus {
-        prompt.push_str(&format!(
-            "\n\nCurrent focus: {}\n{}",
-            focus.ticker, focus.context
-        ));
+    const ROLE: &str = "You are Rominals, a careful stock research assistant in a terminal. \
+Answer in short plain text without markdown.";
+    match focus {
+        Some(focus) => format!(
+            "{ROLE}\n\nCURRENT STOCK: {}\n\nRULES\n{RULES}\n\
+- Answer the question first. Then name the facts that matter, with the numbers they come with.\n\
+- Points in favour come from GOOD FACTS only, and points against or wrong from BAD FACTS only.\n\
+- If the facts do not answer the question, say \"The loaded data does not show that\" and stop.",
+            focus.context
+        ),
+        None => format!(
+            "{ROLE} No stock is loaded, so you have no market data. Explain ideas in general, but \
+give no prices, figures or news about any company; ask the user to load one with /ticker SYMBOL. \
+Do not tell anyone to buy or sell."
+        ),
     }
-    prompt
+}
+
+/// Numbers in an answer that are in neither the loaded facts nor the
+/// conversation. Without a stock loaded there is nothing to check against.
+fn unchecked_numbers(answer: &str, focus: Option<&Focus>, messages: &str) -> Vec<String> {
+    focus.map_or_else(Vec::new, |focus| {
+        unknown_numbers(answer, &format!("{}\n{messages}", focus.context))
+    })
 }
 
 fn set_focus(focus: &mut Option<Focus>, ticker: &str) {
@@ -175,6 +255,18 @@ pub fn run_ask(initial_ticker: Option<String>) -> Result<(), Box<dyn Error>> {
         println!();
         match result {
             Ok(answer) => {
+                let asked: Vec<&str> = messages[1..]
+                    .iter()
+                    .filter(|message| message.role == "user")
+                    .map(|message| message.content.as_str())
+                    .collect();
+                let unchecked = unchecked_numbers(&answer, focus.as_ref(), &asked.join("\n"));
+                if !unchecked.is_empty() {
+                    println!(
+                        "UNVERIFIED: not in the loaded data: {}",
+                        unchecked.join(", ")
+                    );
+                }
                 history.push(ChatMessage::user(input));
                 history.push(ChatMessage::assistant(answer));
             }
@@ -209,8 +301,20 @@ mod tests {
             context: "Price: 200".to_string(),
         };
         let prompt = system_prompt(Some(&focus));
-        assert!(prompt.contains("Current focus: AAPL"));
-        assert!(prompt.contains("Price: 200"));
-        assert!(!system_prompt(None).contains("Current focus"));
+        assert!(prompt.contains("CURRENT STOCK: Price: 200"));
+        assert!(prompt.contains(RULES));
+        assert!(system_prompt(None).contains("you have no market data"));
+    }
+
+    #[test]
+    fn numbers_from_neither_the_facts_nor_the_question_are_reported() {
+        let focus = Focus {
+            ticker: "AAPL".to_string(),
+            context: "The price is 38.01 times earnings".to_string(),
+        };
+        let check = |answer| unchecked_numbers(answer, Some(&focus), "Is 30 too much?");
+        assert!(check("38.01 is above 30").is_empty());
+        assert_eq!(check("Its average is 25"), ["25"]);
+        assert!(unchecked_numbers("about 25", None, "").is_empty());
     }
 }

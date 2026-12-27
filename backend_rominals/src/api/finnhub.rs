@@ -1,27 +1,18 @@
 use super::fmp;
-use super::google_news::run_parallel;
 use super::net::{self, FINNHUB_CALLS, Purpose, SUPERSEDED, Shared};
 use super::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE, without_blocked};
 use super::ninjas;
-use crate::env::parse_env_bool;
 use crate::forecast::{Prospects, Ratings};
 use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use serde_json::Value;
-use std::collections::HashSet;
 use std::error::Error;
-use std::io::{self, Read};
+use std::io;
 use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 
 const DEFAULT_FINNHUB_BASE_URL: &str = "https://finnhub.io/api/v1";
 const FINNHUB_LOOKBACK_DAYS: i64 = 365;
-const CONTEXT_MAX_CHARS_PER_DATASET: usize = 1_200;
-const DEFAULT_LINK_CONTEXT_ENABLED: bool = true;
-const DEFAULT_LINK_CONTEXT_MAX_URLS_PER_SCOPE: usize = 2;
-const DEFAULT_LINK_CONTEXT_MAX_CHARS_PER_URL: usize = 700;
-const DEFAULT_LINK_CONTEXT_MAX_TOTAL_CHARS_PER_SCOPE: usize = 1_400;
-const DEFAULT_LINK_CONTEXT_MAX_FETCH_BYTES: usize = 90_000;
 pub const OUTLOOK_TITLE: &str = "Outlook";
 pub const BACKDROP_TITLE: &str = "Rates & Sectors";
 /// In the order the panels and the model get them.
@@ -49,7 +40,6 @@ const DATASET_TITLES: [&str; 18] = [
 const EARNINGS_AHEAD_DAYS: i64 = 366;
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Articles are an extra for the model, so a slow site is left out.
-const LINK_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug)]
 pub struct FinnhubDatasetSnapshot {
@@ -73,21 +63,12 @@ pub enum FinnhubUpdate {
 /// What is left once every dataset has been passed on.
 #[derive(Clone, Debug)]
 pub struct FinnhubSnapshot {
-    pub macro_context: String,
-    pub micro_context: String,
+    /// In the order the panels are shown.
+    pub datasets: Vec<FinnhubDatasetSnapshot>,
     /// FMP calls left today, with an FMP key.
     pub fmp_calls_left: Option<u32>,
     /// API Ninjas calls left today, with a key.
     pub ninjas_calls_left: Option<u32>,
-}
-
-#[derive(Clone, Debug)]
-struct LinkContextConfig {
-    enabled: bool,
-    max_urls_per_scope: usize,
-    max_chars_per_url: usize,
-    max_total_chars_per_scope: usize,
-    max_fetch_bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -409,7 +390,7 @@ pub fn finnhub_dataset_titles() -> Vec<String> {
 }
 
 /// Fetches everything about a stock side by side. Each dataset goes to
-/// `on_update` as soon as it is there; the result is for the model.
+/// `on_update` as soon as it is there; the result has all of them.
 pub fn fetch_finnhub_snapshot(
     symbol: &str,
     purpose: Purpose,
@@ -417,21 +398,19 @@ pub fn fetch_finnhub_snapshot(
 ) -> Result<FinnhubSnapshot, Box<dyn Error>> {
     let symbol = non_empty_param("symbol", symbol)?;
     let client = FinnhubClient::from_env()?.working_for(purpose);
-    let (macro_context, micro_context) = fetch_contexts(&client, &symbol, on_update);
+    let datasets = fetch_datasets(&client, &symbol, on_update);
     Ok(FinnhubSnapshot {
-        macro_context,
-        micro_context,
+        datasets,
         fmp_calls_left: fmp::calls_left(),
         ninjas_calls_left: ninjas::calls_left(),
     })
 }
 
-/// The macro and micro context.
-fn fetch_contexts(
+fn fetch_datasets(
     client: &FinnhubClient,
     symbol: &str,
     on_update: impl Fn(FinnhubUpdate) + Sync,
-) -> (String, String) {
+) -> Vec<FinnhubDatasetSnapshot> {
     type Fetch = fn(&FinnhubClient, &str, &str, &str) -> Result<Value, Box<dyn Error>>;
     const ONE_CALL_EACH: [(&str, Fetch); 8] = [
         ("Peers", |client, symbol, _, _| client.peers(symbol)),
@@ -444,7 +423,6 @@ fn fetch_contexts(
         ("USA Spending", FinnhubClient::stock_usa_spending),
     ];
     let (from, to) = &default_date_window();
-    let links = &link_context_config_from_env();
     let finished = Mutex::new(Vec::with_capacity(DATASET_TITLES.len()));
     let publish = &|dataset: FinnhubDatasetSnapshot| {
         on_update(FinnhubUpdate::Dataset(dataset.clone()));
@@ -455,7 +433,7 @@ fn fetch_contexts(
     };
     let on_update = &on_update;
 
-    let (macro_links, micro_links) = thread::scope(|scope| {
+    thread::scope(|scope| {
         for (title, fetch) in ONE_CALL_EACH {
             scope.spawn(move || publish(json_dataset(title, fetch(client, symbol, from, to))));
         }
@@ -490,27 +468,12 @@ fn fetch_contexts(
             publish(text_dataset(OUTLOOK_TITLE, text));
         });
 
-        // The articles are read as soon as the news that links to them is in.
-        let macro_links = scope.spawn(move || {
-            let news = json_dataset(MARKET_NEWS_TITLE, client.general_news());
-            publish(news.clone());
-            link_context(client.purpose, &[news], "Macro", links)
+        scope.spawn(move || publish(json_dataset(MARKET_NEWS_TITLE, client.general_news())));
+        scope.spawn(move || publish(json_dataset("Stock Profile", client.stock_profile(symbol))));
+        scope.spawn(move || {
+            let news = client.company_news(symbol, from, to);
+            publish(json_dataset(COMPANY_NEWS_TITLE, news));
         });
-        let micro_links = scope.spawn(move || {
-            let profile = scope.spawn(move || {
-                let profile = json_dataset("Stock Profile", client.stock_profile(symbol));
-                publish(profile.clone());
-                profile
-            });
-            let news = json_dataset(COMPANY_NEWS_TITLE, client.company_news(symbol, from, to));
-            publish(news.clone());
-            let sources: Vec<_> = profile.join().into_iter().chain([news]).collect();
-            link_context(client.purpose, &sources, "Micro", links)
-        });
-        (
-            macro_links.join().unwrap_or_default(),
-            micro_links.join().unwrap_or_default(),
-        )
     });
 
     let mut datasets = finished
@@ -521,15 +484,7 @@ fn fetch_contexts(
             .iter()
             .position(|title| *title == dataset.title)
     });
-    let context = |scope_label, include: fn(&str) -> bool, links: String| {
-        let context =
-            build_scoped_finnhub_context(symbol, from, to, &datasets, scope_label, include);
-        format!("{context}\n\n{links}").trim_end().to_string()
-    };
-    (
-        context("Macro", is_macro_dataset, macro_links),
-        context("Micro", is_micro_dataset, micro_links),
-    )
+    datasets
 }
 
 /// How long Finnhub wants no more calls, from a refusal.
@@ -657,341 +612,6 @@ fn valuation_text(data: &Value) -> Option<String> {
     (!lines.is_empty()).then(|| format!("last 12 months\n{}", lines.join("\n")))
 }
 
-fn build_scoped_finnhub_context<F>(
-    symbol: &str,
-    from: &str,
-    to: &str,
-    datasets: &[FinnhubDatasetSnapshot],
-    scope_label: &str,
-    include_dataset: F,
-) -> String
-where
-    F: Fn(&str) -> bool,
-{
-    let mut context =
-        format!("{scope_label} Finnhub context for {symbol} (rolling window {from} to {to})");
-    let mut included_any = false;
-
-    for dataset in datasets.iter().filter(|d| include_dataset(&d.title)) {
-        included_any = true;
-        let compact = truncate_for_context(&dataset.content, CONTEXT_MAX_CHARS_PER_DATASET);
-        if dataset.is_error {
-            context.push_str(&format!("\n\n{}:\nUnavailable. {}", dataset.title, compact));
-        } else {
-            context.push_str(&format!("\n\n{}:\n{}", dataset.title, compact));
-        }
-    }
-
-    if !included_any {
-        context.push_str("\n\nNo scoped Finnhub datasets available.");
-    }
-
-    context
-}
-
-fn is_macro_dataset(title: &str) -> bool {
-    matches!(title, BACKDROP_TITLE | "Market News (General)")
-}
-
-fn is_micro_dataset(title: &str) -> bool {
-    matches!(
-        title,
-        "Stock Profile"
-            | "Company News"
-            | OUTLOOK_TITLE
-            | "Peers"
-            | "Insider Transactions"
-            | "Insider Sentiment"
-            | "Financials Reported"
-            | "SEC Filings"
-            | "Earnings Surprises"
-            | "USPTO Patents"
-            | "Stock Lobbying"
-            | "USA Spending"
-            | ninjas::SHORT_TITLE
-    )
-}
-
-fn link_context_config_from_env() -> LinkContextConfig {
-    let enabled = std::env::var("ROMINALS_LINK_CONTEXT_ENABLED")
-        .ok()
-        .as_deref()
-        .and_then(parse_env_bool)
-        .unwrap_or(DEFAULT_LINK_CONTEXT_ENABLED);
-    let max_urls_per_scope = std::env::var("ROMINALS_LINK_CONTEXT_MAX_URLS")
-        .ok()
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_LINK_CONTEXT_MAX_URLS_PER_SCOPE);
-    let max_chars_per_url = std::env::var("ROMINALS_LINK_CONTEXT_MAX_CHARS_PER_URL")
-        .ok()
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_LINK_CONTEXT_MAX_CHARS_PER_URL);
-    let max_total_chars_per_scope = std::env::var("ROMINALS_LINK_CONTEXT_MAX_TOTAL_CHARS")
-        .ok()
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_LINK_CONTEXT_MAX_TOTAL_CHARS_PER_SCOPE);
-    let max_fetch_bytes = std::env::var("ROMINALS_LINK_CONTEXT_MAX_FETCH_BYTES")
-        .ok()
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_LINK_CONTEXT_MAX_FETCH_BYTES);
-
-    LinkContextConfig {
-        enabled,
-        max_urls_per_scope,
-        max_chars_per_url,
-        max_total_chars_per_scope,
-        max_fetch_bytes,
-    }
-}
-
-/// Reads the articles that the datasets link to, all at once.
-fn link_context(
-    purpose: Purpose,
-    datasets: &[FinnhubDatasetSnapshot],
-    scope_label: &str,
-    config: &LinkContextConfig,
-) -> String {
-    if !config.enabled || !purpose.is_wanted() {
-        return String::new();
-    }
-    let mut urls = extract_scoped_urls(datasets, |_| true, config);
-    urls.truncate(config.max_urls_per_scope);
-    let mut snippets = run_parallel(urls.len(), urls.len(), |index| {
-        fetch_url_snippet(&urls[index], config)
-    })
-    .into_iter();
-    // Takes them in the order of the addresses.
-    build_link_context_from_urls(scope_label, &urls, config, |_| {
-        snippets
-            .next()
-            .unwrap_or_else(|| Err(io::Error::other("not fetched")))
-    })
-}
-
-fn build_link_context_from_urls<F>(
-    scope_label: &str,
-    urls: &[String],
-    config: &LinkContextConfig,
-    mut fetch_snippet: F,
-) -> String
-where
-    F: FnMut(&str) -> Result<String, io::Error>,
-{
-    let mut context = format!(
-        "{scope_label} link-derived context (capped fetch: <= {} links, <= {} chars total)",
-        config.max_urls_per_scope, config.max_total_chars_per_scope
-    );
-    let mut used_chars = 0usize;
-    let mut used_sources = 0usize;
-
-    for url in urls.iter().take(config.max_urls_per_scope) {
-        let remaining_chars = config.max_total_chars_per_scope.saturating_sub(used_chars);
-        if remaining_chars == 0 {
-            break;
-        }
-
-        let fetched = match fetch_snippet(url) {
-            Ok(text) => text,
-            Err(_) => continue,
-        };
-        if fetched.trim().is_empty() {
-            continue;
-        }
-
-        let source_char_cap = config.max_chars_per_url.min(remaining_chars);
-        let snippet = truncate_for_context(&fetched, source_char_cap);
-        let snippet_chars = snippet.chars().count();
-        if snippet_chars == 0 {
-            continue;
-        }
-
-        used_sources = used_sources.saturating_add(1);
-        used_chars = used_chars.saturating_add(snippet_chars);
-        context.push_str(&format!("\n\nSource {used_sources}: {url}\n{snippet}"));
-    }
-
-    if used_sources == 0 {
-        return String::new();
-    }
-
-    context
-}
-
-fn extract_scoped_urls<F>(
-    datasets: &[FinnhubDatasetSnapshot],
-    include_dataset: F,
-    config: &LinkContextConfig,
-) -> Vec<String>
-where
-    F: Fn(&str) -> bool,
-{
-    let mut urls = Vec::new();
-    let mut seen = HashSet::new();
-    let candidate_limit = config.max_urls_per_scope.saturating_mul(4).max(4);
-
-    for dataset in datasets
-        .iter()
-        .filter(|dataset| !dataset.is_error && include_dataset(&dataset.title))
-    {
-        for url in extract_urls_from_json_content(&dataset.content) {
-            if seen.insert(url.clone()) {
-                urls.push(url);
-                if urls.len() >= candidate_limit {
-                    return urls;
-                }
-            }
-        }
-    }
-
-    urls
-}
-
-fn extract_urls_from_json_content(content: &str) -> Vec<String> {
-    let parsed: Value = match serde_json::from_str(content) {
-        Ok(value) => value,
-        Err(_) => return Vec::new(),
-    };
-    let mut urls = Vec::new();
-    collect_urls_from_value(&parsed, &mut urls);
-
-    let mut seen = HashSet::new();
-    urls.into_iter()
-        .filter(|url| seen.insert(url.clone()))
-        .collect()
-}
-
-fn collect_urls_from_value(value: &Value, urls: &mut Vec<String>) {
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                collect_urls_from_value(item, urls);
-            }
-        }
-        Value::Object(map) => {
-            for (name, item) in map {
-                // Pictures say nothing to the model.
-                if !matches!(name.as_str(), "image" | "logo") {
-                    collect_urls_from_value(item, urls);
-                }
-            }
-        }
-        Value::String(text) => {
-            for url in extract_http_urls_from_text(text) {
-                urls.push(url);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn extract_http_urls_from_text(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .filter_map(|part| {
-            let candidate = part.trim_matches(|ch: char| {
-                ch.is_ascii_punctuation() && ch != '/' && ch != ':' && ch != '?' && ch != '&'
-            });
-            if candidate.starts_with("http://") || candidate.starts_with("https://") {
-                Some(candidate.to_string())
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-fn fetch_url_snippet(url: &str, config: &LinkContextConfig) -> Result<String, io::Error> {
-    let response = net::http()
-        .get(url)
-        .timeout(LINK_TIMEOUT)
-        .send()
-        .map_err(|err| {
-            io::Error::other(format!("failed to fetch link context from {url}: {err}"))
-        })?;
-    if !response.status().is_success() {
-        return Err(io::Error::other(format!(
-            "non-success HTTP {} while fetching {url}",
-            response.status()
-        )));
-    }
-
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    let mut body_bytes = Vec::new();
-    response
-        .take(config.max_fetch_bytes as u64)
-        .read_to_end(&mut body_bytes)?;
-    let body = String::from_utf8_lossy(&body_bytes);
-
-    if content_type.contains("application/json") {
-        let maybe_json: Result<Value, _> = serde_json::from_str(&body);
-        let json_text = maybe_json
-            .and_then(|value| serde_json::to_string_pretty(&value))
-            .unwrap_or_else(|_| body.to_string());
-        return Ok(normalize_whitespace(&json_text));
-    }
-
-    if content_type.contains("text/html") || body.contains("<html") || body.contains("<HTML") {
-        return Ok(normalize_whitespace(&strip_html_tags(&body)));
-    }
-
-    Ok(normalize_whitespace(&body))
-}
-
-fn strip_html_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                out.push(' ');
-            }
-            '>' => {
-                in_tag = false;
-                out.push(' ');
-            }
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out
-}
-
-fn normalize_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn truncate_for_context(value: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= max_chars {
-        return value.to_string();
-    }
-
-    if max_chars <= 40 {
-        return chars.into_iter().take(max_chars).collect();
-    }
-
-    let keep = max_chars.saturating_sub(40);
-    let truncated: String = chars.into_iter().take(keep).collect();
-    format!(
-        "{truncated}\n...[truncated {} chars]",
-        value.chars().count().saturating_sub(keep)
-    )
-}
-
 fn non_empty_param(name: &str, value: &str) -> Result<String, io::Error> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -1045,7 +665,7 @@ mod tests {
 
     /// Answers one request after another with these, and closes.
     fn serve(answers: Vec<String>) -> String {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         thread::spawn(move || {
@@ -1079,15 +699,6 @@ mod tests {
         assert!(error.contains("Failed to parse") && !error.contains("secret-key"));
         let error = client.peers("NVDA").unwrap_err().to_string();
         assert!(error.contains("request failed") && !error.contains("secret-key"));
-    }
-
-    #[test]
-    fn article_links_leave_out_pictures() {
-        let news = r#"[{"image": "https://a.com/photo.jpg", "url": "https://a.com/story"}]"#;
-        assert_eq!(
-            extract_urls_from_json_content(news),
-            ["https://a.com/story"]
-        );
     }
 
     #[test]
@@ -1177,104 +788,5 @@ mod tests {
         }
         println!("{}\n", fmp::market_backdrop().unwrap());
         println!("FMP calls left: {:?}", fmp::calls_left());
-    }
-
-    #[test]
-    fn truncate_for_context_marks_truncated_output() {
-        let source = "x".repeat(2_000);
-        let truncated = truncate_for_context(&source, 100);
-        assert!(truncated.contains("...[truncated"));
-        assert!(truncated.len() < source.len());
-    }
-
-    #[test]
-    fn truncate_for_context_respects_small_limits() {
-        let source = "abcdefghijklmnopqrstuvwxyz";
-        let truncated = truncate_for_context(source, 12);
-        assert_eq!(truncated.chars().count(), 12);
-    }
-
-    #[test]
-    fn scoped_context_filters_macro_and_micro_datasets() {
-        let datasets = vec![
-            FinnhubDatasetSnapshot {
-                title: "Market News (General)".to_string(),
-                content: "macro".to_string(),
-                is_error: false,
-            },
-            FinnhubDatasetSnapshot {
-                title: "Stock Profile".to_string(),
-                content: "micro".to_string(),
-                is_error: false,
-            },
-        ];
-
-        let macro_context = build_scoped_finnhub_context(
-            "AAPL",
-            "2025-01-01",
-            "2025-12-31",
-            &datasets,
-            "Macro",
-            is_macro_dataset,
-        );
-        let micro_context = build_scoped_finnhub_context(
-            "AAPL",
-            "2025-01-01",
-            "2025-12-31",
-            &datasets,
-            "Micro",
-            is_micro_dataset,
-        );
-
-        assert!(macro_context.contains("Market News (General)"));
-        assert!(!macro_context.contains("Stock Profile"));
-        assert!(micro_context.contains("Stock Profile"));
-        assert!(!micro_context.contains("Market News (General)"));
-    }
-
-    #[test]
-    fn extract_urls_from_json_content_collects_and_deduplicates() {
-        let content = r#"{
-          "url": "https://example.com/a",
-          "items": [
-            {"link": "https://example.com/a"},
-            {"link": "https://example.com/b?x=1"}
-          ],
-          "note": "see https://example.com/c for details"
-        }"#;
-
-        let urls = extract_urls_from_json_content(content);
-        assert_eq!(urls.len(), 3);
-        assert_eq!(urls[0], "https://example.com/a");
-        assert_eq!(urls[1], "https://example.com/b?x=1");
-        assert_eq!(urls[2], "https://example.com/c");
-    }
-
-    #[test]
-    fn build_link_context_from_urls_enforces_limits() {
-        let config = LinkContextConfig {
-            enabled: true,
-            max_urls_per_scope: 2,
-            max_chars_per_url: 50,
-            max_total_chars_per_scope: 120,
-            max_fetch_bytes: 100,
-        };
-        let urls = vec![
-            "https://one.test".to_string(),
-            "https://two.test".to_string(),
-            "https://three.test".to_string(),
-        ];
-
-        let context =
-            build_link_context_from_urls(
-                "Macro",
-                &urls,
-                &config,
-                |_| Ok("abcdefghijk".to_string()),
-            );
-
-        assert!(context.contains("Source 1: https://one.test"));
-        assert!(context.contains("Source 2: https://two.test"));
-        assert!(!context.contains("Source 3: https://three.test"));
     }
 }

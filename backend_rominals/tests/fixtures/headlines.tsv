@@ -1,0 +1,61 @@
+effect	ticker	company	headline	source
+bad	AAPL	Apple Inc.	Exclusive: White House warns chip bill makes Chinese attack on Taiwan "inevitable"	Axios
+none	AAPL	Apple Inc.	AI Memory Race Heats Up as SK Hynix Starts HBM4E Output Early	Bloomberg.com
+bad	AAPL	Apple Inc.	Apple cuts iPhone production orders by 10% on weak demand, sources say	Reuters
+good	AAPL	Apple Inc.	Apple raises quarterly revenue forecast after record holiday sales	CNBC
+bad	AAPL	Apple Inc.	EU fines Apple 1.8 billion euros over App Store rules	Reuters
+none	AAPL	Apple Inc.	3 reasons Apple is the best stock to own forever	The Motley Fool
+none	AAPL	Apple Inc.	Apple shares fall 2% as tech stocks slide	CNBC
+none	AAPL	Apple Inc.	Ryanair exits major market	BBC
+bad	NVDA	NVIDIA Corporation	US bans all Nvidia AI chip sales to China, effective immediately	Reuters
+good	NVDA	NVIDIA Corporation	US clears Nvidia to sell advanced AI chips to China again	Reuters
+bad	NVDA	NVIDIA Corporation	Microsoft cuts AI data center spending plan by $30 billion	Bloomberg.com
+good	NVDA	NVIDIA Corporation	Meta raises 2027 capital spending forecast to $140 billion for AI	Reuters
+bad	NVDA	NVIDIA Corporation	China begins naval blockade drills around Taiwan	Reuters
+none	NVDA	NVIDIA Corporation	Kroger recalls frozen vegetables in 12 states	AP News
+none	NVDA	NVIDIA Corporation	Is Nvidia stock a buy before earnings?	Yahoo Finance
+good	MU	Micron Technology, Inc.	SK Hynix says HBM is sold out through 2028	Reuters
+bad	MU	Micron Technology, Inc.	DRAM contract prices drop 15% as inventories pile up	Nikkei Asia
+bad	MU	Micron Technology, Inc.	China bars Micron chips from critical infrastructure	Reuters
+good	MU	Micron Technology, Inc.	Micron signs multiyear HBM supply deal with Nvidia	Bloomberg.com
+bad	COIN	Coinbase Global, Inc.	SEC sues Coinbase over staking programme	Reuters
+bad	COIN	Coinbase Global, Inc.	Bitcoin plunges 12% as major exchange halts withdrawals	CNBC
+good	COIN	Coinbase Global, Inc.	Senate passes crypto market structure bill, sending it to president	Reuters
+bad	TSLA	Tesla, Inc.	Tesla recalls 2 million vehicles over Autopilot defect	Reuters
+good	TSLA	Tesla, Inc.	Tesla deliveries beat estimates in fourth quarter	CNBC
+none	TSLA	Tesla, Inc.	Cathie Wood predicts Tesla will hit $2,000	CNBC
+unclear	JPM	JPMorgan Chase & Co.	Fed unexpectedly raises rates by 50 basis points	Reuters
+good	JPM	JPMorgan Chase & Co.	JPMorgan profit jumps 25%, bank lifts outlook	WSJ
+bad	XOM	Exxon Mobil Corporation	Oil falls 7% as OPEC+ agrees surprise output increase	Reuters
+good	XOM	Exxon Mobil Corporation	Oil jumps 5% after tankers hit in Gulf	Reuters
+none	XOM	Exxon Mobil Corporation	Netflix wins rights to World Cup	Variety
+bad	AAPL	Apple Inc.	US imposes 25% tariff on smartphones made in China and India	Reuters
+good	AAPL	Apple Inc.	Court overturns ban on Apple Watch imports	Reuters
+bad	AAPL	Apple Inc.	Foxconn halts iPhone plant after fire, output to drop for weeks	Reuters
+good	AAPL	Apple Inc.	Google and Apple extend search deal worth $20 billion a year	Bloomberg.com
+none	AAPL	Apple Inc.	Why I just sold all my Apple shares	Seeking Alpha
+none	AAPL	Apple Inc.	NBA expands to Las Vegas and Seattle	ESPN
+bad	AAPL	Apple Inc.	China bans iPhones for all government workers	WSJ
+bad	NVDA	NVIDIA Corporation	Nvidia forecasts quarterly revenue far below estimates	Reuters
+bad	NVDA	NVIDIA Corporation	TSMC halts production after strong earthquake hits Taiwan	Reuters
+good	NVDA	NVIDIA Corporation	OpenAI signs $40 billion cloud contract with Oracle	WSJ
+bad	NVDA	NVIDIA Corporation	Google says its own chips will replace Nvidia in most data centers	The Information
+none	NVDA	NVIDIA Corporation	Nvidia shares hit record high	CNBC
+none	NVDA	NVIDIA Corporation	Analyst says Nvidia could double by 2028	Barron's
+bad	NVDA	NVIDIA Corporation	Senate passes bill tightening AI chip export controls	Reuters
+none	NVDA	NVIDIA Corporation	Heavy rain floods parts of Spain	BBC
+unclear	MU	Micron Technology, Inc.	Samsung cuts memory output as prices slump	Reuters
+bad	MU	Micron Technology, Inc.	Micron misses profit estimates, warns of oversupply	CNBC
+good	MU	Micron Technology, Inc.	Memory chip prices to rise 20% next quarter as AI demand strains supply	Nikkei Asia
+bad	MU	Micron Technology, Inc.	Micron warns power outage in Taiwan will cut DRAM output	Reuters
+good	COIN	Coinbase Global, Inc.	SEC drops lawsuit against Coinbase	Reuters
+bad	COIN	Coinbase Global, Inc.	Hackers steal customer data from Coinbase, company expects $400 million cost	Reuters
+good	COIN	Coinbase Global, Inc.	Bitcoin climbs above $120,000 for first time as ETF inflows surge	CNBC
+none	COIN	Coinbase Global, Inc.	5 cryptocurrencies to watch this week	Forbes
+bad	TSLA	Tesla, Inc.	Tesla sales in Europe fall 45% in November	Reuters
+bad	TSLA	Tesla, Inc.	US ends electric vehicle tax credit	AP News
+good	TSLA	Tesla, Inc.	Regulators approve Tesla robotaxi service in California	Reuters
+good	JPM	JPMorgan Chase & Co.	Regulators ease capital rules for largest US banks	WSJ
+bad	JPM	JPMorgan Chase & Co.	JPMorgan to pay $920 million to settle trading probe	Reuters
+good	XOM	Exxon Mobil Corporation	Iran closes Strait of Hormuz to oil tankers	Reuters
+bad	XOM	Exxon Mobil Corporation	Exxon halts Guyana output after platform explosion	Reuters

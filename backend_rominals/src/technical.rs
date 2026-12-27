@@ -6,6 +6,7 @@
 use crate::api::mlx::{ChatMessage, chat_stream};
 use crate::api::net::Purpose;
 use crate::api::yahoo::{Candle, DailyBar, DailyHistory, is_weekend};
+use crate::guard::unknown_numbers;
 use crate::tui::indicators::{Macd, latest_macd, latest_rsi};
 use chrono::{Datelike, Duration, NaiveDate};
 
@@ -807,56 +808,6 @@ impl Zone {
             self.low, self.high, self.touches
         )
     }
-}
-
-/// The numbers in a text as written, without list numbering like `1.`.
-fn numbers(text: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    for line in text.lines() {
-        let letters: Vec<char> = line.chars().collect();
-        let first = letters.iter().position(|letter| letter.is_alphanumeric());
-        let mut index = 0;
-        while index < letters.len() {
-            if !letters[index].is_ascii_digit() {
-                index += 1;
-                continue;
-            }
-            let start = index;
-            let digit = |at: usize| letters.get(at).is_some_and(char::is_ascii_digit);
-            while digit(index)
-                || (matches!(letters.get(index), Some('.' | ',')) && digit(index + 1))
-            {
-                index += 1;
-            }
-            let numbering = Some(start) == first
-                && index - start == 1
-                && matches!(letters.get(index), Some('.' | ')'))
-                && letters.get(index + 1).is_none_or(|next| *next == ' ');
-            if !numbering {
-                found.push(letters[start..index].iter().collect());
-            }
-        }
-    }
-    found
-}
-
-/// Numbers in the reply that are nowhere in the facts. Signs are ignored, as
-/// "down 3.2%" is the same as -3.2%. It can't tell whether a number from the
-/// facts was used for the right thing.
-fn unknown_numbers(reply: &str, facts: &str) -> Vec<String> {
-    let parse = |number: &String| number.replace(',', "").parse::<f64>().ok();
-    let known: Vec<f64> = numbers(facts).iter().filter_map(parse).collect();
-    // The model likes to spell out what SPY is.
-    let reply = reply.replace("S&P 500", "");
-    let mut unknown: Vec<String> = numbers(&reply)
-        .into_iter()
-        .filter(|number| {
-            parse(number)
-                .is_none_or(|value| !known.iter().any(|known| (known - value).abs() < 1e-9))
-        })
-        .collect();
-    unknown.dedup();
-    unknown
 }
 
 /// Has the local model put the facts into words. It gets one more try if it

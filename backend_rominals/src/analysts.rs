@@ -381,6 +381,15 @@ struct Calls {
     problem: Option<String>,
 }
 
+/// The saved ratings of one stock, or none when they can't be read.
+pub(crate) fn saved(symbol: &str) -> Vec<Rating> {
+    let mut ratings = RatingStore::open_default()
+        .and_then(|store| store.all())
+        .unwrap_or_default();
+    ratings.retain(|rating| rating.symbol == symbol);
+    ratings
+}
+
 struct RatingStore {
     db: Connection,
 }

@@ -235,30 +235,6 @@ impl Forecast {
         let target = self.target.as_ref().ok()?;
         Some((target.average + self.estimate.as_ref()?.price) / 2.0)
     }
-
-    /// For the model.
-    pub(crate) fn context(&self) -> String {
-        let mut lines = vec![
-            "12-month price forecast (rough; quote these prices, never make up others):"
-                .to_string(),
-        ];
-        if let Ok(target) = &self.target {
-            lines.push(format!("- Analysts' average target: {:.2}", target.average));
-        }
-        if let Some(estimate) = &self.estimate {
-            lines.push(format!(
-                "- Estimate from fundamentals: {:.2}, because {}",
-                estimate.price, estimate.why
-            ));
-        }
-        if let Some(combined) = self.combined() {
-            lines.push(format!("- Average of the two: {combined:.2}"));
-        }
-        if lines.len() == 1 {
-            return "12-month price forecast: none available".to_string();
-        }
-        lines.join("\n")
-    }
 }
 
 fn why(prospects: &Prospects) -> String {
@@ -394,13 +370,11 @@ pub(crate) mod tests {
             "earnings expected +50%, sales expected +50%, near its usual valuation"
         );
         assert_eq!(forecast.combined(), Some((130.0 + estimate.price) / 2.0));
-        assert!(forecast.context().contains("average target: 130.00"));
 
         let alone = Forecast {
             target: Err("not in the free FMP plan".to_string()),
             ..forecast
         };
         assert!(alone.combined().is_none());
-        assert!(!alone.context().contains("Average of the two"));
     }
 }

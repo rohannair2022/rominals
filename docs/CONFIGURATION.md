@@ -15,7 +15,7 @@ the [README](../README.md).
 | `ROMINALS_FMP_API_KEY` (or `FMP_API_KEY`) | Optional [Financial Modeling Prep](https://financialmodelingprep.com) key, for [rates, sectors and price targets](#outlook-and-macro-data) and [analyst ratings](#analyst-ratings) |
 | `ROMINALS_NINJAS_API_KEY` | Optional [API Ninjas](https://api-ninjas.com) key, for the Radar tab and [four panels per stock](#api-ninjas-data) |
 | `ROMINALS_GOOGLE_NEWS` | `off` turns off the Google News searches behind Market Movers |
-| `ROMINALS_COMP_TICKER` | Optional comparison ticker for extra context |
+| `ROMINALS_COMP_TICKER` | Optional ticker whose 3-month change the AI summary compares each stock with |
 | `ROMINALS_LLM_BACKEND` | `ollama`, `mlx`, `llamacpp` or `openai` (see [AI backends](#ai-backends)) |
 | `ROMINALS_LLM_MODEL` | Model name. Defaults: `qwen2.5:3b` (Ollama), `mlx-community/Qwen3.5-4B-MLX-4bit` (MLX) |
 | `ROMINALS_LLM_BASE_URL` | Server URL. Defaults: `OLLAMA_HOST` or `http://127.0.0.1:11434` (Ollama), `http://127.0.0.1:8712` (MLX), `http://127.0.0.1:8080` (llamacpp), `http://127.0.0.1:1234` (openai) |
@@ -29,8 +29,6 @@ the [README](../README.md).
 | `ROMINALS_LLM_TEMPERATURE` | Default `0.2` |
 | `ROMINALS_LLM_ENABLE_THINKING` | Let the model reason before answering, default `false` |
 | `ROMINALS_MLX_PYTHON_BIN`, `ROMINALS_MLX_SERVER_PORT` | MLX backend: Python to use, and server port (default `8712`) |
-| `ROMINALS_LINK_CONTEXT_ENABLED` | Read linked pages for extra context, default `true` |
-| `ROMINALS_LINK_CONTEXT_MAX_URLS`, `ROMINALS_LINK_CONTEXT_MAX_CHARS_PER_URL`, `ROMINALS_LINK_CONTEXT_MAX_TOTAL_CHARS`, `ROMINALS_LINK_CONTEXT_MAX_FETCH_BYTES` | Limits on that reading, defaults `2`, `700`, `1400` and `90000` |
 
 The older `ROMINALS_MLX_*` names still work. `ROMINALS_MLX_MODEL` applies only
 to the MLX backend, because other backends can't load MLX-format models.
@@ -94,6 +92,8 @@ news without sending anything:
 `cargo test --release live_scores -- --ignored --nocapture`.
 
 - Opinion, stock tips and price recaps are never sent, whatever they score.
+- Nor is a story whose reason names a company, place or number that the story
+  doesn't: a score that rests on something made up doesn't count.
 - A story that was already sent is skipped when another publisher runs it.
 - The first run records the existing stories without sending, so only news
   that arrives afterwards can alert. Handled story ids are kept in
@@ -157,7 +157,8 @@ dropped. The `alerts` command watches the same list.
 
 **The reason** comes from Finnhub, Google News and the saved feeds, from the
 last close up to now. The model scores each story by itself, and one is only
-used if it scores high and points the same way as the price. It is a likely
+used if it reports something new, scores high, points the same way as the price
+and gives a reason that is in the story. It is a likely
 reason, not a proven one. Without a good match it says so, and looks again
 every 10 minutes for two hours. The S&P 500 and Nasdaq are shown too, since
 they are often the reason.
@@ -240,9 +241,9 @@ Each ticker load also searches Google News (RSS) for the company and 30 topics,
 mostly on the AI trade: chips, spending, export curbs, optics, memory, servers,
 cloud, power, AI labs and more, plus the Fed, tariffs, oil, credit, earnings,
 deals, big tech, Washington, jobs, China and banks. Stories must come from a listed publisher in the last 48 hours; stock tips and repeats
-are dropped. The local model then scores each one, and the major ones appear
-in the Market Movers section one by one as they are judged. The strongest 12 lead
-the context for the AI summary.
+are dropped. The local model then [judges each one](#how-the-ai-is-kept-to-the-data),
+and the major ones appear in the Market Movers section one by one as they are
+judged. The strongest 12 go into the AI summary with their judgement.
 
 For SOXL, TQQQ, DRAM and CHPX the main holdings are searched too, and the model is
 told what the fund holds. In every topic, stories that name the stock on screen,
@@ -263,6 +264,50 @@ stories are marked `NEW` for five minutes.
 Google's `robots.txt` disallows automated access to this feed, and Google may
 block it. Searches when loading a ticker are cached for 15 minutes.
 Rominals works without them: set `ROMINALS_GOOGLE_NEWS=off` to turn them off.
+
+## How the AI is kept to the data
+
+The model is small and makes things up when it can, so code decides what it may
+say, and checks what it said.
+
+**Facts.** `facts.rs` turns everything loaded about a stock into about 45 short,
+numbered facts: price, chart, targets, ratings, valuation, growth, margins, debt,
+earnings, cash flow, insiders, short interest, Congress trades, holders, layoffs,
+filings, rates, prices, jobs, sectors and headlines. Each is marked good, bad or
+neutral by fixed rules, such as a price of 35 times earnings or more being bad.
+They are rules of thumb, not advice.
+
+**Answers.** The model may only pick from these facts, under fixed headings such
+as `WHAT'S GOOD` and `WHAT'S WRONG`, and has to cite the facts behind each point.
+`guard.rs` leaves out a point when
+
+- it cites no fact, or one it doesn't use;
+- it has a number that isn't in the facts it cites, or a name in none of them;
+- it puts a bad fact under `WHAT'S GOOD`, or the other way round.
+
+`LEFT OUT` counts those points. The words in brackets are the source of each
+point, and `NOT KNOWN` lists the data that could not be loaded.
+
+**Headlines.** The model fills in a form with fixed choices: whether it is an
+event, who acts, what it means for the stock, good, bad or unclear, and how big.
+An answer outside the form is not used. Code then makes the effect unclear when
+the reason has a name or number that isn't in the headline, when it is a guess
+("could", "potentially"), or when an attack, war or disaster is called good news.
+
+With llama.cpp the form is enforced while the model writes (a grammar). Other
+backends only get it in the prompt, so more of their points are left out.
+
+These checks can't tell whether a conclusion makes sense, only that it rests on
+the data. On 60 made-up headlines in `tests/fixtures/headlines.tsv` the 4B model
+gets 51 right and 1 the wrong way round. To try it, or to see all facts and
+answers for a stock:
+
+```
+cargo test --release live_sentiment -- --ignored --nocapture
+cargo test --release live_analysis -- --ignored --nocapture
+```
+
+`ROMINALS_TEST_TICKERS=AAPL,COIN` picks the stocks.
 
 ## Outlook and macro data
 
