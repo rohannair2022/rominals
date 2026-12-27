@@ -272,6 +272,28 @@ Two panels are also given to the AI:
 - **Macro Data** (the whole market): Treasury yields, CPI, the Fed funds rate,
   unemployment and sector performance, all from FMP.
 
+### Price forecast
+
+The AI Summary tab starts with where the price could be in 12 months. The AI
+gets the same numbers.
+
+- **ANALYSTS**: the average, lowest and highest price target from FMP. Its free
+  plan leaves out many stocks; those show only the ratings.
+- **FUNDAMENTALS**: Rominals' own estimate. It is a formula, not a guess by the
+  AI model. It starts from a usual year (+7%) and adds part of the growth in
+  earnings and sales that analysts expect over the next four reports, and part
+  of the way back to the stock's usual P/E and P/S of the last three years. The
+  range follows from how much the stock moved in the last year.
+- **AVERAGE**: halfway between the two, when there are both.
+
+Tested on about 50 large US stocks since 2018, the estimate was typically 15%
+off after a year; assuming no change at all was 17% off. The test used the
+growth that really followed, so with analysts' estimates it will do worse, and
+it left out companies that have since disappeared. Treat it as a rough guide.
+Funds have no forecast.
+
+### FMP calls
+
 FMP's free plan allows 250 calls a day. Answers are saved in `news.db` and
 shared by every stock and restart: yields for 6 hours, sectors for 12, the
 economy and price targets for a day, and "not in the free plan" for 30 days.

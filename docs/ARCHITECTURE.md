@@ -20,6 +20,7 @@ rominals/
 │       ├── main.rs                # CLI arg parsing, picks the mode
 │       ├── ask.rs                 # ask mode: terminal chat
 │       ├── env.rs                 # reads settings from environment variables
+│       ├── forecast.rs            # 12-month price: analysts' targets and our estimate
 │       ├── quant.rs               # GARCH, regimes, simulated range, verdict odds
 │       ├── alerts/
 │       │   ├── mod.rs             # alerts: poll, dedupe, send, log

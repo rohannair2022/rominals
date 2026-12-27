@@ -8,6 +8,7 @@ use crate::api::fmp::DAILY_CALLS;
 use crate::api::google_news;
 use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE};
 use crate::api::yahoo::{Candle, CandleRange, Meta};
+use crate::forecast::Forecast;
 use crate::quant::{Outlook, RANGE_DAYS};
 use chrono::{Local, TimeZone};
 use ratatui::Frame;
@@ -759,6 +760,74 @@ fn summary_status_text(app: &App) -> String {
     }
 }
 
+/// The analysts' target, our own estimate and their average, against the
+/// price now.
+fn forecast_lines(forecast: &Forecast, now: Option<f64>, width: usize) -> Vec<Line<'static>> {
+    let row = |name: &str, price: f64, range: Option<(f64, f64)>, note: &str| {
+        let mut spans = vec![label(format!("{name:<13}")), value(format!("{price:>9.2}"))];
+        if let Some(now) = now.filter(|now| *now > 0.0) {
+            let change = (price / now - 1.0) * 100.0;
+            spans.push(Span::styled(
+                format!("{change:>+7.0}%"),
+                theme::signed(change),
+            ));
+        }
+        if let Some((low, high)) = range {
+            spans.push(dim(format!("  {low:.2}-{high:.2} {note}")));
+        }
+        Line::from(spans)
+    };
+    let missing = |name: &str, reason: &str| {
+        Line::from(vec![label(format!("{name:<13}")), dim(reason.to_string())])
+    };
+    let mut lines = vec![
+        match &forecast.target {
+            Ok(target) => row(
+                "ANALYSTS",
+                target.average,
+                Some((target.low, target.high)),
+                "lowest-highest",
+            ),
+            Err(reason) => missing("ANALYSTS", &format!("No price target: {reason}")),
+        },
+        match &forecast.estimate {
+            Some(estimate) => row(
+                "FUNDAMENTALS",
+                estimate.price,
+                estimate.range,
+                "about 8 in 10",
+            ),
+            None => missing("FUNDAMENTALS", "Not enough earnings or sales estimates"),
+        },
+    ];
+    if let Some(combined) = forecast.combined() {
+        lines.push(row("AVERAGE", combined, None, ""));
+    }
+    if let Some(ratings) = forecast.ratings {
+        lines.push(Line::from(vec![
+            label(format!("{:<13}", "RATINGS")),
+            Span::styled(format!("{} buy", ratings.buy), theme::fg(UP)),
+            value(format!("  {} hold  ", ratings.hold)),
+            Span::styled(format!("{} sell", ratings.sell), theme::fg(DOWN)),
+        ]));
+    }
+    let mut add = |text: &str, color| {
+        lines.extend(
+            wrap(text, width)
+                .into_iter()
+                .map(|line| Line::styled(line, theme::fg(color))),
+        );
+    };
+    if let Some(estimate) = &forecast.estimate {
+        add(&format!("Fundamentals: {}.", estimate.why), VALUE);
+        add(
+            "A rough guide: in past tests it was typically 15% off after a year.",
+            DIM,
+        );
+    }
+    lines
+}
+
 fn render_summary_tab(frame: &mut Frame, app: &App, area: Rect) {
     // The two worker outputs sit beside the summary when there is room.
     let summary_area = if area.width >= 110 {
@@ -785,6 +854,33 @@ fn render_summary_tab(frame: &mut Frame, app: &App, area: Rect) {
 
     let width = usize::from(summary_area.width.saturating_sub(2));
     let mut lines = Vec::new();
+    let mut summary_area = summary_area;
+    if let Some(forecast) = &app.forecast {
+        let now = app
+            .quote
+            .as_ref()
+            .and_then(|meta| meta.regular_market_price);
+        let found = forecast_lines(forecast, now, width);
+        let height = found.len() as u16 + 1;
+        const TITLE: &str = "PRICE FORECAST  12 MONTHS";
+        if summary_area.height >= height + 12 {
+            let [top, rest] = rows(
+                summary_area,
+                [Constraint::Length(height), Constraint::Min(0)],
+            );
+            let right = now.map_or_else(Line::default, |now| {
+                Line::from(vec![label("NOW "), value(format!("{now:.2} "))])
+            });
+            let body = panel(frame, top, TITLE, right);
+            frame.render_widget(Paragraph::new(found), body);
+            summary_area = rest;
+        } else {
+            // Too little room for a panel, so it scrolls with the summary.
+            lines.push(Line::from(label(TITLE)));
+            lines.extend(found);
+            lines.push(Line::default());
+        }
+    }
     if app.summary.status != SummaryStatus::Ready {
         let color = match app.summary.status {
             SummaryStatus::Failed(_) => DOWN,
@@ -1049,6 +1145,33 @@ mod tests {
         assert!(summary.contains("steady") && summary.contains("macro view"));
         assert!(!summary.contains("COMPANY DATA"));
         assert!(!screen_at(&app, 90, 30).contains("macro view"));
+    }
+
+    #[test]
+    fn the_summary_tab_has_the_price_forecast() {
+        let mut app = App {
+            active_tab: MainTab::Summary,
+            quote: Some(Meta {
+                regular_market_price: Some(100.0),
+                ..sample_meta()
+            }),
+            forecast: Some(crate::forecast::tests::sample()),
+            ..App::default()
+        };
+        app.summary.content = "BOTTOM LINE: steady".to_string();
+        for (width, height) in [(160, 45), (90, 18)] {
+            let screen = screen_at(&app, width, height);
+            assert!(screen.contains("PRICE FORECAST  12 MONTHS"), "{screen}");
+            assert!(screen.contains("130.00    +30%  90.00-160.00 lowest-highest"));
+            assert!(screen.contains("30 buy  8 hold  2 sell"));
+        }
+        let screen = screen_at(&app, 160, 45);
+        assert!(screen.contains("AVERAGE") && screen.contains("steady"));
+
+        app.forecast.as_mut().unwrap().target = Err("not in the free FMP plan".to_string());
+        let screen = screen_at(&app, 160, 45);
+        assert!(screen.contains("No price target: not in the free FMP plan"));
+        assert!(!screen.contains("AVERAGE"));
     }
 
     #[test]

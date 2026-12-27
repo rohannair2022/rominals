@@ -1,6 +1,7 @@
 use super::fmp;
 use super::news::without_blocked;
 use crate::env::parse_env_bool;
+use crate::forecast::{Prospects, Ratings};
 use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -35,8 +36,8 @@ const DATASET_TITLES: [&str; 14] = [
     "Stock Lobbying",
     "USA Spending",
 ];
-/// How far ahead to look for the next earnings report.
-const EARNINGS_AHEAD_DAYS: i64 = 120;
+/// How far ahead to look for earnings reports: the forecast needs the next four.
+const EARNINGS_AHEAD_DAYS: i64 = 366;
 
 #[derive(Clone, Debug)]
 pub struct FinnhubDatasetSnapshot {
@@ -50,6 +51,8 @@ pub struct FinnhubSnapshot {
     pub macro_context: String,
     pub micro_context: String,
     pub datasets: Vec<FinnhubDatasetSnapshot>,
+    /// `None` when Finnhub could not be asked.
+    pub prospects: Option<Prospects>,
     /// FMP calls left today, with an FMP key.
     pub fmp_calls_left: Option<u32>,
 }
@@ -213,8 +216,8 @@ impl FinnhubClient {
     }
 
     /// The next earnings date, analyst ratings, price target and valuation, as
-    /// text for the panel and the model.
-    fn outlook(&self, symbol: &str) -> Result<String, String> {
+    /// text for the panel and the model, and what a forecast needs of them.
+    fn outlook(&self, symbol: &str, past: &Value) -> Result<(String, Prospects), String> {
         let today = Utc::now().date_naive();
         let ahead = today + ChronoDuration::days(EARNINGS_AHEAD_DAYS);
         let symbol_param = || ("symbol", symbol.to_string());
@@ -234,6 +237,19 @@ impl FinnhubClient {
         if let (Err(error), Err(_), Err(_)) = (&earnings, &ratings, &metrics) {
             return Err(error.to_string());
         }
+        let target = if fmp::enabled() {
+            fmp::price_target(symbol)
+        } else {
+            Err("needs an FMP key".to_string())
+        };
+        let known = |data: &Result<Value, _>| data.as_ref().ok().cloned().unwrap_or_default();
+        let prospects = Prospects::new(
+            target.clone(),
+            ratings.as_ref().ok().and_then(rating_counts),
+            &known(&earnings),
+            &known(&metrics),
+            past,
+        );
         let section =
             |title: &str, data: Result<Value, _>, text: &dyn Fn(&Value) -> Option<String>| {
                 let text = match data {
@@ -251,11 +267,11 @@ impl FinnhubClient {
         if fmp::enabled() {
             sections.push(format!(
                 "ANALYST PRICE TARGET: {}",
-                fmp::price_target(symbol).unwrap_or_else(|reason| reason)
+                target.map_or_else(|reason| reason, |target| fmp::target_text(&target))
             ));
         }
         sections.push(section("VALUATION AND GROWTH", metrics, &valuation_text));
-        Ok(sections.join("\n\n"))
+        Ok((sections.join("\n\n"), prospects))
     }
 
     fn get_json(
@@ -334,7 +350,13 @@ pub fn fetch_finnhub_snapshot(symbol: &str) -> Result<FinnhubSnapshot, Box<dyn E
     push_dataset(&mut datasets, "Company News", || {
         client.company_news(&symbol, &from, &to)
     });
-    push_text(&mut datasets, OUTLOOK_TITLE, client.outlook(&symbol));
+    let surprises = client.earnings_surprises(&symbol);
+    let past = surprises.as_ref().ok().cloned().unwrap_or_default();
+    let (outlook, prospects) = match client.outlook(&symbol, &past) {
+        Ok((text, prospects)) => (Ok(text), Some(prospects)),
+        Err(error) => (Err(error), None),
+    };
+    push_text(&mut datasets, OUTLOOK_TITLE, outlook);
     push_text(
         &mut datasets,
         BACKDROP_TITLE,
@@ -358,9 +380,7 @@ pub fn fetch_finnhub_snapshot(symbol: &str) -> Result<FinnhubSnapshot, Box<dyn E
     push_dataset(&mut datasets, "SEC Filings", || {
         client.sec_filings(&symbol, &from, &to)
     });
-    push_dataset(&mut datasets, "Earnings Surprises", || {
-        client.earnings_surprises(&symbol)
-    });
+    push_dataset(&mut datasets, "Earnings Surprises", || surprises);
     push_dataset(&mut datasets, "USPTO Patents", || {
         client.uspto_patents(&symbol, &from, &to)
     });
@@ -397,6 +417,7 @@ pub fn fetch_finnhub_snapshot(symbol: &str) -> Result<FinnhubSnapshot, Box<dyn E
         macro_context,
         micro_context,
         datasets,
+        prospects,
         fmp_calls_left: fmp::calls_left(),
     })
 }
@@ -478,11 +499,25 @@ fn next_earnings_text(data: &Value, today: NaiveDate) -> Option<String> {
     Some(text)
 }
 
-fn ratings_text(data: &Value) -> Option<String> {
-    let latest = data
-        .as_array()?
+fn latest_ratings(data: &Value) -> Option<&Value> {
+    data.as_array()?
         .iter()
-        .max_by_key(|row| row["period"].as_str())?;
+        .max_by_key(|row| row["period"].as_str())
+}
+
+fn rating_counts(data: &Value) -> Option<Ratings> {
+    let latest = latest_ratings(data)?;
+    let count = |key: &str| latest[key].as_i64().unwrap_or(0);
+    let ratings = Ratings {
+        buy: count("strongBuy") + count("buy"),
+        hold: count("hold"),
+        sell: count("sell") + count("strongSell"),
+    };
+    (ratings.buy + ratings.hold + ratings.sell > 0).then_some(ratings)
+}
+
+fn ratings_text(data: &Value) -> Option<String> {
+    let latest = latest_ratings(data)?;
     let count = |key: &str| latest[key].as_i64().unwrap_or(0);
     Some(format!(
         "{} strong buy, {} buy, {} hold, {} sell, {} strong sell ({})",
@@ -955,7 +990,9 @@ mod tests {
             ratings_text(&ratings).unwrap(),
             "18 strong buy, 34 buy, 5 hold, 0 sell, 0 strong sell (2026-12)"
         );
-        assert!(ratings_text(&json!([])).is_none());
+        let counts = rating_counts(&ratings).unwrap();
+        assert_eq!((counts.buy, counts.hold, counts.sell), (52, 5, 0));
+        assert!(ratings_text(&json!([])).is_none() && rating_counts(&json!([])).is_none());
 
         let stock = json!({"metric": {"peTTM": 10.1156, "grossMarginTTM": 80.72}});
         assert_eq!(
@@ -973,7 +1010,14 @@ mod tests {
         let client = FinnhubClient::from_env().unwrap();
         let tickers = std::env::var("ROMINALS_TEST_TICKERS").unwrap_or_else(|_| "NVDA".into());
         for ticker in tickers.split(',') {
-            println!("== {ticker}\n{}\n", client.outlook(ticker).unwrap());
+            use crate::api::yahoo::{CandleRange, fetch_daily_candles, fetch_quote_snapshot};
+            let past = client.earnings_surprises(ticker).unwrap_or_default();
+            let (text, prospects) = client.outlook(ticker, &past).unwrap();
+            let quote = fetch_quote_snapshot(ticker, CandleRange::Day).unwrap();
+            let price = quote.meta.regular_market_price.unwrap();
+            let yearly = crate::quant::yearly_move(&fetch_daily_candles(ticker).unwrap());
+            let forecast = crate::forecast::Forecast::new(&prospects, price, yearly);
+            println!("== {ticker} at {price}\n{text}\n\n{forecast:#?}\n");
         }
         println!("{}\n", fmp::market_backdrop().unwrap());
         println!("FMP calls left: {:?}", fmp::calls_left());

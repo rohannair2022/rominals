@@ -5,6 +5,7 @@
 
 use super::news_store::state_dir;
 use crate::env::env_value;
+use crate::forecast::Target;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc, Weekday};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
@@ -205,27 +206,33 @@ fn request(path: &str, key: &str) -> Result<String, (u16, String)> {
     }
 }
 
-/// The analysts' price targets in one line. One call per stock and day.
-pub fn price_target(symbol: &str) -> Result<String, String> {
+/// The analysts' price targets. One call per stock and day.
+pub fn price_target(symbol: &str) -> Result<Target, String> {
     let mut query = reqwest::Url::parse(BASE_URL).map_err(|err| err.to_string())?;
     query.query_pairs_mut().append_pair("symbol", symbol);
     let path = format!(
         "price-target-consensus?{}",
         query.query().unwrap_or_default()
     );
-    target_text(&rows(&path, DAY)?).ok_or_else(|| "none published".to_string())
+    target(&rows(&path, DAY)?).ok_or_else(|| "none published".to_string())
 }
 
-fn target_text(rows: &[Value]) -> Option<String> {
+fn target(rows: &[Value]) -> Option<Target> {
     let row = rows.first()?;
     let value = |key: &str| row[key].as_f64();
-    Some(format!(
+    Some(Target {
+        average: value("targetConsensus")?,
+        median: value("targetMedian")?,
+        low: value("targetLow")?,
+        high: value("targetHigh")?,
+    })
+}
+
+pub fn target_text(target: &Target) -> String {
+    format!(
         "{:.2} on average, {:.2} median, from {:.2} to {:.2}",
-        value("targetConsensus")?,
-        value("targetMedian")?,
-        value("targetLow")?,
-        value("targetHigh")?
-    ))
+        target.average, target.median, target.low, target.high
+    )
 }
 
 /// Treasury yields, the economy and sectors, as text for the panel and the
@@ -461,12 +468,12 @@ mod tests {
             ],
         );
         assert!(text.ends_with("Technology: +0.15%\nEnergy: -1.00%"));
-        let target = json!({"targetHigh": 350, "targetLow": 154, "targetConsensus": 234.34, "targetMedian": 222.5});
+        let row = json!({"targetHigh": 350, "targetLow": 154, "targetConsensus": 234.34, "targetMedian": 222.5});
         assert_eq!(
-            target_text(&[target]).unwrap(),
+            target_text(&target(&[row]).unwrap()),
             "234.34 on average, 222.50 median, from 154.00 to 350.00"
         );
-        assert!(target_text(&[]).is_none());
+        assert!(target(&[]).is_none());
     }
 
     #[test]

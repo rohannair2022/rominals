@@ -6,6 +6,7 @@ use crate::api::mlx::worker_section_titles;
 use crate::api::news::{MARKET_NEWS_TITLE, NewsItem};
 use crate::api::news_store::clean_url;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
+use crate::forecast::Forecast;
 use crate::quant::Outlook;
 use crate::watch::notes::ChartNote;
 use crate::watch::{MAX_TICKERS, StockMove, WatchEvent, WatchQuote};
@@ -93,6 +94,8 @@ pub(crate) struct App {
     pub(crate) overlay: Overlay,
     /// Statistics on the stock's daily prices.
     pub(crate) outlook: Option<Outlook>,
+    /// The 12-month price forecast, for the AI summary tab.
+    pub(crate) forecast: Option<Forecast>,
     /// Shown in the menu bar while it lasts.
     pub(crate) entry_setup: Option<EntrySetup>,
     /// The last setup the bell rang for.
@@ -159,6 +162,7 @@ impl Default for App {
             yahoo_range: CandleRange::default(),
             overlay: Overlay::default(),
             outlook: None,
+            forecast: None,
             entry_setup: None,
             rung_setup: None,
             analysis_loading: false,

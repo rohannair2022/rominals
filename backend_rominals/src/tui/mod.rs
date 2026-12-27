@@ -21,7 +21,8 @@ use crate::api::news_store::NewsStore;
 use crate::api::yahoo::{
     CandleRange, QuoteSnapshot, build_analysis_context, fetch_daily_candles, fetch_quote_snapshot,
 };
-use crate::quant::Outlook;
+use crate::forecast::Forecast;
+use crate::quant::{self, Outlook};
 use crate::watch::notes::{self, ChartNote, NotesRequest};
 use crate::watch::{self, WatchEvent};
 use chrono::{Local, Utc};
@@ -79,6 +80,10 @@ enum AnalysisEvent {
     OutlookReady {
         request_id: u64,
         outlook: Outlook,
+    },
+    ForecastReady {
+        request_id: u64,
+        forecast: Forecast,
     },
     /// The regular refresh of the stock on screen.
     QuoteRefreshed {
@@ -328,6 +333,7 @@ fn queue_analysis_request(
     app.analysis_request_id = app.analysis_request_id.saturating_add(1);
     app.analysis_loading = true;
     app.outlook = None;
+    app.forecast = None;
     app.reset_mlx_sections();
     app.reset_summary();
     app.finnhub_status = Some("Preparing Finnhub dataset fetch...".to_string());
@@ -348,6 +354,8 @@ fn queue_analysis_request(
         let mut macro_context = String::new();
         let mut finnhub_micro_context = String::new();
         let mut company = None;
+        let mut prospects = None;
+        let mut price = None;
         let topics_handle =
             google_news::enabled().then(|| thread::spawn(google_news::fetch_topic_stories));
 
@@ -359,12 +367,15 @@ fn queue_analysis_request(
         let ticker_for_outlook = ticker_for_thread.clone();
         let tx_for_outlook = tx.clone();
         let outlook_handle = thread::spawn(move || {
-            let outlook = Outlook::new(&fetch_daily_candles(&ticker_for_outlook).ok()?)?;
-            let _ = tx_for_outlook.send(AnalysisEvent::OutlookReady {
-                request_id,
-                outlook: outlook.clone(),
-            });
-            Some(outlook)
+            let candles = fetch_daily_candles(&ticker_for_outlook).unwrap_or_default();
+            let outlook = Outlook::new(&candles);
+            if let Some(outlook) = outlook.clone() {
+                let _ = tx_for_outlook.send(AnalysisEvent::OutlookReady {
+                    request_id,
+                    outlook,
+                });
+            }
+            (outlook, quant::yearly_move(&candles))
         });
 
         let _ = tx_for_finnhub.send(AnalysisEvent::FinnhubStatus {
@@ -375,6 +386,7 @@ fn queue_analysis_request(
 
         match fetch_finnhub_snapshot(&ticker_for_thread) {
             Ok(snapshot) => {
+                prospects = snapshot.prospects.clone();
                 macro_context = snapshot.macro_context.clone();
                 if !snapshot.micro_context.trim().is_empty() {
                     finnhub_micro_context = snapshot.micro_context.clone();
@@ -405,6 +417,7 @@ fn queue_analysis_request(
 
         match yahoo_result {
             Ok(snapshot) => {
+                price = snapshot.meta.regular_market_price;
                 micro_context = build_analysis_context(&snapshot.meta);
                 company = snapshot
                     .meta
@@ -428,8 +441,18 @@ fn queue_analysis_request(
             }
         }
 
-        if let Ok(Some(outlook)) = outlook_handle.join() {
+        let (outlook, yearly_move) = outlook_handle.join().unwrap_or_default();
+        if let Some(outlook) = outlook {
             micro_context = format!("{micro_context}\n\n{}", outlook.context());
+        }
+        if let (Some(prospects), Some(price)) = (prospects, price)
+            && let Some(forecast) = Forecast::new(&prospects, price, yearly_move)
+        {
+            micro_context = format!("{micro_context}\n\n{}", forecast.context());
+            let _ = tx.send(AnalysisEvent::ForecastReady {
+                request_id,
+                forecast,
+            });
         }
 
         if !finnhub_micro_context.trim().is_empty() {
@@ -638,6 +661,14 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
         } => {
             if request_id == app.analysis_request_id {
                 app.outlook = Some(outlook);
+            }
+        }
+        AnalysisEvent::ForecastReady {
+            request_id,
+            forecast,
+        } => {
+            if request_id == app.analysis_request_id {
+                app.forecast = Some(forecast);
             }
         }
         AnalysisEvent::QuoteRefreshed {

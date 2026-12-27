@@ -13,6 +13,7 @@ use crate::tui::indicators::{Verdict, verdict};
 const MIN_RETURNS: usize = 120;
 /// Trading days the price range looks ahead.
 pub(crate) const RANGE_DAYS: usize = 5;
+const YEAR_DAYS: usize = 252;
 const PATHS: usize = 5_000;
 /// Candles the daily verdict is worked out from.
 const VERDICT_CANDLES: usize = 120;
@@ -70,6 +71,18 @@ impl Outlook {
 /// The usual size of a day's change in percent, from finished daily candles.
 pub(crate) fn usual_move(candles: &[Candle]) -> Option<f64> {
     Garch::fit(&returns(candles)).map(|garch| garch.next_move())
+}
+
+/// One standard deviation of a year's change in percent, from the last year.
+pub(crate) fn yearly_move(candles: &[Candle]) -> Option<f64> {
+    let returns = returns(candles);
+    let recent = &returns[returns.len().saturating_sub(YEAR_DAYS)..];
+    if recent.len() < MIN_RETURNS {
+        return None;
+    }
+    let average = mean(recent);
+    let squares: Vec<f64> = recent.iter().map(|r| (r - average).powi(2)).collect();
+    Some((mean(&squares) * YEAR_DAYS as f64).sqrt())
 }
 
 /// Daily changes in percent, as logarithms so that they add up.
@@ -426,6 +439,9 @@ pub(crate) mod tests {
         assert!((0.85..1.15).contains(&steady), "{steady}");
         let wild = usual_move(&walk(&[4.0; 600])).unwrap();
         assert!((3.4..4.6).contains(&wild), "{wild}");
+        let year = yearly_move(&walk(&[1.0; 600])).unwrap();
+        assert!((14.0..18.0).contains(&year), "{year}");
+        assert!(yearly_move(&walk(&[1.0; 50])).is_none());
         let mut sizes = vec![1.0; 500];
         sizes.extend([4.0; 40]);
         let woken = usual_move(&walk(&sizes)).unwrap();
