@@ -14,6 +14,7 @@ mod journal;
 mod portfolio;
 mod quant;
 mod risk;
+mod series;
 mod technical;
 mod tui;
 mod valuation;

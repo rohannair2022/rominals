@@ -111,35 +111,57 @@ fn ema(prices: &[f64], period: usize) -> Series {
 /// a gain that depends on the candle: long wicks for this chart mean a noisy
 /// price, which counts for less. On ordinary candles it is about as quick as
 /// EMA 9. It only looks back, so past values never change.
+///
+/// On daily candles it is no better than that: an average of equal lag was
+/// nearer to the next close on 63 stocks and wobbled half as much
+/// (`eval_kalman`). Big moves leave long wicks too, and it doubts them.
 fn kalman(candles: &[Candle]) -> Series {
-    /// Noise of an ordinary candle, against how far the real price drifts in
-    /// one. This gives a gain of 0.2.
-    const NOISE: f64 = 20.0;
-    let wick = |candle: &Candle| (candle.high - candle.low) - (candle.close - candle.open).abs();
-    let Some(first) = candles.first() else {
-        return Vec::new();
-    };
-    let (mut estimate, mut doubt) = (first.close, NOISE);
-    let mut wicks = 0.0;
-    candles
-        .iter()
-        .enumerate()
-        .map(|(index, candle)| {
-            wicks += wick(candle);
-            let usual = wicks / (index + 1) as f64;
-            let ratio = if usual > f64::EPSILON {
-                wick(candle) / usual
-            } else {
-                1.0
-            };
-            let noise = NOISE * ratio.powi(2).clamp(0.25, 16.0);
-            doubt += 1.0;
-            let gain = doubt / (doubt + noise);
-            estimate += gain * (candle.close - estimate);
-            doubt *= 1.0 - gain;
-            Some(estimate)
-        })
+    kalman_steps(candles, KALMAN_NOISE)
+        .map(|step| Some(step.estimate))
         .collect()
+}
+
+/// Noise of an ordinary candle, against how far the real price drifts in one.
+/// This gives a gain of 0.2.
+pub(crate) const KALMAN_NOISE: f64 = 20.0;
+
+/// The Kalman line after one candle.
+#[derive(Clone, Copy, Debug)]
+// Only `quant::compare` reads the gain and the expected surprise.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct KalmanStep {
+    pub(crate) estimate: f64,
+    /// How much of the surprise in this close was believed.
+    pub(crate) gain: f64,
+    /// How large that surprise was expected to be, against the drift.
+    pub(crate) expected: f64,
+}
+
+pub(crate) fn kalman_steps(candles: &[Candle], noise: f64) -> impl Iterator<Item = KalmanStep> {
+    let wick = |candle: &Candle| (candle.high - candle.low) - (candle.close - candle.open).abs();
+    let mut estimate = candles.first().map_or(0.0, |first| first.close);
+    let mut doubt = noise;
+    let mut wicks = 0.0;
+    candles.iter().enumerate().map(move |(index, candle)| {
+        wicks += wick(candle);
+        let usual = wicks / (index + 1) as f64;
+        let ratio = if usual > f64::EPSILON {
+            wick(candle) / usual
+        } else {
+            1.0
+        };
+        let noise = noise * ratio.powi(2).clamp(0.25, 16.0);
+        doubt += 1.0;
+        let expected = doubt + noise;
+        let gain = doubt / expected;
+        estimate += gain * (candle.close - estimate);
+        doubt *= 1.0 - gain;
+        KalmanStep {
+            estimate,
+            gain,
+            expected,
+        }
+    })
 }
 
 /// Upper, middle and lower Bollinger Bands.
