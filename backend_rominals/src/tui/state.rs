@@ -229,7 +229,10 @@ impl Default for App {
 }
 
 impl App {
-    const LIVE_WINDOW_MS: i64 = 10_000;
+    /// As much as the widest live part of the chart can show.
+    const LIVE_WINDOW_MS: i64 = 10 * 60_000;
+    /// Older intraday prices mean the market is closed.
+    const MAX_AGE_SECONDS: i64 = 10 * 60;
 
     pub(crate) fn set_yahoo_range(&mut self, range: CandleRange) -> bool {
         if self.yahoo_range == range {
@@ -272,7 +275,7 @@ impl App {
         self.watchlist_changed = true;
     }
 
-    /// Opens the watchlist, or goes back to the Market tab.
+    /// Opens the watchlist, or goes back to the overview.
     pub(crate) fn toggle_watchlist(&mut self) {
         if self.active_tab == MainTab::Watchlist {
             self.active_tab = MainTab::Market;
@@ -334,17 +337,20 @@ impl App {
         }
     }
 
+    /// Whether the day chart is on screen and its prices are still moving.
+    pub(crate) fn is_live(&self, now: i64) -> bool {
+        self.yahoo_range == CandleRange::Day
+            && self
+                .yahoo_candles
+                .last()
+                .is_some_and(|candle| now - candle.timestamp <= Self::MAX_AGE_SECONDS)
+    }
+
     /// Looks for an entry setup in the loaded candles. Returns true when
     /// the bell should ring for a new one.
     pub(crate) fn update_entry_setup(&mut self, now: i64) -> bool {
-        /// Older intraday prices mean the market is closed.
-        const MAX_AGE_SECONDS: i64 = 10 * 60;
         const QUIET_SECONDS: i64 = 10 * 60;
-        let current = self.yahoo_range != CandleRange::Day
-            || self
-                .yahoo_candles
-                .last()
-                .is_some_and(|candle| now - candle.timestamp <= MAX_AGE_SECONDS);
+        let current = self.yahoo_range != CandleRange::Day || self.is_live(now);
         self.entry_setup = candles::finished(&self.yahoo_candles, self.yahoo_range)
             .filter(|_| current)
             .and_then(|finished| indicators::entry_setup(&finished));
@@ -391,7 +397,7 @@ impl App {
         };
     }
 
-    /// Opens the analysts' ratings, or goes back to the Market tab.
+    /// Opens the analysts' ratings, or goes back to the overview.
     pub(crate) fn toggle_analysts(&mut self) {
         self.active_tab = if self.active_tab == MainTab::Analysts {
             MainTab::Market
@@ -400,7 +406,7 @@ impl App {
         };
     }
 
-    /// Opens the market-wide Radar tab, or goes back to the Market tab.
+    /// Opens the market-wide Radar tab, or goes back to the overview.
     pub(crate) fn toggle_radar(&mut self) {
         self.active_tab = if self.active_tab == MainTab::Radar {
             MainTab::Market
@@ -425,7 +431,7 @@ impl App {
         self.analysts_status = Some(update.status);
     }
 
-    /// Opens the technical analysis, or goes back to the Market tab.
+    /// Opens the technical analysis, or goes back to the overview.
     pub(crate) fn toggle_technical(&mut self) {
         self.active_tab = if self.active_tab == MainTab::Technical {
             MainTab::Market

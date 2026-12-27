@@ -130,7 +130,7 @@ Type a ticker and press `+` to follow it; `+` alone adds the stock on screen.
 `Ctrl+L` opens the list: `↑`/`↓` select, `Enter` opens a stock, `Delete`
 removes it. It holds up to 30 stocks and is saved in `watchlist.txt` in the
 state folder. Until you save one, it starts from `ROMINALS_ALERTS_WATCHLIST`.
-The Market tab shows the biggest movers beside the live chart.
+The Overview shows the biggest movers under the company data.
 
 Quotes are checked every 30 seconds. These count as a massive move:
 
@@ -381,7 +381,7 @@ answers are shown instead.
 |---|---|
 | Type a ticker, then `Enter` | Load a stock and run the AI analysis |
 | `Ctrl+R` | Refresh the current stock and rerun the analysis |
-| `Ctrl+T` | Switch between the Market and AI Summary tabs |
+| `Ctrl+T` | Switch between the Overview and the full AI Summary |
 | `Ctrl+S` | Open or close the Technical tab |
 | `Ctrl+G` | Open or close the Radar tab |
 | `Ctrl+B` | Open or close the Analysts tab. `↑`/`↓` select, `Enter` opens the stock |
@@ -395,6 +395,20 @@ answers are shown instead.
 | `Delete` | Remove the selected stock, on the watchlist |
 | `↑` / `↓`, `PageUp` / `PageDown`, `Home` | Scroll |
 | `Esc`, `Ctrl+C` or `Ctrl+Q` | Quit |
+
+### Overview
+
+The main screen shows the chart, technicals, Wall Street buys, AI summary,
+company data and watchlist together. It is made for a maximized window, about
+190 columns by 40 rows or more. Smaller windows leave panels out, and each is
+still on its own tab.
+
+While the market is open, the right end of the day chart is live: the prices of
+the last 60 seconds, on the same scale as the candles. When the price moves at
+least 0.3% in five minutes, and three times as much as it usually does that day,
+the live part takes a third of the chart and a `BIG MOVE` label appears. The
+price is checked every two seconds. Coloured dashed lines mark the previous
+close and the nearest levels from the technical analysis, if they are in view.
 
 ### Technical analysis
 

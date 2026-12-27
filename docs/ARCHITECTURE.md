@@ -176,18 +176,18 @@ sequenceDiagram
 
 ## State and safety mechanics
 
-- `App` in `tui/state.rs` is the single UI state store (ticker, quote, candles, Finnhub datasets, statuses, errors, live 10s points).
+- `App` in `tui/state.rs` is the single UI state store (ticker, quote, candles, Finnhub datasets, statuses, errors, live price points).
 - `analysis_request_id` prevents stale/background thread events from older requests from mutating current UI state.
 - `LATEST_REQUEST` holds the newest request id; news watchers for older tickers see it and stop.
 - The regular 2-second Yahoo refresh runs on a thread of its own, one at a time. An answer for a stock or range that is no longer on screen is dropped.
 - A server Rominals starts is stopped on exit. On Windows a job object also stops it if the process is killed. A server that was already running is left alone.
-- Yahoo live stream points are pruned to a rolling 10-second window.
+- Live price points are pruned to a rolling 10-minute window. `candles::draw` shows the newest of them at the right end of the day chart, on the scale of the candles, while the last candle is under ten minutes old. `candles::major_move` finds a five-minute change of at least 0.3% and three times the day's usual one, which widens that part.
 - The macro and micro workers share one model server. With llama.cpp, `ROMINALS_LLAMA_INSTANCES=2` gives each its own (ports 8080 and 8081).
 - Finnhub dataset errors are preserved per dataset (`is_error`) so partial failures still render.
 
 ## Current UI surface vs internal pipeline
 
-- Visible tabs are **Market** (Yahoo + Finnhub side by side), **Watchlist** (`Ctrl+L`), **Technical** (`Ctrl+S`), **Analysts** (`Ctrl+B`),
+- **Overview** (`render_overview` in `tui/view.rs`) puts the main panel of each tab on one screen. It leaves out what doesn't fit: the technicals need a stock column of 90 columns, the ratings, AI summary and watchlist a body of 32 rows, and the summary a stock column of 120. The other tabs show one subject in full: **Watchlist** (`Ctrl+L`), **Technical** (`Ctrl+S`), **Analysts** (`Ctrl+B`),
 **Radar** (`Ctrl+G`) and **AI Summary** (`Ctrl+T`).
 - The AI Summary tab shows the condensed macro + micro summary. On terminals at least 110 columns wide, the macro and micro worker outputs sit beside it.
 - `tui/theme.rs` holds every colour; `tui/datasets.rs` turns Finnhub JSON into tables.

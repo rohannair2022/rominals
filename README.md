@@ -4,12 +4,15 @@ A mini Bloomberg-style terminal for your own computer, built in Rust. Type a
 ticker to see its price, charts, news and filings, a technical analysis, and a
 summary written by an AI model that runs locally.
 
-![Market tab showing AAPL: price chart, indicators, watchlist and market-moving news](docs/images/dashboard-aapl.png)
+![Overview showing AAPL: price chart, technicals, Wall Street buys, AI summary, news and watchlist on one screen](docs/images/dashboard-aapl.png)
 
 ## What it does
 
-- **Market**: live prices, candle charts with indicators, and 19 panels of
-  news, filings, earnings, insider and Congress trades, short interest and more.
+- **Overview**: one screen with the price chart, the technicals beside it, Wall
+  Street buy ratings, the AI summary, your watchlist, and 19 panels of news,
+  filings, earnings, insider and Congress trades, short interest and more. While
+  the market is open, the day chart ends in the live price of the last minute,
+  and shows more of it during a big move.
 - **AI Summary**: a 12-month price forecast and a short read on the company and
   the market.
 - **Technical**: trend, momentum, support and resistance, and a swing setup with
@@ -95,7 +98,7 @@ black-and-amber window, as in the pictures.
 | Key | Action |
 |---|---|
 | Ticker, then `Enter` | Load a stock |
-| `Ctrl+T` | Market or AI Summary |
+| `Ctrl+T` | Overview or full AI Summary |
 | `Ctrl+S` | Technical analysis |
 | `Ctrl+B` | Analyst ratings |
 | `Ctrl+G` | Radar |

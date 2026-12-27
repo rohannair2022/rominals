@@ -1,16 +1,27 @@
 //! The price chart: candles drawn straight into the terminal grid.
 //!
-//! It only uses `│ █ ▀ ▄ ─ └ •`, which Consolas and other console fonts have.
+//! It only uses `│ █ ▀ ▄ ─ └ • ●`, which Consolas and other console fonts have.
+//! While the market is open, the day chart ends in a live part: the prices of
+//! the last minutes on the same scale as the candles.
 
 use super::indicators::Curve;
+use super::state::YahooLivePoint;
 use super::theme;
 use crate::api::yahoo::{Candle, CandleRange};
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Color;
 
 const PRICE_LABELS: u16 = 5;
+/// Room for a time label and the space around it.
+const TIME_LABEL_SPACING: u16 = 16;
+/// Time covered by one column of the live part.
+const LIVE_COLUMN_MS: i64 = 5_000;
+const LIVE_COLUMNS: u16 = 12;
+/// Narrower charts have no live part.
+const LIVE_MIN_WIDTH: u16 = 45;
 const MAX_BODY_WIDTH: u16 = 5;
 /// Keeps a handful of candles together instead of spread across the chart.
 const MAX_PITCH: f64 = 8.0;
@@ -146,6 +157,40 @@ pub(crate) fn for_notes(candles: &[Candle], range: CandleRange) -> Option<Vec<Ca
     Some(merge(candles, period))
 }
 
+/// The change over the last five minutes in percent, if it is far bigger than
+/// the stock's usual five minutes today. Takes one-minute candles.
+pub(super) fn major_move(candles: &[Candle]) -> Option<f64> {
+    const MINUTES: usize = 5;
+    const MIN_PERCENT: f64 = 0.3;
+    const TIMES_USUAL: f64 = 3.0;
+    /// Fewer changes than this say little about what is usual.
+    const MIN_CHANGES: usize = 20;
+    let mut changes: Vec<f64> = candles
+        .windows(MINUTES + 1)
+        .map(|window| (window[MINUTES].close / window[0].close - 1.0) * 100.0)
+        .collect();
+    let latest = changes.pop()?;
+    if changes.len() < MIN_CHANGES || !latest.is_finite() {
+        return None;
+    }
+    let mut sizes: Vec<f64> = changes.iter().map(|change| change.abs()).collect();
+    sizes.sort_by(f64::total_cmp);
+    let usual = sizes[sizes.len() / 2];
+    (latest.abs() >= MIN_PERCENT && latest.abs() >= usual * TIMES_USUAL).then_some(latest)
+}
+
+/// Columns for the live part of a chart this wide. A big move gets more, so
+/// that more of it can be seen.
+pub(super) fn live_columns(width: u16, big_move: bool) -> u16 {
+    if width < LIVE_MIN_WIDTH {
+        0
+    } else if big_move {
+        (width / 3).max(LIVE_COLUMNS)
+    } else {
+        LIVE_COLUMNS
+    }
+}
+
 /// Width of the price labels and the axis line beside them.
 fn axis_width(candles: &[Candle]) -> u16 {
     let widest = candles
@@ -197,27 +242,60 @@ pub(super) struct Mark {
     pub(super) up: bool,
 }
 
-/// Draws grouped candles with their axes. `previous_close` becomes a dashed
-/// line when it is in view. `curves` have one value per candle.
+/// A named price, drawn as a dashed line when it is in view.
+pub(super) struct Level {
+    pub(super) name: &'static str,
+    pub(super) price: f64,
+    pub(super) color: Color,
+}
+
+/// The newest prices, for the right end of the chart.
+pub(super) struct Live<'a> {
+    pub(super) points: &'a [YahooLivePoint],
+    pub(super) now_ms: i64,
+    pub(super) columns: u16,
+}
+
+/// What a chart shows besides its candles.
+#[derive(Default)]
+pub(super) struct Extras<'a> {
+    /// One value per candle.
+    pub(super) curves: &'a [Curve],
+    pub(super) marks: &'a [Mark],
+    pub(super) levels: &'a [Level],
+    pub(super) live: Option<Live<'a>>,
+    /// Marked on the price axis, with its colour.
+    pub(super) price: Option<(f64, Color)>,
+}
+
+/// Draws grouped candles with their axes.
 pub(super) fn draw(
     frame: &mut Frame,
     area: Rect,
     candles: &[Candle],
     range: CandleRange,
     (low, high): (f64, f64),
-    previous_close: Option<f64>,
-    (curves, marks): (&[Curve], &[Mark]),
+    extras: &Extras,
 ) {
     let axis = axis_width(candles);
     if candles.is_empty() || area.width < axis + 2 || area.height < 4 {
         return;
     }
     // Two rows at the bottom hold the time axis and its labels.
-    let plot = Rect {
+    let whole = Rect {
         x: area.x + axis,
         y: area.y,
         width: area.width - axis,
         height: area.height - 2,
+    };
+    let live = extras
+        .live
+        .as_ref()
+        .filter(|live| live.columns + 2 < whole.width);
+    // One more column for the line between the two parts.
+    let plot = Rect {
+        width: whole.width - live.map_or(0, |live| live.columns + 1),
+        ..whole
     };
     let scale = Scale {
         low,
@@ -226,13 +304,19 @@ pub(super) fn draw(
     };
     let buffer = frame.buffer_mut();
 
-    draw_axes(buffer, area, plot, &scale);
-    if let Some(close) = previous_close.filter(|close| (low..=high).contains(close)) {
-        let y = plot.y + scale.step(close) / 2;
-        for x in (plot.left()..plot.right()).step_by(2) {
+    draw_axes(buffer, area, whole, &scale);
+    let levels = || {
+        extras
+            .levels
+            .iter()
+            .filter(|level| (low..=high).contains(&level.price))
+    };
+    for level in levels() {
+        let y = plot.y + scale.step(level.price) / 2;
+        for x in (whole.left()..whole.right()).step_by(2) {
             buffer[(x, y)]
                 .set_symbol("─")
-                .set_style(theme::fg(theme::AMBER));
+                .set_style(theme::fg(level.color));
         }
     }
 
@@ -251,10 +335,10 @@ pub(super) fn draw(
     for (index, candle) in candles.iter().enumerate() {
         draw_candle(buffer, plot, &scale, candle, center(index), body_width);
     }
-    for curve in curves {
+    for curve in extras.curves {
         draw_curve(buffer, plot, &scale, curve, center);
     }
-    for mark in marks {
+    for mark in extras.marks {
         // The candle that the time falls in, whatever their size on screen.
         let Some(index) = candles
             .iter()
@@ -264,19 +348,113 @@ pub(super) fn draw(
         };
         draw_mark(buffer, plot, &scale, &candles[index], center(index), mark);
     }
+    for level in levels() {
+        draw_level_name(buffer, plot, &scale, level);
+    }
+    if let Some(live) = live {
+        draw_live(buffer, whole, &scale, live);
+    }
+    if let Some((price, color)) = extras
+        .price
+        .filter(|(price, _)| (low..=high).contains(price))
+    {
+        let text = format!("{price:>width$.2}", width = usize::from(axis) - 2);
+        let y = plot.y + scale.step(price) / 2;
+        buffer.set_string(area.x, y, text, theme::block(color));
+    }
 
     let last = candles.len() - 1;
     let mut next_free = area.x;
-    for index in [0, last / 2, last] {
+    let labels = usize::from((plot.width / TIME_LABEL_SPACING).clamp(2, 8));
+    for part in 0..=labels {
+        let index = last * part / labels;
         let text = time_label(range, candles[index].timestamp);
         let width = text.chars().count() as u16;
         let x = center(index)
             .saturating_sub(width / 2)
-            .min(area.right().saturating_sub(width));
-        if x >= next_free && x + width <= area.right() {
+            .min(plot.right().saturating_sub(width));
+        if x >= next_free && x + width <= plot.right() {
             buffer.set_string(x, area.bottom() - 1, &text, theme::fg(theme::AMBER));
             next_free = x + width + 1;
         }
+    }
+}
+
+/// Names a level at the end of its line, or at the start if a candle is there.
+fn draw_level_name(buffer: &mut Buffer, plot: Rect, scale: &Scale, level: &Level) {
+    let text = format!(" {} {:.2} ", level.name, level.price);
+    let width = text.chars().count() as u16;
+    if width > plot.width {
+        return;
+    }
+    let y = plot.y + scale.step(level.price) / 2;
+    let free = |x: &u16| (*x..x + width).all(|x| matches!(buffer[(x, y)].symbol(), " " | "─"));
+    if let Some(x) = [plot.right() - width, plot.left()].into_iter().find(free) {
+        buffer.set_string(x, y, text, theme::fg(level.color));
+    }
+}
+
+/// The newest prices as a line that moves left as time passes. Each column
+/// covers every price in its few seconds, joined to the one before.
+fn draw_live(buffer: &mut Buffer, whole: Rect, scale: &Scale, live: &Live) {
+    let left = whole.right() - live.columns;
+    for y in whole.top()..whole.bottom() {
+        buffer[(left - 1, y)]
+            .set_symbol("│")
+            .set_style(theme::fg(theme::PANEL_BAR));
+    }
+    let seconds = i64::from(live.columns) * LIVE_COLUMN_MS / 1_000;
+    let start = format!("-{seconds}s");
+    let y = whole.bottom() + 1;
+    buffer.set_string(left, y, start, theme::fg(theme::AMBER));
+    buffer.set_string(whole.right() - 3, y, "now", theme::fg(theme::AMBER));
+
+    let inside = |price: f64| price.clamp(scale.low, scale.high);
+    let mut previous: Option<f64> = None;
+    let mut newest = None;
+    for column in 0..live.columns {
+        let age = i64::from(live.columns - 1 - column);
+        let mut prices = live
+            .points
+            .iter()
+            .filter(|point| (live.now_ms - point.timestamp_ms).max(0) / LIVE_COLUMN_MS == age)
+            .map(|point| inside(point.price))
+            .peekable();
+        // Without a new price the last one still stands.
+        let Some(first) = prices.peek().copied().or(previous) else {
+            continue;
+        };
+        let from = previous.unwrap_or(first);
+        let (mut low, mut high, mut last) = (from, from, first);
+        for price in prices {
+            (low, high, last) = (low.min(price), high.max(price), price);
+        }
+        let color = if last > from {
+            theme::UP
+        } else if last < from {
+            theme::DOWN
+        } else {
+            theme::VALUE
+        };
+        let (top, bottom) = (scale.step(high), scale.step(low));
+        let x = left + column;
+        for row in top / 2..=bottom / 2 {
+            let symbol = match (top <= row * 2, bottom > row * 2) {
+                (true, true) => "█",
+                (true, false) => "▀",
+                (false, _) => "▄",
+            };
+            buffer[(x, whole.y + row)]
+                .set_symbol(symbol)
+                .set_style(theme::fg(color));
+        }
+        previous = Some(last);
+        newest = Some((x, last, color));
+    }
+    if let Some((x, price, color)) = newest {
+        buffer[(x, whole.y + scale.step(price) / 2)]
+            .set_symbol("●")
+            .set_style(theme::bold(color));
     }
 }
 
@@ -482,8 +660,14 @@ mod tests {
                     &candles,
                     CandleRange::Day,
                     (0.0, 10.0),
-                    Some(5.0),
-                    (&[], &[]),
+                    &Extras {
+                        levels: &[Level {
+                            name: "PREV CLOSE",
+                            price: 5.0,
+                            color: theme::AMBER,
+                        }],
+                        ..Extras::default()
+                    },
                 );
             })
             .unwrap();
@@ -525,8 +709,10 @@ mod tests {
                         &candles,
                         range,
                         (0.0, 10.0),
-                        None,
-                        (curves, &[]),
+                        &Extras {
+                            curves,
+                            ..Extras::default()
+                        },
                     );
                 })
                 .unwrap();
@@ -543,5 +729,72 @@ mod tests {
             }
         }
         assert!(dots > 0);
+    }
+
+    fn minutes(closes: impl Iterator<Item = f64>) -> Vec<Candle> {
+        closes
+            .enumerate()
+            .map(|(index, close)| candle(index as i64 * 60, close, close, close, close))
+            .collect()
+    }
+
+    #[test]
+    fn only_a_move_far_above_the_usual_is_major() {
+        let calm = |index: usize| 100.0 + (index % 3) as f64 * 0.05;
+        assert_eq!(major_move(&minutes((0..60).map(calm))), None);
+        let drop = |index: usize| calm(index) - index.saturating_sub(56) as f64 * 0.4;
+        let found = major_move(&minutes((0..60).map(drop))).unwrap();
+        assert!((-1.4..-1.0).contains(&found), "{found}");
+        // The same drop is usual for a stock that always moves like this.
+        let wild = |index: usize| if index % 10 < 5 { 100.0 } else { 98.8 };
+        assert_eq!(major_move(&minutes((0..60).map(wild))), None);
+        assert_eq!(major_move(&minutes((0..10).map(drop))), None);
+        assert_eq!(major_move(&[]), None);
+    }
+
+    #[test]
+    fn live_prices_share_the_scale_of_the_candles() {
+        let candles = [candle(0, 5.0, 6.0, 4.0, 5.0)];
+        let point = |seconds: i64, price| YahooLivePoint {
+            timestamp_ms: seconds * 1_000,
+            price,
+        };
+        let points = [point(10, 5.0), point(50, 5.0), point(98, 9.5)];
+        let mut terminal = Terminal::new(TestBackend::new(70, 22)).unwrap();
+        terminal
+            .draw(|frame| {
+                let extras = Extras {
+                    live: Some(Live {
+                        points: &points,
+                        now_ms: 100_000,
+                        columns: 12,
+                    }),
+                    price: Some((9.5, theme::UP)),
+                    ..Extras::default()
+                };
+                let area = frame.area();
+                draw(
+                    frame,
+                    area,
+                    &candles,
+                    CandleRange::Day,
+                    (0.0, 10.0),
+                    &extras,
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // The last column holds the jump from 5.00 up to 9.50.
+        assert_eq!(buffer[(69, 1)].symbol(), "●");
+        assert_eq!(buffer[(69, 5)].symbol(), "█");
+        assert_eq!(buffer[(69, 5)].fg, theme::UP);
+        // Quiet seconds before it are a flat line.
+        assert_eq!(buffer[(66, 10)].fg, theme::VALUE);
+        // The price is marked on the axis, on the same row.
+        assert_eq!(buffer[(3, 1)].bg, theme::UP);
+        let text = terminal.backend().to_string();
+        assert!(text.contains("-60s") && text.contains("now"), "{text}");
+        assert_eq!(live_columns(30, true), 0);
+        assert!(live_columns(120, true) > live_columns(120, false));
     }
 }

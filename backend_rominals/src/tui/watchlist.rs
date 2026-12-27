@@ -1,4 +1,4 @@
-//! The watchlist: a full tab, and a short panel on the Market tab.
+//! The watchlist: a full tab, and a short panel on the overview.
 
 use super::datasets::wrap;
 use super::state::App;
@@ -78,7 +78,7 @@ fn row(app: &App, ticker: &str, width: usize, full: bool) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The biggest movers first, for the Market tab.
+/// The biggest movers first, for the overview.
 pub(super) fn render_short(frame: &mut Frame, app: &App, area: Rect) {
     let body = panel(
         frame,

@@ -121,6 +121,115 @@ fn detail_lines(rating: &Rating, all: &[Rating], width: usize) -> Vec<Line<'stat
     lines
 }
 
+/// The stock on screen first, then the newest buys, flagged ones on top.
+pub(super) fn render_short(frame: &mut Frame, app: &App, area: Rect) {
+    let now = Utc::now().timestamp();
+    let body = panel(
+        frame,
+        area,
+        "WALL STREET  BUY RATINGS",
+        Line::from(dim("► FLAGGED   CTRL+B MORE ")),
+    );
+    let width = usize::from(body.width);
+    let mut lines = vec![stock_line(app)];
+    if let Some(Err(problem)) = &app.analysts_status {
+        let problem: String = problem.chars().take(width).collect();
+        lines.push(Line::styled(problem, theme::fg(DOWN)));
+    }
+    // Narrow panels lose the end of the firm and rating first.
+    let room = width.saturating_sub(2 + 7 + 7 + 18 + 2);
+    let firm = (room * 2 / 5).min(18);
+    let what = room.saturating_sub(firm);
+    lines.push(Line::from(label(format!(
+        "  {}{}{}{}{:>9}{:>7}",
+        cell("DATE", 6),
+        cell("TICKER", 6),
+        cell("FIRM", firm),
+        cell("RATING", what),
+        "TARGET",
+        "UPSIDE"
+    ))));
+    let day = |at| {
+        Local
+            .timestamp_opt(at, 0)
+            .single()
+            .map_or_else(String::new, |time| time.format("%d %b").to_string())
+    };
+    let buys = app
+        .analysts
+        .iter()
+        .filter(|rating| rating.side() == Some(Side::Buy));
+    let before = lines.len();
+    lines.extend(
+        buys.take(usize::from(body.height).saturating_sub(before))
+            .map(|rating| {
+                let mark = if on_top(rating, now) { "► " } else { "  " };
+                let mut line = Line::from(vec![
+                    Span::styled(mark, theme::bold(UP)),
+                    dim(cell(&day(rating.at), 6)),
+                    Span::styled(cell(&rating.symbol, 6), theme::bold(YELLOW)),
+                    value(cell(rating.firm.as_deref().unwrap_or("-"), firm)),
+                    Span::styled(cell(&rating.what(), what), theme::fg(UP)),
+                ]);
+                line.spans.extend(prices(rating));
+                line
+            }),
+    );
+    if lines.len() == before {
+        lines.push(Line::from(dim(
+            "No buys yet. New ratings are fetched once an hour.",
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), body);
+}
+
+/// What analysts say about the stock on screen.
+fn stock_line(app: &App) -> Line<'static> {
+    let Some(ticker) = &app.active_ticker else {
+        return Line::from(dim("Load a ticker to see its price target."));
+    };
+    let mut line = Line::from(vec![
+        Span::styled(format!(" {ticker} "), theme::block(AMBER)),
+        Span::raw(" "),
+    ]);
+    let Some(forecast) = &app.forecast else {
+        let text = if app.analysis_loading {
+            "Loading the price target..."
+        } else {
+            "No price target."
+        };
+        line.spans.push(dim(text));
+        return line;
+    };
+    let now = app
+        .quote
+        .as_ref()
+        .and_then(|meta| meta.regular_market_price)
+        .filter(|now| *now > 0.0);
+    match &forecast.target {
+        Ok(target) => {
+            line.spans.push(label("TARGET "));
+            line.spans.push(value(format!("{:.2}", target.average)));
+            if let Some(now) = now {
+                let change = (target.average / now - 1.0) * 100.0;
+                let text = format!(" {change:+.0}%");
+                line.spans.push(Span::styled(text, theme::signed(change)));
+            }
+            let range = format!("  {:.2}-{:.2}", target.low, target.high);
+            line.spans.push(dim(range));
+        }
+        Err(_) => line.spans.push(dim("No price target")),
+    }
+    if let Some(ratings) = forecast.ratings {
+        line.spans.extend([
+            Span::styled(format!("   {} buy", ratings.buy), theme::fg(UP)),
+            value(format!("  {} hold  ", ratings.hold)),
+            Span::styled(format!("{} sell", ratings.sell), theme::fg(DOWN)),
+        ]);
+    }
+    line
+}
+
 pub(super) fn render_tab(frame: &mut Frame, app: &App, area: Rect) {
     let now = Utc::now().timestamp();
     let flagged = app
