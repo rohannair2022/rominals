@@ -9,10 +9,7 @@
 #[cfg(test)]
 mod measure;
 
-use std::f64::consts::{E, PI};
-
-/// Euler-Mascheroni.
-const EULER: f64 = 0.577_215_664_901_532_9;
+use std::f64::consts::{E, EULER_GAMMA, PI};
 
 /// Chance that a standard normal value is at most `x`.
 pub(crate) fn normal_cdf(x: f64) -> f64 {
@@ -281,8 +278,8 @@ pub(crate) fn lucky_sharpe(trial_variance: f64, trials: usize) -> f64 {
     }
     let count = trials as f64;
     trial_variance.sqrt()
-        * ((1.0 - EULER) * normal_inverse(1.0 - 1.0 / count)
-            + EULER * normal_inverse(1.0 - 1.0 / (count * E)))
+        * ((1.0 - EULER_GAMMA) * normal_inverse(1.0 - 1.0 / count)
+            + EULER_GAMMA * normal_inverse(1.0 - 1.0 / (count * E)))
 }
 
 /// The probabilistic Sharpe ratio against the luckiest of `trials` tries.
@@ -295,9 +292,153 @@ pub(crate) fn deflated_sharpe(
     probabilistic_sharpe(found, lucky_sharpe(trial_variance, trials), periods)
 }
 
+/// How far to trust a signal. The rule was written down before measuring:
+/// supported needs t of 3 in the promised direction, in both halves of the
+/// sample and after costs; weak needs t of 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Grade {
+    Supported,
+    Weak,
+    NoEdge,
+    Untested,
+}
+
+impl Grade {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Supported => "SUPPORTED",
+            Self::Weak => "WEAK",
+            Self::NoEdge => "NO EDGE",
+            Self::Untested => "UNTESTED",
+        }
+    }
+}
+
+/// What a measurement found, for the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Evidence {
+    pub(crate) grade: Grade,
+    /// Stock-days, trades or windows. They overlap and move together, which
+    /// `error` allows for.
+    pub(crate) sample: usize,
+    pub(crate) effect: f64,
+    pub(crate) error: f64,
+    /// What `effect` and `error` are counted in.
+    pub(crate) unit: &'static str,
+    /// Trading days ahead.
+    pub(crate) horizon: usize,
+    pub(crate) note: &'static str,
+}
+
+/// Something on screen that has been measured, or should be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signal {
+    BiasStrong,
+    BiasWeak,
+    /// The chart verdict on daily candles.
+    VerdictGood,
+    VerdictBad,
+    /// The entry badge on daily candles, on any day it is on screen.
+    Entry,
+    Oversold,
+    Overbought,
+    /// The prior week's low reclaimed, traded with its stop and target.
+    WeekLow,
+    /// The five-day price range.
+    Range,
+    /// The verdict or the entry badge on candles shorter than a day.
+    Intraday,
+}
+
+/// Signals, sides and horizons looked at to get these figures. With this many
+/// tries the best of them reaches t of about 2.5 by luck alone.
+pub(crate) const TRIALS: usize = 95;
+
+/// The measured figures. All but `Intraday` are copied from the output of
+/// `EVAL_DATA=<folder> cargo test --release eval_ -- --ignored --nocapture`
+/// on Yahoo's daily prices for March 2015 to December 2026. Effects are the
+/// mean return after the signal less that of any day, before costs of 0.1%.
+pub(crate) fn evidence_for(signal: Signal) -> Evidence {
+    const STOCKS: &str = "63 large US stocks that still trade today, so failed companies are \
+missing; 95 trials";
+    let gap = |sample, effect, error| Evidence {
+        grade: Grade::NoEdge,
+        sample,
+        effect,
+        error,
+        unit: "% over any 5 days",
+        horizon: 5,
+        note: STOCKS,
+    };
+    match signal {
+        Signal::BiasStrong => gap(68_381, -0.018, 0.058),
+        Signal::BiasWeak => gap(54_184, 0.063, 0.083),
+        Signal::VerdictGood => gap(53_314, -0.026, 0.067),
+        Signal::VerdictBad => gap(47_670, 0.018, 0.068),
+        Signal::Entry => gap(10_945, -0.166, 0.093),
+        Signal::Oversold => gap(7_140, -0.028, 0.506),
+        Signal::Overbought => gap(12_575, -0.021, 0.128),
+        Signal::WeekLow => Evidence {
+            unit: "R over random entries",
+            note: "43% won; 63 large US stocks that still trade today, so failed companies are \
+missing; 95 trials",
+            ..gap(958, 0.045, 0.055)
+        },
+        Signal::Range => Evidence {
+            grade: Grade::Supported,
+            sample: 30_487,
+            effect: 89.11,
+            error: 0.62,
+            unit: "% of prices ended inside, 90% promised",
+            horizon: 5,
+            note: "from 84% to 93% for single stocks with full history; in the crash of February \
+2020, 53 of 58 fell out below; only stocks that still trade today",
+        },
+        Signal::Intraday => Evidence {
+            grade: Grade::Untested,
+            sample: 0,
+            effect: 0.0,
+            error: 0.0,
+            unit: "",
+            horizon: 0,
+            note: "measured on daily candles only",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grades_follow_from_their_figures() {
+        use Signal::*;
+        for signal in [
+            BiasStrong,
+            BiasWeak,
+            VerdictGood,
+            VerdictBad,
+            Entry,
+            Oversold,
+            Overbought,
+            WeekLow,
+        ] {
+            let found = evidence_for(signal);
+            // Bearish signs promise a fall.
+            let promised = match signal {
+                BiasWeak | VerdictBad | Overbought => -1.0,
+                _ => 1.0,
+            };
+            assert_eq!(found.grade, Grade::NoEdge);
+            assert!(promised * found.effect / found.error < 2.0, "{signal:?}");
+            assert!(found.sample > 0 && found.note.contains("still trade today"));
+            assert!(found.note.contains(&format!("{TRIALS} trials")));
+        }
+        let range = evidence_for(Range);
+        assert_eq!(range.grade.label(), "SUPPORTED");
+        assert!((range.effect - 90.0).abs() < 2.0 * range.error);
+        assert_eq!(evidence_for(Intraday).grade.label(), "UNTESTED");
+    }
 
     /// SplitMix64, so every run sees the same cases.
     pub(super) struct Draws(pub(super) u64);
@@ -611,7 +752,7 @@ mod tests {
 
         // Ten tries: PhiInv(0.9) = 1.2815516 and PhiInv(1 - 1/(10e)) = 1.7892.
         let lucky = lucky_sharpe(0.04, 10);
-        assert!((lucky - 0.2 * (0.422_784 * 1.281_552 + 0.577_216 * 1.789_2)).abs() < 1e-4);
+        assert!((lucky - 0.2 * (0.422_784 * 1.281_552 + (1.0 - 0.422_784) * 1.789_2)).abs() < 1e-4);
         assert_eq!(lucky_sharpe(0.04, 1), 0.0);
 
         let mut draws = Draws(6);

@@ -33,8 +33,9 @@ const SUMMARY_TOKENS: u32 = 400;
 
 const SYSTEM_PROMPT: &str = "You write short technical analysis summaries. Use only the facts \
 provided. Never calculate, add or change a number. If something is missing, write 'not \
-available'. Under 150 words. Cover: bias with the 3 strongest reasons, key support and \
-resistance, the price that proves the idea wrong, and the best counterargument.";
+available'. Describe the chart as it is; never predict where the price will go. Under 150 \
+words. Cover: what the chart looks like with the 3 strongest reasons, key support and \
+resistance, the price that would change that picture, and the best counterargument.";
 
 /// A price area that turned the price at least twice.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,12 +61,25 @@ impl Direction {
         }
     }
 
+    /// Words for the bias. They describe the chart: on 63 stocks the bias did
+    /// not tell the next 5 days from any others (`evalstats::evidence_for`).
     pub(crate) fn bias(self) -> &'static str {
         match self {
-            Self::Up => "BULLISH",
-            Self::Down => "BEARISH",
-            Self::Mixed => "NEUTRAL",
+            Self::Up => "CHART STRONG",
+            Self::Down => "CHART WEAK",
+            Self::Mixed => "CHART MIXED",
         }
+    }
+}
+
+/// What the RSI says about the days behind it. This is the one reading of it
+/// everywhere: neither end leans up or down, because on 63 stocks the 5 days
+/// after either were like any other 5 (`evalstats::evidence_for`).
+pub(crate) fn rsi_meaning(rsi: f64) -> &'static str {
+    match rsi {
+        rsi if rsi >= 70.0 => "overbought: it has risen very fast",
+        rsi if rsi <= 30.0 => "oversold: it has fallen very fast",
+        _ => "neither overbought nor oversold",
     }
 }
 
@@ -342,7 +356,7 @@ fn finished_week(bars: &[DailyBar], today: NaiveDate) -> Option<(f64, f64)> {
 
 /// The setup completed by the last of `bars`, or why it is no good. `None`
 /// when that day did not complete one. It sees nothing after that day.
-fn setup_on_last(bars: &[DailyBar]) -> Option<Result<Setup, String>> {
+pub(crate) fn setup_on_last(bars: &[DailyBar]) -> Option<Result<Setup, String>> {
     let (before, this) = last_weeks(bars)?;
     let (level, week_high) = low_and_high(before);
     let mut swept: Option<f64> = None;
@@ -606,11 +620,6 @@ impl Facts {
             let side = if up { "above" } else { "below" };
             add(up, 1, format!("MACD is {side} its signal line"));
         }
-        match self.rsi {
-            Some(rsi) if rsi >= 70.0 => add(false, 1, format!("RSI of {rsi:.1} is overbought")),
-            Some(rsi) if rsi <= 30.0 => add(true, 1, format!("RSI of {rsi:.1} is oversold")),
-            _ => {}
-        }
         if let Some(volume) = self.volume.filter(|volume| *volume >= 1.5) {
             let day = if rose { "rise" } else { "fall" };
             add(
@@ -643,7 +652,8 @@ impl Facts {
         signals
     }
 
-    /// Weighs the signals into a bias, its reasons and the case against it.
+    /// Weighs the signals into a bias, its reasons and the case against it. The
+    /// weights are a judgement about what a chart looks like, not fitted.
     fn judge(&mut self, earnings_soon: Option<String>, rose: bool) {
         let mut signals = self.signals(rose);
         signals.sort_by_key(|signal| -signal.weight);
@@ -682,14 +692,14 @@ impl Facts {
             .take(3)
             .map(|signal| match (self.bias, signal.up) {
                 // These point both ways, so each says which.
-                (Direction::Mixed, true) => format!("bullish: {}", signal.text),
-                (Direction::Mixed, false) => format!("bearish: {}", signal.text),
+                (Direction::Mixed, true) => format!("strong: {}", signal.text),
+                (Direction::Mixed, false) => format!("weak: {}", signal.text),
                 _ => signal.text.clone(),
             })
             .collect();
         if self.setup.is_ok() {
-            // From `setup_backtest`.
-            const USUAL: &str = "about half of these setups lost money in a five-year test";
+            // From `eval_week_low`: 43% of 958 trades won after costs.
+            const USUAL: &str = "more than half of these setups lost money in an eleven-year test";
             self.risk = earnings_soon
                 .or_else(|| strongest(false))
                 .or_else(|| Some(USUAL.to_string()));
@@ -726,7 +736,10 @@ impl Facts {
             format!("Ticker: {}", self.ticker),
             format!("Last finished day: {}", self.last_bar),
             format!("Close: {:.2}", self.close),
-            format!("Bias: {}", self.bias.bias().to_lowercase()),
+            format!(
+                "Picture: {}. This describes past prices and is not a forecast",
+                self.bias.bias().to_lowercase()
+            ),
         ];
         for (index, reason) in self.reasons.iter().enumerate() {
             lines.push(format!("Reason {}: {reason}", index + 1));
@@ -734,11 +747,11 @@ impl Facts {
         lines.push(format!("Best counterargument: {}", self.counter));
         lines.push(match self.wrong {
             Some(wrong) if self.setup.is_ok() => {
-                format!("Price that proves the bullish (long) setup wrong: {wrong:.2}")
+                format!("Price that proves the long setup wrong: {wrong:.2}")
             }
-            Some(wrong) => format!("Price that proves the idea wrong: {wrong:.2}"),
+            Some(wrong) => format!("Price that would change the picture: {wrong:.2}"),
             None => {
-                format!("Price that proves the idea wrong: {MISSING}, as there is no clear bias")
+                format!("Price that would change the picture: {MISSING}, as it is mixed")
             }
         });
         lines.push(format!("Trend: {}", self.trend.trend().to_lowercase()));
@@ -761,8 +774,10 @@ impl Facts {
         ));
         lines.push(format!(
             "RSI (14): {}",
-            self.rsi
-                .map_or_else(|| MISSING.to_string(), |rsi| format!("{rsi:.1}"))
+            self.rsi.map_or_else(
+                || MISSING.to_string(),
+                |rsi| format!("{rsi:.1}, {}", rsi_meaning(rsi))
+            )
         ));
         lines.push(match self.macd {
             Some(macd) => format!("MACD: {:.2}, signal line {:.2}", macd.line, macd.signal),
@@ -785,7 +800,7 @@ impl Facts {
         match &self.setup {
             Ok(setup) => {
                 lines.push(format!(
-                    "Bullish (long) setup from {}: entry {:.2}, stop {:.2}, target {:.2}, reward:risk {:.2}",
+                    "Long setup from {}: entry {:.2}, stop {:.2}, target {:.2}, reward:risk {:.2}",
                     setup.date, setup.entry, setup.stop, setup.target, setup.reward
                 ));
                 lines.push(format!(
@@ -1101,6 +1116,26 @@ pub(crate) mod tests {
             setup.setup.as_ref().ok().map(|setup| setup.stop)
         );
         assert!(setup.risk.is_some());
+    }
+
+    #[test]
+    fn an_extreme_rsi_is_described_but_does_not_move_the_bias() {
+        assert!(rsi_meaning(70.0).starts_with("overbought"));
+        assert!(rsi_meaning(30.0).starts_with("oversold"));
+        assert!(rsi_meaning(50.0).starts_with("neither"));
+        let with = |rsi| {
+            let mut facts = sample();
+            facts.rsi = rsi;
+            facts.judge(None, true);
+            (facts.bias, facts.reasons, facts.counter)
+        };
+        assert_eq!(with(Some(95.0)), with(None));
+        assert_eq!(with(Some(5.0)), with(None));
+        let mut facts = sample();
+        facts.rsi = Some(82.0);
+        let text = facts.context();
+        assert!(text.contains("RSI (14): 82.0, overbought"));
+        assert!(!text.to_lowercase().contains("bullish"));
     }
 
     #[test]
