@@ -1,27 +1,30 @@
+use super::analysts_tab;
 use super::candles;
 use super::datasets::{dataset_lines, prose_lines, short_title, wrap};
 use super::indicators::{self, Curve, Overlay, Verdict};
-use super::state::{App, MARKET_MOVERS_TITLE, MainTab, SummaryStatus, YahooLivePoint};
+use super::radar;
+use super::state::{App, MARKET_MOVERS_TITLE, MainTab, SummaryStatus};
 use super::technical;
 use super::theme::{self, AMBER, DIM, DOWN, UP, VALUE, YELLOW};
 use super::watchlist;
 use crate::api::fmp::DAILY_CALLS;
 use crate::api::google_news;
 use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE};
+use crate::api::ninjas;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
 use crate::forecast::Forecast;
 use crate::quant::{Outlook, RANGE_DAYS};
-use chrono::{Local, TimeZone};
+use chrono::{Local, TimeZone, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
-use ratatui::symbols;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Axis, Block, Chart, Dataset, GraphType, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 
-const DATASET_MENU_COLUMNS: usize = 3;
-/// Consolas, the usual Windows console font, has no Braille characters.
-const CHART_MARKER: symbols::Marker = symbols::Marker::HalfBlock;
+/// Columns of the data menu, for a panel this wide.
+fn menu_columns(width: u16) -> usize {
+    if width >= 78 { 4 } else { 3 }
+}
 
 fn money(v: Option<f64>) -> String {
     match v {
@@ -296,22 +299,6 @@ fn render_quote_strip(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn live_price_points(points: &[YahooLivePoint]) -> Vec<(f64, f64)> {
-    let Some(latest_ts) = points.last().map(|point| point.timestamp_ms as f64) else {
-        return Vec::new();
-    };
-
-    points
-        .iter()
-        .map(|point| {
-            (
-                ((point.timestamp_ms as f64 - latest_ts) / 1_000.0).max(-10.0),
-                point.price,
-            )
-        })
-        .collect()
-}
-
 pub(super) fn padded_bounds(values: &[f64]) -> Option<(f64, f64)> {
     if values.is_empty() {
         return None;
@@ -349,60 +336,68 @@ fn range_menu(app: &App) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The GOOD, MIXED or BAD verdict, its reasons and the candles it is about.
 /// Uses the same candles as entry setups where there are any, so that the two
 /// agree and a change of candle size on the chart can't blank it.
-fn verdict_line(app: &App, shown: &[Candle]) -> Line<'static> {
+pub(super) fn verdict(app: &App) -> Option<(Span<'static>, String, &'static str)> {
     let finished = candles::finished(&app.yahoo_candles, app.yahoo_range);
     let size = match app.yahoo_range {
-        CandleRange::Day => "  (2 min candles)",
-        CandleRange::Year => "  (daily candles)",
-        _ => "",
+        CandleRange::Day => "2 min candles",
+        CandleRange::Year => "daily candles",
+        _ => "this chart",
     };
-    let candles = finished.as_deref().unwrap_or(shown);
-    let Some((verdict, reasons)) = indicators::verdict(candles) else {
-        return Line::from(dim("TA  Not enough candles yet"));
-    };
+    let candles = finished.as_deref().unwrap_or(&app.yahoo_candles);
+    let (verdict, reasons) = indicators::verdict(candles)?;
     let (text, color) = match verdict {
         Verdict::Good => (" GOOD ", UP),
         Verdict::Bad => (" BAD ", DOWN),
         Verdict::Mixed => (" MIXED ", YELLOW),
     };
-    Line::from(vec![
-        label("TA "),
-        Span::styled(text, theme::block(color)),
-        value(format!(" {reasons}")),
-        dim(size),
-    ])
+    Some((Span::styled(text, theme::block(color)), reasons, size))
 }
 
-/// The newest indicator values, as many as fit in `width`. They only describe
-/// the candles on screen, so they change with the candle size.
-fn indicator_line(curves: &[Curve], candles: &[Candle], width: u16) -> Line<'static> {
-    let mut groups: Vec<Vec<Span<'static>>> = curves
+fn verdict_line(app: &App) -> Line<'static> {
+    match verdict(app) {
+        Some((verdict, reasons, size)) => Line::from(vec![
+            label("TA "),
+            verdict,
+            value(format!(" {reasons}")),
+            dim(format!("  ({size})")),
+        ]),
+        None => Line::from(dim("TA  Not enough candles yet")),
+    }
+}
+
+/// Spans that stay together on one line.
+type Group = Vec<Span<'static>>;
+
+/// The newest value of each line on the chart, in its colour.
+fn curve_groups(curves: &[Curve]) -> Vec<Group> {
+    curves
         .iter()
         .map(|curve| {
+            let latest = curve.latest();
             vec![
                 Span::styled(format!("{} ", curve.name), theme::fg(curve.color)),
-                value(
-                    curve
-                        .latest()
-                        .map_or("-".to_string(), |v| format!("{v:.2}")),
-                ),
+                value(latest.map_or("-".to_string(), |v| format!("{v:.2}"))),
             ]
         })
-        .collect();
+        .collect()
+}
 
+/// RSI and MACD of the candles on screen, so they change with their size.
+pub(super) fn momentum_groups(candles: &[Candle]) -> Vec<Group> {
     let (text, note, color) = match indicators::latest_rsi(candles) {
         Some(rsi) if rsi >= 70.0 => (format!("{rsi:.0}"), " overbought", DOWN),
         Some(rsi) if rsi <= 30.0 => (format!("{rsi:.0}"), " oversold", UP),
         Some(rsi) => (format!("{rsi:.0}"), " neutral", DIM),
         None => ("-".to_string(), "", DIM),
     };
-    groups.push(vec![
+    let rsi = vec![
         label("RSI "),
         value(text),
         Span::styled(note, theme::fg(color)),
-    ]);
+    ];
 
     let mut macd = vec![label("MACD ")];
     match indicators::latest_macd(candles) {
@@ -419,27 +414,30 @@ fn indicator_line(curves: &[Curve], candles: &[Candle], width: u16) -> Line<'sta
         }
         None => macd.push(value("-")),
     }
-    groups.push(macd);
-
-    fit(groups, width)
+    vec![rsi, macd]
 }
 
-/// As many of the groups as fit in `width`.
-fn fit(groups: Vec<Vec<Span<'static>>>, width: u16) -> Line<'static> {
-    let mut line = Line::default();
+/// Puts groups on as many lines as they need, or on at most `max`.
+pub(super) fn flow(groups: Vec<Group>, width: usize, max: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::default()];
     for group in groups {
         let group_width: usize = group.iter().map(Span::width).sum();
-        if line.width() + group_width > usize::from(width) {
-            break;
+        let last = lines.len() - 1;
+        if lines[last].width() + group_width > width && lines[last].width() > 0 {
+            if lines.len() == max {
+                break;
+            }
+            lines.push(Line::default());
         }
-        line.spans.extend(group);
-        line.spans.push(Span::raw("  "));
+        let last = lines.len() - 1;
+        lines[last].spans.extend(group);
+        lines[last].spans.push(Span::raw("  "));
     }
-    line
+    lines
 }
 
 /// Statistics from daily prices, whatever candles are on screen.
-fn outlook_line(outlook: &Outlook, width: u16) -> Line<'static> {
+pub(super) fn outlook_groups(outlook: &Outlook) -> Vec<Group> {
     let mut groups = vec![vec![
         label("DAILY "),
         value(format!("±{:.1}%", outlook.usual_move)),
@@ -475,7 +473,27 @@ fn outlook_line(outlook: &Outlook, width: u16) -> Line<'static> {
             dim(format!(" (any day {:.0}%{note})", odds.usual * 100.0)),
         ]);
     }
-    fit(groups, width)
+    groups
+}
+
+/// What the price is doing right now: a big move, or the last minutes.
+fn live_group(app: &App, big_move: Option<f64>) -> Option<Group> {
+    if let Some(change) = big_move {
+        let color = if change < 0.0 { DOWN } else { UP };
+        let text = format!(" BIG MOVE {change:+.1}% IN 5 MIN ");
+        return Some(vec![Span::styled(text, theme::block(color))]);
+    }
+    let latest = app.yahoo_live_prices.last()?;
+    let from = app
+        .yahoo_live_prices
+        .iter()
+        .find(|point| latest.timestamp_ms - point.timestamp_ms <= 60_000)?;
+    let change = latest.price - from.price;
+    Some(vec![
+        label("LIVE "),
+        Span::styled(format!("{change:+.2}"), theme::signed(change)),
+        dim(" in the last minute"),
+    ])
 }
 
 /// One line for each numbered mark on the chart: what moved and why.
@@ -509,10 +527,21 @@ fn note_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn render_price_chart(frame: &mut Frame, app: &App, area: Rect) {
+/// Draws the chart. `readout` adds the indicator values above it, for when
+/// the technical panel isn't beside it.
+fn render_price_chart(frame: &mut Frame, app: &App, area: Rect, readout: bool) {
     let range = app.yahoo_range;
+    let now = Utc::now();
+    let live = app.is_live(now.timestamp());
+    let big_move = candles::major_move(&app.yahoo_candles).filter(|_| live);
+    let inner = area.width.saturating_sub(2);
+    let live_columns = if live {
+        candles::live_columns(inner, big_move.is_some())
+    } else {
+        0
+    };
     let menu = range_menu(app);
-    let fitting = candles::capacity(&app.yahoo_candles, area.width.saturating_sub(2));
+    let fitting = candles::capacity(&app.yahoo_candles, inner.saturating_sub(live_columns));
     let (grouped, size) = candles::group(&app.yahoo_candles, range, fitting);
     let mut title = format!(
         "{} PRICE  {}",
@@ -525,17 +554,28 @@ fn render_price_chart(frame: &mut Frame, app: &App, area: Rect) {
     }
     let mut body = panel(frame, area, &title, menu);
     let curves = indicators::curves(&grouped, app.overlay);
-    if app.overlay != Overlay::Off && !grouped.is_empty() && body.height >= 9 {
-        let mut lines = vec![
-            indicator_line(&curves, &grouped, body.width),
-            verdict_line(app, &grouped),
-        ];
-        if let Some(outlook) = &app.outlook {
-            lines.push(outlook_line(outlook, body.width));
+    let lines_on = app.overlay != Overlay::Off;
+    if !grouped.is_empty() && body.height >= 9 {
+        let width = usize::from(body.width);
+        let mut groups: Vec<Group> = Vec::new();
+        if live {
+            groups.extend(live_group(app, big_move));
+        }
+        groups.extend(curve_groups(&curves));
+        let mut lines = Vec::new();
+        if readout && lines_on {
+            groups.extend(momentum_groups(&grouped));
+            lines.extend(flow(groups, width, 1));
+            lines.push(verdict_line(app));
+            if let Some(outlook) = &app.outlook {
+                lines.extend(flow(outlook_groups(outlook), width, 1));
+            }
+        } else if !groups.is_empty() {
+            lines.extend(flow(groups, width, 1));
         }
         let height = lines.len() as u16;
-        let [readout, chart] = rows(body, [Constraint::Length(height), Constraint::Min(0)]);
-        frame.render_widget(Paragraph::new(lines), readout);
+        let [top, chart] = rows(body, [Constraint::Length(height), Constraint::Min(0)]);
+        frame.render_widget(Paragraph::new(lines), top);
         body = chart;
     }
     let notes = note_lines(app, body.width.into());
@@ -560,7 +600,12 @@ fn render_price_chart(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    // The curves count too, or wide bands would leave the chart.
+    // The curves and live prices count too, or they would leave the chart.
+    let live_prices = app
+        .yahoo_live_prices
+        .iter()
+        .filter(|_| live_columns > 0)
+        .map(|point| point.price);
     let extremes: Vec<f64> = grouped
         .iter()
         .flat_map(|candle| [candle.low, candle.high])
@@ -569,69 +614,53 @@ fn render_price_chart(frame: &mut Frame, app: &App, area: Rect) {
                 .iter()
                 .flat_map(|c| c.values.iter().copied().flatten()),
         )
+        .chain(live_prices)
         .collect();
     let Some(bounds) = padded_bounds(&extremes) else {
         frame.render_widget(Paragraph::new(dim("No price history loaded.")), body);
         return;
     };
-    let previous_close = app
-        .quote
-        .as_ref()
-        .and_then(|meta| meta.chart_previous_close);
-    candles::draw(
-        frame,
-        body,
-        &grouped,
-        range,
-        bounds,
-        previous_close,
-        (&curves, &marks),
-    );
-}
-
-fn render_live_chart(frame: &mut Frame, app: &App, area: Rect) {
-    let points = live_price_points(&app.yahoo_live_prices);
-    let latest = points.last().map_or_else(Line::default, |(_, price)| {
-        Line::from(vec![value(format!("{price:.2} "))])
-    });
-    let body = panel(frame, area, "LIVE  LAST 10 SECONDS", latest);
-    if points.len() < 2 {
-        frame.render_widget(Paragraph::new(dim("Waiting for live prices...")), body);
-        return;
+    let quote = app.quote.as_ref();
+    let mut levels = Vec::new();
+    if let Some(price) = quote.and_then(|meta| meta.chart_previous_close) {
+        let name = if range == CandleRange::Day {
+            "PREV CLOSE"
+        } else {
+            "START"
+        };
+        levels.push(candles::Level {
+            name,
+            price,
+            color: AMBER,
+        });
     }
-
-    let prices: Vec<f64> = points.iter().map(|(_, price)| *price).collect();
-    let (low, high) = padded_bounds(&prices).unwrap_or((0.0, 1.0));
-    let color = if prices[prices.len() - 1] >= prices[0] {
-        UP
-    } else {
-        DOWN
+    if lines_on {
+        levels.extend(technical::chart_levels(app));
+    }
+    let price = quote.and_then(|meta| {
+        let price = meta.regular_market_price?;
+        let up = meta.chart_previous_close.is_none_or(|close| price >= close);
+        Some((price, if up { UP } else { DOWN }))
+    });
+    let live = (live_columns > 0).then(|| candles::Live {
+        points: &app.yahoo_live_prices,
+        now_ms: now.timestamp_millis(),
+        columns: live_columns,
+    });
+    let extras = candles::Extras {
+        curves: &curves,
+        marks: &marks,
+        levels: &levels,
+        live,
+        price,
     };
-    let chart = Chart::new(vec![
-        Dataset::default()
-            .marker(CHART_MARKER)
-            .graph_type(GraphType::Line)
-            .style(theme::fg(color))
-            .data(&points),
-    ])
-    .x_axis(
-        Axis::default()
-            .style(theme::fg(DIM))
-            .bounds([-10.0, 0.0])
-            .labels([label("-10s"), label("-5s"), label("now")]),
-    )
-    .y_axis(
-        Axis::default()
-            .style(theme::fg(DIM))
-            .bounds([low, high])
-            .labels([value(format!("{low:.2}")), value(format!("{high:.2}"))]),
-    );
-    frame.render_widget(chart, body);
+    candles::draw(frame, body, &grouped, range, bounds, &extras);
 }
 
 fn render_dataset_menu(frame: &mut Frame, app: &App, area: Rect) {
-    let column_width = usize::from(area.width) / DATASET_MENU_COLUMNS;
-    let menu_rows = app.finnhub_datasets.len().div_ceil(DATASET_MENU_COLUMNS);
+    let columns = menu_columns(area.width);
+    let column_width = usize::from(area.width) / columns;
+    let menu_rows = app.finnhub_datasets.len().div_ceil(columns);
     let lines: Vec<Line> = (0..menu_rows)
         .map(|row| {
             let mut spans = Vec::new();
@@ -660,10 +689,11 @@ fn render_dataset_menu(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_datasets(frame: &mut Frame, app: &App, area: Rect) {
-    let menu_rows = app.finnhub_datasets.len().div_ceil(DATASET_MENU_COLUMNS) as u16;
+    let columns = menu_columns(area.width.saturating_sub(2));
+    let menu_rows = app.finnhub_datasets.len().div_ceil(columns) as u16;
     let [menu_area, body_area] = rows(
         area,
-        [Constraint::Length(menu_rows + 2), Constraint::Min(3)],
+        [Constraint::Length(menu_rows + 1), Constraint::Min(3)],
     );
     let menu = panel(
         frame,
@@ -708,6 +738,9 @@ fn render_datasets(frame: &mut Frame, app: &App, area: Rect) {
     let (scroll, hint) = scroll_position(app, dataset.scroll, lines.len(), height);
     let title = dataset.title.to_uppercase();
     let mut right = Line::from(dim(hint));
+    if ninjas::STOCK_TITLES.contains(&dataset.title.as_str()) {
+        right.spans.push(dim("API NINJAS "));
+    }
     let live = match dataset.title.as_str() {
         MARKET_MOVERS_TITLE => &app.movers_live,
         MARKET_NEWS_TITLE if app.feeds_live.is_some() => &app.feeds_live,
@@ -723,30 +756,86 @@ fn render_datasets(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
 }
 
-fn render_market_view(frame: &mut Frame, app: &App, area: Rect) {
-    let [charts, data] =
-        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
-            .spacing(1)
-            .areas(area);
-    let live_height = if charts.height >= 22 { 8 } else { 0 };
-    let [price, live] = rows(
-        charts,
-        [Constraint::Min(6), Constraint::Length(live_height)],
-    );
-    render_price_chart(frame, app, price);
-    if live_height > 0 {
-        // The watchlist shares the row when both fit.
-        if app.watchlist.is_empty() || live.width < 70 {
-            render_live_chart(frame, app, live);
-        } else {
-            let [live, watched] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)])
-                .spacing(1)
-                .areas(live);
-            render_live_chart(frame, app, live);
-            watchlist::render_short(frame, app, watched);
-        }
+/// Everything about the stock on the left, news and data on the right. Panels
+/// that don't fit are left out; each has a tab of its own.
+fn render_overview(frame: &mut Frame, app: &App, area: Rect) {
+    const SIDE_BY_SIDE: u16 = 90;
+    const TWO_BELOW: u16 = 120;
+    const TALL: u16 = 32;
+    let split = |area, constraints: [Constraint; 2]| -> [Rect; 2] {
+        Layout::horizontal(constraints).spacing(1).areas(area)
+    };
+    // The data menu needs the room in a narrower window.
+    let share = if area.width >= 190 { 64 } else { 57 };
+    let [stock, news] = split(area, [Constraint::Percentage(share), Constraint::Fill(1)]);
+    let tall = area.height >= TALL;
+    let below = if tall { area.height * 36 / 100 } else { 0 };
+    let [top, bottom] = rows(stock, [Constraint::Min(6), Constraint::Length(below)]);
+
+    if top.width >= SIDE_BY_SIDE {
+        let side = (top.width * 8 / 25).clamp(38, 48);
+        let [chart, analysis] = split(top, [Constraint::Fill(1), Constraint::Length(side)]);
+        render_price_chart(frame, app, chart, false);
+        technical::render_side(frame, app, analysis);
+    } else {
+        render_price_chart(frame, app, top, true);
     }
+    if tall && bottom.width >= TWO_BELOW {
+        let [ratings, summary] = split(
+            bottom,
+            [Constraint::Percentage(54), Constraint::Percentage(46)],
+        );
+        analysts_tab::render_short(frame, app, ratings);
+        render_short_summary(frame, app, summary);
+    } else if tall {
+        analysts_tab::render_short(frame, app, bottom);
+    }
+
+    let watched = if tall && !app.watchlist.is_empty() {
+        (app.watchlist.len() as u16 + 1).min(area.height / 5)
+    } else {
+        0
+    };
+    let [data, watchlist] = rows(news, [Constraint::Min(6), Constraint::Length(watched)]);
     render_datasets(frame, app, data);
+    if watched > 0 {
+        watchlist::render_short(frame, app, watchlist);
+    }
+}
+
+/// The start of the AI summary; the rest is on its own tab.
+fn render_short_summary(frame: &mut Frame, app: &App, area: Rect) {
+    let body = panel(frame, area, "AI SUMMARY", Line::from(dim("CTRL+T MORE ")));
+    let width = usize::from(body.width);
+    let mut lines = summary_status_lines(app, width);
+    lines.extend(prose_lines(&app.summary.content, width));
+    lines.retain(|line| line.width() > 0);
+    let height = usize::from(body.height);
+    if lines.len() > height && height > 0 {
+        lines.truncate(height - 1);
+        lines.push(Line::from(dim("...")));
+    }
+    frame.render_widget(Paragraph::new(lines), body);
+}
+
+/// Why there is no finished summary, if there is none.
+fn summary_status_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let color = match app.summary.status {
+        SummaryStatus::Ready => return Vec::new(),
+        SummaryStatus::Failed(_) => DOWN,
+        SummaryStatus::Idle => DIM,
+        _ => YELLOW,
+    };
+    let status = match app.summary.status {
+        SummaryStatus::Idle => "Load a ticker to generate a summary.".to_string(),
+        _ => format!("Summary {}", summary_status_text(app)),
+    };
+    let mut lines: Vec<Line> = wrap(&status, width)
+        .into_iter()
+        .map(|line| Line::styled(line, theme::fg(color)))
+        .collect();
+    lines.push(Line::default());
+    lines
 }
 
 fn summary_status_text(app: &App) -> String {
@@ -882,23 +971,7 @@ fn render_summary_tab(frame: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::default());
         }
     }
-    if app.summary.status != SummaryStatus::Ready {
-        let color = match app.summary.status {
-            SummaryStatus::Failed(_) => DOWN,
-            SummaryStatus::Idle => DIM,
-            _ => YELLOW,
-        };
-        let status = match app.summary.status {
-            SummaryStatus::Idle => "Load a ticker to generate a summary.".to_string(),
-            _ => format!("Summary {}", summary_status_text(app)),
-        };
-        lines.extend(
-            wrap(&status, width)
-                .into_iter()
-                .map(|line| Line::styled(line, theme::fg(color))),
-        );
-        lines.push(Line::default());
-    }
+    lines.extend(summary_status_lines(app, width));
     lines.extend(prose_lines(&app.summary.content, width));
 
     let height = summary_area.height.saturating_sub(1);
@@ -954,11 +1027,15 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
     };
     let mut line = Line::from(vec![
         Span::raw(" "),
-        tab(" MARKET ", MainTab::Market),
+        tab(" OVERVIEW ", MainTab::Market),
         Span::raw(" "),
         tab(" WATCHLIST ", MainTab::Watchlist),
         Span::raw(" "),
         tab(technical::tab_title(app), MainTab::Technical),
+        Span::raw(" "),
+        tab(" ANALYSTS ", MainTab::Analysts),
+        Span::raw(" "),
+        tab(" RADAR ", MainTab::Radar),
         Span::raw(" "),
         tab(summary_title, MainTab::Summary),
     ]);
@@ -1063,6 +1140,14 @@ fn status_line(app: &App) -> Line<'static> {
             theme::fg(color),
         ));
     }
+    if let Some(left) = app.ninjas_calls_left {
+        spans.push(label("  NINJAS "));
+        let color = if left > 20 { UP } else { YELLOW };
+        spans.push(Span::styled(
+            format!("{left}/{} calls left", ninjas::DAILY_CALLS),
+            theme::fg(color),
+        ));
+    }
     spans.push(label("  ALERTS "));
     spans.push(match &app.alerts {
         Some(Ok(status)) => Span::styled(status.clone(), theme::fg(UP)),
@@ -1075,13 +1160,15 @@ fn status_line(app: &App) -> Line<'static> {
 fn key_line() -> Line<'static> {
     let mut spans = vec![Span::styled(" ENTER ", theme::block(UP)), value(" Go  ")];
     for (key, action) in [
-        ("CTRL+T", "Market / AI"),
+        ("CTRL+T", "Overview / AI"),
         ("CTRL+S", "Technical"),
+        ("CTRL+B", "Analysts"),
+        ("CTRL+G", "Radar"),
         ("CTRL+L", "Watchlist"),
         ("CTRL+R", "Refresh"),
         ("CTRL+D W M Y A", "Range"),
-        ("CTRL+E", "Indicators"),
-        ("TAB", "Next data"),
+        ("CTRL+E", "Lines"),
+        ("TAB", "Data"),
         ("↑ ↓", "Scroll"),
     ] {
         spans.push(Span::styled(format!(" {key} "), theme::block(YELLOW)));
@@ -1111,9 +1198,11 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
     render_menu_bar(frame, app, menu);
     render_quote_strip(frame, app, quote);
     match app.active_tab {
-        MainTab::Market => render_market_view(frame, app, body),
+        MainTab::Market => render_overview(frame, app, body),
         MainTab::Watchlist => watchlist::render_tab(frame, app, body),
         MainTab::Technical => technical::render_tab(frame, app, body),
+        MainTab::Analysts => analysts_tab::render_tab(frame, app, body),
+        MainTab::Radar => radar::render_tab(frame, app, body),
         MainTab::Summary => render_summary_tab(frame, app, body),
     }
     frame.render_widget(Paragraph::new(status_line(app)), status);
@@ -1132,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn summary_tab_shows_the_summary_and_market_tab_flags_it_ready() {
+    fn summary_tab_shows_the_summary_and_the_overview_flags_it_ready() {
         let mut app = App::default();
         app.active_ticker = Some("AAPL".to_string());
         app.summary.content = "BOTTOM LINE: steady".to_string();
@@ -1143,6 +1232,8 @@ mod tests {
         assert!(market.contains("AI SUMMARY (READY)"));
         assert!(market.contains("COMPANY DATA"));
         assert!(!market.contains("steady"));
+        // Wide windows have it on the overview too.
+        assert!(screen_at(&app, 237, 56).contains("steady"));
 
         app.toggle_tab();
         let summary = screen_at(&app, 160, 40);
@@ -1198,7 +1289,7 @@ mod tests {
         for dataset in &app.finnhub_datasets {
             assert!(market.contains(short_title(&dataset.title)));
         }
-        assert!(market.contains("AAPL PRICE  DAILY  1 MIN CANDLES") && market.contains("99.50"));
+        assert!(market.contains("AAPL PRICE  DAILY  1 MIN CANDLES") && market.contains("110.50"));
     }
 
     #[test]
@@ -1221,11 +1312,15 @@ mod tests {
                 clear: false,
             }),
         });
-        let wide = screen_at(&app, 240, 50);
-        assert!(wide.contains("DAILY ±1.8% usual  CALM 92% sure  5D 181.00-205.50 9 in 10"));
-        assert!(wide.contains("AFTER GOOD up 53% (any day 52%, no edge)"));
+        // Too narrow for the technical panel, so it is above the chart.
+        let narrow = screen_at(&app, 150, 50);
+        assert!(narrow.contains("DAILY ±1.8% usual  CALM 92% sure  5D 181.00-205.50 9 in 10"));
         app.overlay = Overlay::Off;
-        assert!(!screen_at(&app, 240, 50).contains("CALM"));
+        assert!(!screen_at(&app, 150, 50).contains("CALM"));
+        app.technical = Some(Ok(crate::technical::tests::sample()));
+        let wide = screen_at(&app, 240, 80);
+        assert!(wide.contains("CALM 92% sure"), "{wide}");
+        assert!(wide.contains("AFTER GOOD up 53% (any day 52%, no edge)"));
     }
 
     #[test]
@@ -1238,34 +1333,180 @@ mod tests {
         // A flat last candle would be merged into the one before it.
         app.yahoo_candles[59].low -= 1.0;
 
-        let averages = screen_at(&app, 240, 50);
+        let averages = screen_at(&app, 300, 50);
         assert!(averages.contains("EMA9 155.00") && averages.contains("EMA21 149.00"));
         assert!(averages.contains("RSI 100 overbought") && averages.contains("MACD +7.00"));
         assert!(averages.contains('•'));
 
         app.overlay = app.overlay.next();
-        let bands = screen_at(&app, 240, 50);
+        let bands = screen_at(&app, 300, 50);
         assert!(bands.contains("BB HIGH") && !bands.contains("EMA9"));
 
         app.overlay = app.overlay.next();
-        assert!(screen_at(&app, 240, 50).contains("KALMAN"));
+        assert!(screen_at(&app, 300, 50).contains("KALMAN"));
 
         app.overlay = app.overlay.next();
-        let off = screen_at(&app, 240, 50);
-        assert!(!off.contains("RSI") && !off.contains('•'));
+        let off = screen_at(&app, 300, 50);
+        assert!(!off.contains("EMA") && !off.contains('•'));
+        assert!(!screen_at(&app, 150, 50).contains("RSI"));
 
         // Too little history for any of them.
         app.overlay = Overlay::Averages;
         app.yahoo_candles.truncate(5);
-        let early = screen_at(&app, 240, 50);
-        assert!(early.contains("RSI -") && early.contains("Not enough candles"));
+        let early = screen_at(&app, 300, 50);
+        assert!(early.contains("RSI -") && early.contains("too few candles yet"));
+        assert!(screen_at(&app, 150, 50).contains("Not enough candles"));
 
         // Two one-minute candles for each two-minute one, the last unfinished.
         let closes = indicators::dip_and_recovery();
         let minutes: Vec<f64> = closes.iter().flat_map(|close| [*close; 2]).collect();
         app.yahoo_candles = flat_candles(&minutes[..142]);
-        let good = screen_at(&app, 240, 50);
+        let good = screen_at(&app, 150, 50);
         assert!(good.contains("TA  GOOD  trend up, momentum up  (2 min candles)"));
+        let beside = screen_at(&app, 300, 50);
+        assert!(beside.contains("RIGHT NOW     GOOD  2 min candles"));
+    }
+
+    /// A stock that is trading now: calm, then falling fast if `falling`.
+    fn trading(falling: bool) -> App {
+        let now = Utc::now().timestamp();
+        let count = 200_i64;
+        let price = |minute: i64| {
+            let wave = (minute as f64 / 9.0).sin() * 0.25 + (minute as f64 / 41.0).sin() * 0.5;
+            let fall = if falling {
+                (minute - 196).max(0) as f64 * 0.7
+            } else {
+                0.0
+            };
+            100.0 + wave - fall
+        };
+        let candles = (0..count)
+            .map(|minute| {
+                let (open, close) = (price(minute), price(minute + 1));
+                Candle {
+                    timestamp: now - (count - 1 - minute) * 60,
+                    open,
+                    high: open.max(close) + 0.06,
+                    low: open.min(close) - 0.06,
+                    close,
+                }
+            })
+            .collect();
+        let last = price(count);
+        let mut app = App {
+            active_ticker: Some("AAPL".to_string()),
+            quote: Some(Meta {
+                regular_market_price: Some(last),
+                chart_previous_close: Some(99.6),
+                ..sample_meta()
+            }),
+            yahoo_candles: candles,
+            technical: Some(Ok(crate::technical::tests::sample())),
+            forecast: Some(crate::forecast::tests::sample()),
+            ..App::default()
+        };
+        for second in (0..240).rev().step_by(2) {
+            let minute = count as f64 - second as f64 / 60.0;
+            let at = price(minute as i64);
+            let next = price(minute as i64 + 1);
+            let tick = at + (next - at) * minute.fract() + (second as f64).sin() * 0.05;
+            app.push_yahoo_live_price((now - second) * 1_000, tick);
+        }
+        app
+    }
+
+    #[test]
+    fn the_day_chart_is_live_while_the_market_is_open() {
+        let mut app = trading(false);
+        let calm = screen_at(&app, 237, 56);
+        assert!(calm.contains("-60s") && calm.contains("LIVE "), "{calm}");
+        assert!(!calm.contains("BIG MOVE") && !calm.contains("LAST 10 SECONDS"));
+
+        // A big move gets a wider live part and says so.
+        let falling = screen_at(&trading(true), 237, 56);
+        assert!(falling.contains("BIG MOVE -"), "{falling}");
+        assert!(!falling.contains("-60s") && falling.contains("now"));
+
+        // Other ranges, and a closed market, show candles only.
+        app.yahoo_range = CandleRange::Week;
+        assert!(!screen_at(&app, 237, 56).contains("-60s"));
+        app.yahoo_range = CandleRange::Day;
+        for candle in &mut app.yahoo_candles {
+            candle.timestamp -= 86_400;
+        }
+        let closed = screen_at(&app, 237, 56);
+        assert!(!closed.contains("-60s") && !closed.contains("LIVE "));
+    }
+
+    #[test]
+    fn the_overview_has_the_ratings_technicals_and_summary_together() {
+        let mut app = trading(false);
+        app.summary.content = "BOTTOM LINE: steady".to_string();
+        app.summary.status = SummaryStatus::Ready;
+        app.watchlist = vec!["NVDA".to_string()];
+        app.analysts = vec![
+            crate::analysts::tests::rating("GOOD", "Goldman Sachs", "upgrade", "Buy"),
+            crate::analysts::tests::rating("DULL", "Small Firm", "keep", "Hold"),
+        ];
+        let screen = screen_at(&app, 237, 56);
+        for text in [
+            "TECHNICALS",
+            "DAILY BIAS",
+            "WALL STREET  BUY RATINGS",
+            "TARGET 130.00",
+            "30 buy  8 hold  2 sell",
+            "Goldman Sachs",
+            "BOTTOM LINE",
+            "steady",
+            "COMPANY DATA",
+            "WATCHLIST",
+            "PREV CLOSE 99.60",
+        ] {
+            assert!(screen.contains(text), "{text} missing from\n{screen}");
+        }
+        assert!(!screen.contains("DULL"));
+        for (width, height) in [
+            (1, 1),
+            (60, 15),
+            (120, 30),
+            (160, 45),
+            (190, 34),
+            (400, 100),
+        ] {
+            screen_at(&app, width, height);
+        }
+    }
+
+    /// Writes the overview as HTML, to look at without an open market:
+    /// `ROMINALS_PREVIEW_DIR=dir cargo test overview_preview -- --ignored`.
+    #[test]
+    #[ignore = "writes files to look at"]
+    fn overview_preview() {
+        let dir = std::env::var("ROMINALS_PREVIEW_DIR").expect("a folder");
+        for (name, falling) in [("calm", false), ("falling", true)] {
+            let backend = ratatui::backend::TestBackend::new(237, 56);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            let app = trading(falling);
+            terminal.draw(|frame| draw_ui(frame, &app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let css = |color, default: &str| match color {
+                ratatui::style::Color::Rgb(r, g, b) => format!("rgb({r},{g},{b})"),
+                _ => default.to_string(),
+            };
+            let mut html = String::from(
+                "<body style='margin:0;background:#000'><pre style='margin:0;font:15px/18px Consolas'>",
+            );
+            for y in 0..56 {
+                for x in 0..237 {
+                    let cell = &buffer[(x, y)];
+                    let (fg, bg) = (css(cell.fg, "#fff"), css(cell.bg, "#000"));
+                    let symbol = cell.symbol();
+                    html += &format!("<span style='color:{fg};background:{bg}'>{symbol}</span>");
+                }
+                html.push('\n');
+            }
+            std::fs::write(format!("{dir}/{name}.html"), html).unwrap();
+        }
     }
 
     #[test]
@@ -1442,29 +1683,6 @@ mod tests {
         symbol_only.long_name = None;
         symbol_only.short_name = None;
         assert_eq!(display_name(&symbol_only), "AAPL");
-    }
-
-    #[test]
-    fn live_price_points_anchor_latest_as_now() {
-        let points = vec![
-            YahooLivePoint {
-                timestamp_ms: 10_000,
-                price: 99.5,
-            },
-            YahooLivePoint {
-                timestamp_ms: 12_000,
-                price: 100.0,
-            },
-            YahooLivePoint {
-                timestamp_ms: 15_000,
-                price: 100.2,
-            },
-        ];
-
-        let live = live_price_points(&points);
-        assert_eq!(live.len(), 3);
-        assert_eq!(live.last().unwrap().0, 0.0);
-        assert!(live.first().unwrap().0 <= -5.0);
     }
 
     #[test]

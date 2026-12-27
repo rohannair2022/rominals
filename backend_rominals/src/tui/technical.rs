@@ -6,7 +6,10 @@ use super::datasets::{prose_lines, wrap};
 use super::indicators::Curve;
 use super::state::App;
 use super::theme::{self, AMBER, CYAN, DIM, DOWN, MAGENTA, UP, VALUE, YELLOW};
-use super::view::{dim, label, padded_bounds, panel, rows, scroll_position, value};
+use super::view::{
+    dim, flow, label, momentum_groups, outlook_groups, padded_bounds, panel, rows, scroll_position,
+    value, verdict,
+};
 use crate::api::yahoo::CandleRange;
 use crate::technical::{BENCHMARK, Direction, Facts, Relative, Zone};
 use ratatui::Frame;
@@ -18,6 +21,9 @@ use ratatui::widgets::Paragraph;
 const WIDE: u16 = 110;
 const MAX_LEVELS: usize = 6;
 const LABEL_WIDTH: usize = 13;
+/// Candles the side panel's RSI and MACD look at. Fixed, so that the values
+/// don't change with the size of the window.
+const SIDE_CANDLES: usize = 80;
 
 pub(super) fn tab_title(app: &App) -> &'static str {
     match &app.technical {
@@ -331,8 +337,113 @@ fn render_chart(frame: &mut Frame, facts: &Facts, area: Rect) {
     extremes.extend(levels.iter().map(|level| level.1));
     if let Some(bounds) = padded_bounds(&extremes) {
         let range = CandleRange::Month;
-        candles::draw(frame, plot, shown, range, bounds, None, (&curves, &[]));
+        let extras = candles::Extras {
+            curves: &curves,
+            ..candles::Extras::default()
+        };
+        candles::draw(frame, plot, shown, range, bounds, &extras);
     }
+}
+
+/// The levels worth drawing on the price chart.
+pub(super) fn chart_levels(app: &App) -> Vec<candles::Level> {
+    let Some(Ok(facts)) = &app.technical else {
+        return Vec::new();
+    };
+    levels(facts)
+        .into_iter()
+        .filter(|(name, ..)| !name.starts_with("WEEK") && *name != "RECLAIMED")
+        .map(|(name, price, color)| candles::Level { name, price, color })
+        .collect()
+}
+
+/// The panel beside the price chart: what the candles on it say, then the
+/// daily picture. The most useful lines come first, as short windows cut the
+/// end off.
+pub(super) fn render_side(frame: &mut Frame, app: &App, area: Rect) {
+    let title = match &app.technical {
+        Some(Ok(facts)) if facts.setup.is_ok() => "TECHNICALS  SETUP FOUND",
+        _ => "TECHNICALS",
+    };
+    let body = panel(frame, area, title, Line::from(dim("CTRL+S MORE ")));
+    let lines = side_lines(app, body.width.into());
+    frame.render_widget(Paragraph::new(lines), body);
+}
+
+fn side_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if app.yahoo_candles.is_empty() {
+        lines.push(Line::from(dim("Load a ticker to analyze it.")));
+        return lines;
+    }
+    match verdict(app) {
+        Some((verdict, reasons, size)) => {
+            lines.push(Line::from(vec![
+                name("RIGHT NOW"),
+                verdict,
+                dim(format!(" {size}")),
+            ]));
+            lines.extend(entry("", &reasons, VALUE, width));
+        }
+        None => lines.push(Line::from(vec![
+            name("RIGHT NOW"),
+            dim("too few candles yet"),
+        ])),
+    }
+    let (shown, _) = candles::group(&app.yahoo_candles, app.yahoo_range, SIDE_CANDLES);
+    lines.extend(flow(momentum_groups(&shown), width, 2));
+    lines.push(Line::default());
+
+    let facts = match &app.technical {
+        Some(Ok(facts)) => facts,
+        Some(Err(err)) => {
+            lines.extend(entry("DAILY", &format!("No analysis. {err}."), DOWN, width));
+            return lines;
+        }
+        None => {
+            lines.extend(entry("DAILY", "Working...", YELLOW, width));
+            return lines;
+        }
+    };
+    let trend = facts.trend;
+    lines.push(Line::from(vec![
+        name("DAILY BIAS"),
+        Span::styled(
+            format!(" {} ", facts.bias.bias()),
+            theme::block(color(facts.bias)),
+        ),
+        dim("  trend "),
+        Span::styled(trend.trend(), theme::bold(color(trend))),
+    ]));
+    for reason in &facts.reasons {
+        lines.extend(entry("", &format!("- {reason}"), VALUE, width));
+    }
+    lines.extend(entry("AGAINST IT", &facts.counter, YELLOW, width));
+    lines.push(Line::default());
+    lines.extend(setup_lines(facts, width));
+    lines.push(Line::default());
+    lines.extend(zone_lines(
+        "RESISTANCE",
+        &facts.resistances[..facts.resistances.len().min(1)],
+    ));
+    if let Some(zone) = facts.inside {
+        lines.extend(zone_lines("AT PRICE", &[zone]));
+    }
+    lines.extend(zone_lines(
+        "SUPPORT",
+        &facts.supports[..facts.supports.len().min(1)],
+    ));
+    lines.push(relative_line("1 MONTH", facts.month));
+    lines.push(relative_line("3 MONTHS", facts.quarter));
+    lines.push(Line::from(vec![
+        name("EARNINGS"),
+        value(facts.earnings.clone()),
+    ]));
+    if let Some(outlook) = &app.outlook {
+        lines.push(Line::default());
+        lines.extend(flow(outlook_groups(outlook), width, 4));
+    }
+    lines
 }
 
 pub(super) fn render_tab(frame: &mut Frame, app: &App, area: Rect) {

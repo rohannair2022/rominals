@@ -178,6 +178,29 @@ fn rows(path: &str, keep: i64) -> Result<Vec<Value>, String> {
     serde_json::from_str(&body).map_err(|err| format!("unexpected FMP answer: {err}"))
 }
 
+/// Rows for a caller with its own schedule and storage. Counted like any other
+/// call, but never answered from the saved ones.
+pub fn fetch_uncached(path: &str) -> Result<Vec<Value>, String> {
+    let key = api_key().ok_or("set ROMINALS_FMP_API_KEY")?;
+    let store = |err: rusqlite::Error| format!("FMP call counter: {err}");
+    let mut db = FmpStore::open_default().map_err(store)?;
+    let now = Utc::now().timestamp();
+    if db.plan(path, now).map_err(store)? != Plan::Fetch {
+        return Err("today's FMP calls are used up".to_string());
+    }
+    let body = match request(path, &key) {
+        Ok(body) => body,
+        Err((status, error)) => {
+            if status == 429 {
+                db.fail(EVERYTHING, &error, now + LIMIT_PAUSE_SECONDS)
+                    .map_err(store)?;
+            }
+            return Err(error);
+        }
+    };
+    serde_json::from_str(&body).map_err(|err| format!("unexpected FMP answer: {err}"))
+}
+
 /// The key goes in a header, so that it can't end up in an error message.
 fn request(path: &str, key: &str) -> Result<String, (u16, String)> {
     let failed = |err: reqwest::Error| (0, format!("FMP request failed: {err}"));

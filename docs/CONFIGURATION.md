@@ -12,7 +12,8 @@ the [README](../README.md).
 | Variable | Purpose |
 |---|---|
 | `ROMINALS_FINNHUB_API_KEY` (or `FINNHUB_API_KEY`) | Enables Finnhub |
-| `ROMINALS_FMP_API_KEY` (or `FMP_API_KEY`) | Optional [Financial Modeling Prep](https://financialmodelingprep.com) key, for [rates, sectors and price targets](#outlook-and-macro-data) |
+| `ROMINALS_FMP_API_KEY` (or `FMP_API_KEY`) | Optional [Financial Modeling Prep](https://financialmodelingprep.com) key, for [rates, sectors and price targets](#outlook-and-macro-data) and [analyst ratings](#analyst-ratings) |
+| `ROMINALS_NINJAS_API_KEY` | Optional [API Ninjas](https://api-ninjas.com) key, for the Radar tab and [four panels per stock](#api-ninjas-data) |
 | `ROMINALS_GOOGLE_NEWS` | `off` turns off the Google News searches behind Market Movers |
 | `ROMINALS_COMP_TICKER` | Optional comparison ticker for extra context |
 | `ROMINALS_LLM_BACKEND` | `ollama`, `mlx`, `llamacpp` or `openai` (see [AI backends](#ai-backends)) |
@@ -111,6 +112,7 @@ news without sending anything:
 | `ROMINALS_WHATSAPP_GROUP_JID` | Target group ID, ending in `@g.us` (an invite link is not the ID). Find it with `openclaw directory groups list --channel whatsapp --json` |
 | `ROMINALS_OPENCLAW_CONTAINER` | Docker container running the OpenClaw gateway, e.g. `leetcode-openclaw`. Leave unset for a native `openclaw` install |
 | `ROMINALS_OPENCLAW_BIN` | `openclaw` or `docker` executable; defaults to Docker Desktop's CLI when a container is set |
+| `ROMINALS_ANALYST_ALERTS` | `off` keeps flagged [analyst buys](#analyst-ratings) on screen only |
 | `ROMINALS_ALERTS_MIN_SCORE` | Lowest score that is sent, `1` to `10`, default `7` |
 | `ROMINALS_ALERTS_WATCHLIST` | Comma-separated tickers for company news, e.g. `AAPL,MSFT,NVDA` |
 | `ROMINALS_ALERTS_MARKET_NEWS` | Watch general market news, default `true` |
@@ -128,7 +130,7 @@ Type a ticker and press `+` to follow it; `+` alone adds the stock on screen.
 `Ctrl+L` opens the list: `↑`/`↓` select, `Enter` opens a stock, `Delete`
 removes it. It holds up to 30 stocks and is saved in `watchlist.txt` in the
 state folder. Until you save one, it starts from `ROMINALS_ALERTS_WATCHLIST`.
-The Market tab shows the biggest movers beside the live chart.
+The Overview shows the biggest movers under the company data.
 
 Quotes are checked every 30 seconds. These count as a massive move:
 
@@ -292,12 +294,81 @@ growth that really followed, so with analysts' estimates it will do worse, and
 it left out companies that have since disappeared. Treat it as a rough guide.
 Funds have no forecast.
 
+### Analyst ratings
+
+The Analysts tab (`Ctrl+B`) lists new ratings from Wall Street firms, with the
+buys worth a look on top. It needs an FMP key.
+
+Rominals makes one call an hour, day and night, shared by every copy that is
+running. The calls take turns between FMP's newest ratings and its newest price
+targets, and halves of the same story are joined. **The free plan gives only the
+ten newest rows per call**, so on a busy morning many ratings are missed: treat
+the list as a sample. A stock that isn't listed may still have been rated.
+
+Ratings are kept in `news.db` for six months, starting from the first call. The
+panel at the bottom shows all saved ones for the selected stock.
+
+A buy is flagged at 3 points or more:
+
+| Points | For |
+|---|---|
+| 3 | An upgrade to a buy |
+| 2 | New coverage that starts with a buy |
+| 2 | At least three firms saying buy within 30 days |
+| 1 | A raised price target |
+| 1 | A target 25% to 100% above the price |
+| 1 | A large firm, such as Goldman Sachs or JP Morgan |
+| 1 | A stock on your watchlist |
+| -2 | Another firm downgraded it within 30 days |
+
+Stocks under 5 dollars are never flagged. "Buy" includes Outperform, Overweight
+and similar words. Upside is from the price when the rating was published.
+
+Flagged buys less than a day old go to the WhatsApp group in one message, once
+a day per stock at most. The first call sends nothing.
+
+The points are a judgement, not a tested formula. In a check of 204 upgrades to
+a buy on 14 large US stocks over five years, the stock beat SPY by 0.9% on
+average in the next 5 trading days (standard error 0.5), against 0.1% from any
+day, and did so 53% of the time. Those stocks were picked knowing they did well,
+and costs are left out.
+
+### API Ninjas data
+
+A free key adds these panels to each US stock:
+
+| Panel | What it shows |
+|---|---|
+| Short Sales | Shares sold short at the latest settlement date, the change since the one before, and the latest day's short volume. The AI summary reads this too |
+| Congress | Up to 10 trades by House members and their families |
+| Big Holders | The 25 largest holders in the latest quarterly 13F filings |
+| Layoffs | Up to 25 notices the company and its subsidiaries gave to US states |
+
+The Radar tab (`Ctrl+G`) covers the whole market: oil, gold, silver, Bitcoin, the
+Fed's rate and mortgage rates; the newest IPOs and filings for one; Congress
+trades; and layoffs of 200 workers or more.
+
+Limits of the free plan:
+
+- It is for personal, non-commercial use and asks for credit, which is why the
+  panels say `API NINJAS`.
+- Its data may not be stored, so nothing is saved and a stock is asked for again
+  each time it is opened. Only the number of calls is kept, in `news.db`.
+- It allows 3,000 calls a month and 100 an hour. Rominals stops at 95 in 24
+  hours; the status line shows how many are left. Opening a stock takes 5 and
+  the Radar 12, so that is about 16 stocks a day with one look at the Radar.
+  The Radar loads when it is opened, and again after three hours on screen.
+- Congress trades appear 7 days after they were disclosed, and members have up
+  to 45 days to disclose. The Senate isn't covered.
+- Commodity prices are the last daily settlement, not live.
+
 ### FMP calls
 
 FMP's free plan allows 250 calls a day. Answers are saved in `news.db` and
 shared by every stock and restart: yields for 6 hours, sectors for 12, the
 economy and price targets for a day, and "not in the free plan" for 30 days.
-That is about a dozen calls a day, plus one for each stock opened.
+That is about a dozen calls a day, plus one for each stock opened and 24 for
+analyst ratings.
 
 The status line shows the calls left, such as `FMP 227/250 calls left`. It
 counts the calls Rominals made in the last 24 hours, so calls made with the
@@ -310,8 +381,10 @@ answers are shown instead.
 |---|---|
 | Type a ticker, then `Enter` | Load a stock and run the AI analysis |
 | `Ctrl+R` | Refresh the current stock and rerun the analysis |
-| `Ctrl+T` | Switch between the Market and AI Summary tabs |
+| `Ctrl+T` | Switch between the Overview and the full AI Summary |
 | `Ctrl+S` | Open or close the Technical tab |
+| `Ctrl+G` | Open or close the Radar tab |
+| `Ctrl+B` | Open or close the Analysts tab. `↑`/`↓` select, `Enter` opens the stock |
 | `Tab` / `Shift+Tab`, `←` / `→`, `[` / `]` | Next or previous section |
 | `1`-`9` | Jump to one of the first nine sections |
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
@@ -322,6 +395,20 @@ answers are shown instead.
 | `Delete` | Remove the selected stock, on the watchlist |
 | `↑` / `↓`, `PageUp` / `PageDown`, `Home` | Scroll |
 | `Esc`, `Ctrl+C` or `Ctrl+Q` | Quit |
+
+### Overview
+
+The main screen shows the chart, technicals, Wall Street buys, AI summary,
+company data and watchlist together. It is made for a maximized window, about
+190 columns by 40 rows or more. Smaller windows leave panels out, and each is
+still on its own tab.
+
+While the market is open, the right end of the day chart is live: the prices of
+the last 60 seconds, on the same scale as the candles. When the price moves at
+least 0.3% in five minutes, and three times as much as it usually does that day,
+the live part takes a third of the chart and a `BIG MOVE` label appears. The
+price is checked every two seconds. Coloured dashed lines mark the previous
+close and the nearest levels from the technical analysis, if they are in view.
 
 ### Technical analysis
 

@@ -1,4 +1,5 @@
 mod alerts;
+mod analysts;
 mod api;
 mod ask;
 mod env;
