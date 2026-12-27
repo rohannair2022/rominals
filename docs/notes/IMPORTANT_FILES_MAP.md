@@ -33,7 +33,8 @@ Current baseline: **local AI through four backends** (Ollama, MLX, llama.cpp, Op
 | File | Real purpose |
 |---|---|
 | `backend_rominals/src/api/yahoo.rs` | Quotes and candles, plus the quote context given to the model. |
-| `backend_rominals/src/api/finnhub.rs` | 12 datasets per ticker, and the size-limited macro and micro context built from them. |
+| `backend_rominals/src/api/finnhub.rs` | 14 datasets per ticker, and the size-limited macro and micro context built from them. |
+| `backend_rominals/src/api/fmp.rs` | Rates, the economy, sectors and price targets from FMP. Saves every answer and counts calls in `news.db`, to stay within 250 a day. |
 | `backend_rominals/src/api/news.rs` | Finnhub news as typed items, for ask, alerts and the live news panels. |
 | `backend_rominals/src/api/google_news.rs` | Market Movers: topics, publishers, filters, model screening and the live watch. |
 | `backend_rominals/src/api/openclaw.rs` | WhatsApp group sends through the OpenClaw CLI, native or in Docker. |

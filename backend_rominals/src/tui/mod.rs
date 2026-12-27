@@ -10,6 +10,7 @@ mod watchlist;
 use crate::alerts;
 use crate::api::feeds::{self, FeedConfig};
 use crate::api::finnhub::{FinnhubClient, FinnhubSnapshot, fetch_finnhub_snapshot};
+use crate::api::fmp;
 use crate::api::google_news;
 use crate::api::mlx::{
     AnalysisUpdate, SummaryUpdate, analyze_company_workers, llm_backend_label,
@@ -854,6 +855,7 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let mut app = App::default();
         let mut last_stream_poll = Instant::now();
         app.watchlist = watch::load_list();
+        app.fmp_calls_left = fmp::calls_left();
         let wake_watchlist = start_watchlist(&analysis_tx);
         let ask_for_notes = start_chart_notes(&analysis_tx);
         let mut notes_asked: Option<(String, CandleRange, Instant)> = None;

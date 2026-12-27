@@ -1,10 +1,12 @@
+use super::fmp;
 use super::news::without_blocked;
 use crate::env::parse_env_bool;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::error::Error;
 use std::io::{self, Read};
+use std::thread;
 
 const DEFAULT_FINNHUB_BASE_URL: &str = "https://finnhub.io/api/v1";
 const FINNHUB_LOOKBACK_DAYS: i64 = 365;
@@ -14,20 +16,27 @@ const DEFAULT_LINK_CONTEXT_MAX_URLS_PER_SCOPE: usize = 2;
 const DEFAULT_LINK_CONTEXT_MAX_CHARS_PER_URL: usize = 700;
 const DEFAULT_LINK_CONTEXT_MAX_TOTAL_CHARS_PER_SCOPE: usize = 1_400;
 const DEFAULT_LINK_CONTEXT_MAX_FETCH_BYTES: usize = 90_000;
-const DATASET_DEFS: [(&str, &str); 12] = [
-    ("stock_profile", "Stock Profile"),
-    ("news", "Market News (General)"),
-    ("company_news", "Company News"),
-    ("peers", "Peers"),
-    ("insider_transactions", "Insider Transactions"),
-    ("insider_sentiments", "Insider Sentiment"),
-    ("financials_reported", "Financials Reported"),
-    ("sec_filings", "SEC Filings"),
-    ("earnings_surprises", "Earnings Surprises"),
-    ("uspto_patents", "USPTO Patents"),
-    ("stock_lobbying", "Stock Lobbying"),
-    ("stock_usa_spending", "USA Spending"),
+pub const OUTLOOK_TITLE: &str = "Outlook";
+pub const BACKDROP_TITLE: &str = "Rates & Sectors";
+/// In the order `fetch_finnhub_snapshot` fetches them.
+const DATASET_TITLES: [&str; 14] = [
+    "Stock Profile",
+    "Market News (General)",
+    "Company News",
+    OUTLOOK_TITLE,
+    BACKDROP_TITLE,
+    "Peers",
+    "Insider Transactions",
+    "Insider Sentiment",
+    "Financials Reported",
+    "SEC Filings",
+    "Earnings Surprises",
+    "USPTO Patents",
+    "Stock Lobbying",
+    "USA Spending",
 ];
+/// How far ahead to look for the next earnings report.
+const EARNINGS_AHEAD_DAYS: i64 = 120;
 
 #[derive(Clone, Debug)]
 pub struct FinnhubDatasetSnapshot {
@@ -41,6 +50,8 @@ pub struct FinnhubSnapshot {
     pub macro_context: String,
     pub micro_context: String,
     pub datasets: Vec<FinnhubDatasetSnapshot>,
+    /// FMP calls left today, with an FMP key.
+    pub fmp_calls_left: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +212,52 @@ impl FinnhubClient {
         )
     }
 
+    /// The next earnings date, analyst ratings, price target and valuation, as
+    /// text for the panel and the model.
+    fn outlook(&self, symbol: &str) -> Result<String, String> {
+        let today = Utc::now().date_naive();
+        let ahead = today + ChronoDuration::days(EARNINGS_AHEAD_DAYS);
+        let symbol_param = || ("symbol", symbol.to_string());
+        let earnings = self.get_json(
+            "calendar/earnings",
+            vec![
+                symbol_param(),
+                ("from", today.to_string()),
+                ("to", ahead.to_string()),
+            ],
+        );
+        let ratings = self.get_json("stock/recommendation", vec![symbol_param()]);
+        let metrics = self.get_json(
+            "stock/metric",
+            vec![symbol_param(), ("metric", "all".to_string())],
+        );
+        if let (Err(error), Err(_), Err(_)) = (&earnings, &ratings, &metrics) {
+            return Err(error.to_string());
+        }
+        let section =
+            |title: &str, data: Result<Value, _>, text: &dyn Fn(&Value) -> Option<String>| {
+                let text = match data {
+                    Ok(data) => text(&data).unwrap_or_else(|| "none listed".to_string()),
+                    Err(_) => "unavailable right now".to_string(),
+                };
+                format!("{title}: {text}")
+            };
+        let mut sections = vec![
+            section("NEXT EARNINGS", earnings, &|data| {
+                next_earnings_text(data, today)
+            }),
+            section("ANALYST RATINGS", ratings, &ratings_text),
+        ];
+        if fmp::enabled() {
+            sections.push(format!(
+                "ANALYST PRICE TARGET: {}",
+                fmp::price_target(symbol).unwrap_or_else(|reason| reason)
+            ));
+        }
+        sections.push(section("VALUATION AND GROWTH", metrics, &valuation_text));
+        Ok(sections.join("\n\n"))
+    }
+
     fn get_json(
         &self,
         endpoint: &str,
@@ -256,48 +313,61 @@ impl FinnhubClient {
 }
 
 pub fn finnhub_dataset_titles() -> Vec<String> {
-    DATASET_DEFS
-        .iter()
-        .map(|(_, title)| (*title).to_string())
-        .collect()
+    DATASET_TITLES.map(str::to_string).to_vec()
 }
 
 pub fn fetch_finnhub_snapshot(symbol: &str) -> Result<FinnhubSnapshot, Box<dyn Error>> {
     let symbol = non_empty_param("symbol", symbol)?;
     let client = FinnhubClient::from_env()?;
     let (from, to) = default_date_window();
-    let mut datasets = Vec::with_capacity(DATASET_DEFS.len());
+    let mut datasets = Vec::with_capacity(DATASET_TITLES.len());
 
-    push_dataset(&mut datasets, DATASET_DEFS[0].1, || {
+    // On its own thread, as it asks another site.
+    let backdrop = fmp::enabled().then(|| thread::spawn(fmp::market_backdrop));
+
+    push_dataset(&mut datasets, "Stock Profile", || {
         client.stock_profile(&symbol)
     });
-    push_dataset(&mut datasets, DATASET_DEFS[1].1, || client.news("general"));
-    push_dataset(&mut datasets, DATASET_DEFS[2].1, || {
+    push_dataset(&mut datasets, "Market News (General)", || {
+        client.news("general")
+    });
+    push_dataset(&mut datasets, "Company News", || {
         client.company_news(&symbol, &from, &to)
     });
-    push_dataset(&mut datasets, DATASET_DEFS[3].1, || client.peers(&symbol));
-    push_dataset(&mut datasets, DATASET_DEFS[4].1, || {
+    push_text(&mut datasets, OUTLOOK_TITLE, client.outlook(&symbol));
+    push_text(
+        &mut datasets,
+        BACKDROP_TITLE,
+        match backdrop {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err("the FMP fetch panicked".to_string())),
+            None => Err("set ROMINALS_FMP_API_KEY to see these".to_string()),
+        },
+    );
+    push_dataset(&mut datasets, "Peers", || client.peers(&symbol));
+    push_dataset(&mut datasets, "Insider Transactions", || {
         client.insider_transactions(&symbol, &from, &to)
     });
-    push_dataset(&mut datasets, DATASET_DEFS[5].1, || {
+    push_dataset(&mut datasets, "Insider Sentiment", || {
         client.insider_sentiments(&symbol, &from, &to)
     });
-    push_dataset(&mut datasets, DATASET_DEFS[6].1, || {
+    push_dataset(&mut datasets, "Financials Reported", || {
         client.financials_reported(&symbol, &from, &to)
     });
-    push_dataset(&mut datasets, DATASET_DEFS[7].1, || {
+    push_dataset(&mut datasets, "SEC Filings", || {
         client.sec_filings(&symbol, &from, &to)
     });
-    push_dataset(&mut datasets, DATASET_DEFS[8].1, || {
+    push_dataset(&mut datasets, "Earnings Surprises", || {
         client.earnings_surprises(&symbol)
     });
-    push_dataset(&mut datasets, DATASET_DEFS[9].1, || {
+    push_dataset(&mut datasets, "USPTO Patents", || {
         client.uspto_patents(&symbol, &from, &to)
     });
-    push_dataset(&mut datasets, DATASET_DEFS[10].1, || {
+    push_dataset(&mut datasets, "Stock Lobbying", || {
         client.stock_lobbying(&symbol, &from, &to)
     });
-    push_dataset(&mut datasets, DATASET_DEFS[11].1, || {
+    push_dataset(&mut datasets, "USA Spending", || {
         client.stock_usa_spending(&symbol, &from, &to)
     });
 
@@ -327,6 +397,7 @@ pub fn fetch_finnhub_snapshot(symbol: &str) -> Result<FinnhubSnapshot, Box<dyn E
         macro_context,
         micro_context,
         datasets,
+        fmp_calls_left: fmp::calls_left(),
     })
 }
 
@@ -363,6 +434,89 @@ where
     }
 }
 
+fn push_text(
+    datasets: &mut Vec<FinnhubDatasetSnapshot>,
+    title: &str,
+    text: Result<String, String>,
+) {
+    datasets.push(FinnhubDatasetSnapshot {
+        title: title.to_string(),
+        is_error: text.is_err(),
+        content: text.unwrap_or_else(|error| format!("Error: {error}")),
+    });
+}
+
+fn next_earnings_text(data: &Value, today: NaiveDate) -> Option<String> {
+    let (date, row) = data["earningsCalendar"]
+        .as_array()?
+        .iter()
+        .filter_map(|row| {
+            let date = NaiveDate::parse_from_str(row["date"].as_str()?, "%Y-%m-%d").ok()?;
+            (date >= today).then_some((date, row))
+        })
+        .min_by_key(|(date, _)| *date)?;
+    let when = match (date - today).num_days() {
+        0 => "today".to_string(),
+        1 => "tomorrow".to_string(),
+        days => format!("in {days} days"),
+    };
+    let time = match row["hour"].as_str() {
+        Some("bmo") => ", before the open",
+        Some("amc") => ", after the close",
+        _ => "",
+    };
+    let mut text = format!("expected {date} ({when}){time}");
+    if let Some(eps) = row["epsEstimate"].as_f64() {
+        text.push_str(&format!("\nEstimated earnings per share: {eps:.2}"));
+    }
+    if let Some(revenue) = row["revenueEstimate"].as_f64() {
+        text.push_str(&format!(
+            "\nEstimated revenue: {:.2} billion",
+            revenue / 1e9
+        ));
+    }
+    Some(text)
+}
+
+fn ratings_text(data: &Value) -> Option<String> {
+    let latest = data
+        .as_array()?
+        .iter()
+        .max_by_key(|row| row["period"].as_str())?;
+    let count = |key: &str| latest[key].as_i64().unwrap_or(0);
+    Some(format!(
+        "{} strong buy, {} buy, {} hold, {} sell, {} strong sell ({})",
+        count("strongBuy"),
+        count("buy"),
+        count("hold"),
+        count("sell"),
+        count("strongSell"),
+        latest["period"].as_str()?.get(..7)?
+    ))
+}
+
+fn valuation_text(data: &Value) -> Option<String> {
+    let lines: Vec<String> = [
+        ("Price / earnings", "peTTM", ""),
+        ("Price / next year's earnings", "forwardPE", ""),
+        ("Price / sales", "psTTM", ""),
+        ("Enterprise value / EBITDA", "evEbitdaTTM", ""),
+        ("Revenue growth, year on year", "revenueGrowthTTMYoy", "%"),
+        ("Gross margin", "grossMarginTTM", "%"),
+        ("Net margin", "netProfitMarginTTM", "%"),
+        ("Debt / equity", "totalDebt/totalEquityQuarterly", ""),
+    ]
+    .into_iter()
+    .filter_map(|(label, key, unit)| {
+        Some(format!(
+            "{label}: {:.2}{unit}",
+            data["metric"][key].as_f64()?
+        ))
+    })
+    .collect();
+    (!lines.is_empty()).then(|| format!("last 12 months\n{}", lines.join("\n")))
+}
+
 fn build_scoped_finnhub_context<F>(
     symbol: &str,
     from: &str,
@@ -396,7 +550,7 @@ where
 }
 
 fn is_macro_dataset(title: &str) -> bool {
-    matches!(title, "Market News (General)")
+    matches!(title, BACKDROP_TITLE | "Market News (General)")
 }
 
 fn is_micro_dataset(title: &str) -> bool {
@@ -404,6 +558,7 @@ fn is_micro_dataset(title: &str) -> bool {
         title,
         "Stock Profile"
             | "Company News"
+            | OUTLOOK_TITLE
             | "Peers"
             | "Insider Transactions"
             | "Insider Sentiment"
@@ -723,6 +878,7 @@ fn symbol_with_date_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn build_url_adds_query_params_and_token() {
@@ -774,7 +930,53 @@ mod tests {
 
     #[test]
     fn finnhub_dataset_titles_matches_dataset_count() {
-        assert_eq!(finnhub_dataset_titles().len(), DATASET_DEFS.len());
+        assert_eq!(finnhub_dataset_titles().len(), DATASET_TITLES.len());
+    }
+
+    #[test]
+    fn outlook_reads_the_next_report_ratings_and_valuation() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let calendar = json!({"earningsCalendar": [
+            {"date": "2027-03-16", "hour": "amc", "epsEstimate": 44.8094, "revenueEstimate": 70198540092_i64},
+            {"date": "2026-12-17"},
+        ]});
+        assert_eq!(
+            next_earnings_text(&calendar, today).unwrap(),
+            "expected 2027-03-16 (in 80 days), after the close\n\
+             Estimated earnings per share: 44.81\nEstimated revenue: 70.20 billion"
+        );
+        assert!(next_earnings_text(&json!({"earningsCalendar": []}), today).is_none());
+
+        let ratings = json!([
+            {"period": "2026-11-01", "buy": 1},
+            {"period": "2026-12-01", "strongBuy": 18, "buy": 34, "hold": 5},
+        ]);
+        assert_eq!(
+            ratings_text(&ratings).unwrap(),
+            "18 strong buy, 34 buy, 5 hold, 0 sell, 0 strong sell (2026-12)"
+        );
+        assert!(ratings_text(&json!([])).is_none());
+
+        let stock = json!({"metric": {"peTTM": 10.1156, "grossMarginTTM": 80.72}});
+        assert_eq!(
+            valuation_text(&stock).unwrap(),
+            "last 12 months\nPrice / earnings: 10.12\nGross margin: 80.72%"
+        );
+        // Funds have price figures only.
+        assert!(valuation_text(&json!({"metric": {"beta": 6.2}})).is_none());
+    }
+
+    /// Prints both new panels: `cargo test live_outlook -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the network and API keys, and uses FMP calls"]
+    fn live_outlook() {
+        let client = FinnhubClient::from_env().unwrap();
+        let tickers = std::env::var("ROMINALS_TEST_TICKERS").unwrap_or_else(|_| "NVDA".into());
+        for ticker in tickers.split(',') {
+            println!("== {ticker}\n{}\n", client.outlook(ticker).unwrap());
+        }
+        println!("{}\n", fmp::market_backdrop().unwrap());
+        println!("FMP calls left: {:?}", fmp::calls_left());
     }
 
     #[test]

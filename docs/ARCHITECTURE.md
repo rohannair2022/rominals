@@ -42,7 +42,8 @@ rominals/
 │       │   └── view.rs            # ratatui rendering
 │       └── api/
 │           ├── yahoo.rs           # Yahoo fetch + candle parsing + analysis context
-│           ├── finnhub.rs         # Finnhub client + 12 datasets + scoped context
+│           ├── finnhub.rs         # Finnhub client + 14 datasets + scoped context
+│           ├── fmp.rs             # rates, sectors, price targets; saved answers and call counter
 │           ├── news.rs            # typed news items, from Finnhub and the feeds
 │           ├── feeds.rs           # RSS/Atom polling and parsing, check-feeds
 │           ├── edgar.rs           # SEC filings of the AI companies
@@ -77,7 +78,7 @@ flowchart LR
 
     QA --> YT[Yahoo fetch sub-thread]
     QA --> FF[finnhub::fetch_finnhub_snapshot]
-    FF --> FE1[12 Finnhub endpoints]
+    FF --> FE1[15 Finnhub endpoints]
     FF --> FE2[optional link scraping + truncation]
 
     QA --> GN[google_news topic + company searches]
@@ -113,7 +114,7 @@ flowchart LR
 | Model preload thread (optional)    | Rust thread                                | `queue_model_preload`    | Starts or connects to the model server when the app starts with no ticker               | Runs in background once              |
 | Analysis request thread            | Rust thread per explicit fetch             | `queue_analysis_request` | Orchestrates the fetches and headline screening, then the analysis workers              | One per explicit analysis trigger    |
 | Yahoo sub-thread (inside analysis) | Rust thread                                | Analysis thread          | Fetches Yahoo snapshot concurrently                                                     | Runs in parallel with Finnhub fetch  |
-| Finnhub fetch path                 | Analysis thread itself                     | Analysis thread          | Calls 12 Finnhub endpoints, builds macro/micro context, optional URL snippet extraction | Sequential in current implementation |
+| Finnhub fetch path                 | Analysis thread itself                     | Analysis thread          | Calls 15 Finnhub endpoints, builds macro/micro context, optional URL snippet extraction | Sequential in current implementation |
 | Google News topic thread           | Rust thread                                | Analysis thread          | Searches 30 topics, cached for 15 minutes                                               | Two searches at a time               |
 | Headline screening                 | Rust threads                               | `google_news::screen`    | Asks the model to score each candidate story                                            | Up to four at a time                 |
 | Market Movers watcher              | Rust thread per ticker load                | Analysis thread          | Checks the company and five topics for new stories every minute                         | Stops when another ticker is loaded  |
@@ -143,7 +144,7 @@ sequenceDiagram
         YT-->>AT: YahooComplete(result)
     and
         AT->>FH: fetch_finnhub_snapshot(symbol)
-        FH->>FH: 12 endpoint calls (serial)
+        FH->>FH: 15 endpoint calls (serial), FMP alongside
         FH->>FH: build macro/micro context
         FH->>FH: optional URL snippet enrichment
         FH-->>AT: FinnhubComplete(result)

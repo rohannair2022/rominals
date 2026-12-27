@@ -16,6 +16,7 @@ If confidence is not **High**, add an item to the research queue.
 
 | Date | Change summary | Files touched | Confidence | Uncertainty |
 |---|---|---|---|---|
+| 2026-12-26 | Added the Outlook panel (next earnings, ratings, valuation, price target) and the Macro Data panel (yields, economy, sectors), with an FMP client that saves answers and counts calls. | `backend_rominals/src/api/fmp.rs`, `backend_rominals/src/api/finnhub.rs`, `backend_rominals/src/tui/` | High | Whether FMP counts refused (402) calls is unknown; they are counted here. |
 | 2026-12-23 | Shortened the README, added a current AAPL screenshot, moved settings to `docs/CONFIGURATION.md`, and brought the architecture doc and these notes up to date. | `README.md`, `docs/` | High | macOS and Linux setup steps were not run. |
 | 2026-12-23 | Committed ask mode (terminal chat) and alerts mode (scores news for AI-cycle impact, sends to WhatsApp through OpenClaw). | `backend_rominals/src/ask.rs`, `backend_rominals/src/alerts/`, `backend_rominals/src/api/news.rs`, `backend_rominals/src/api/openclaw.rs` | Medium | Unit tests pass; the quality of the model's scores is not measured. |
 | 2026-12-23 | Committed Market Movers: Google News headlines filtered by publisher and scored by the local model, with checks every minute. | `backend_rominals/src/api/google_news.rs`, `backend_rominals/src/tui/mod.rs` | Medium | Google's `robots.txt` disallows automated access and it may block the feed. |
