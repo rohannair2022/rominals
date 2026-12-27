@@ -55,14 +55,22 @@ pub(crate) enum Concept {
     /// Without the part due within a year.
     LongTermDebt,
     LongTermDebtDue,
+    /// Both parts together.
+    AllLongTermDebt,
     /// Commercial paper and bank loans.
     ShortTermDebt,
     Assets,
     Equity,
+    /// With the part of other owners of its subsidiaries.
+    AllEquity,
     GrossProfit,
     CostOfSales,
+    /// Selling and administration together, and each alone.
     Overhead,
+    Selling,
+    Administration,
     Investments,
+    LongInvestments,
     CurrentAssets,
     CurrentLiabilities,
     Liabilities,
@@ -106,7 +114,9 @@ impl Concept {
             | Self::InterestExpense
             | Self::GrossProfit
             | Self::CostOfSales
-            | Self::Overhead => Kind::Flow,
+            | Self::Overhead
+            | Self::Selling
+            | Self::Administration => Kind::Flow,
             Self::DilutedShares | Self::SharesOutstanding => Kind::AverageShares,
             _ => Kind::Balance,
         }
@@ -168,7 +178,22 @@ impl Concept {
                 "LongTermDebtCurrent",
                 "LongTermDebtAndCapitalLeaseObligationsCurrent",
             ],
-            Self::ShortTermDebt => &["ShortTermBorrowings", "CommercialPaper"],
+            Self::AllLongTermDebt => &[
+                "LongTermDebt",
+                "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+            ],
+            Self::ShortTermDebt => &[
+                "ShortTermBorrowings",
+                "NotesAndLoansPayable",
+                "CommercialPaper",
+            ],
+            Self::Selling => &["SellingAndMarketingExpense"],
+            Self::Administration => &["GeneralAndAdministrativeExpense"],
+            Self::LongInvestments => &["MarketableSecuritiesNoncurrent"],
+            Self::AllEquity => &[
+                "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+                "Equity",
+            ],
             Self::GrossProfit => &["GrossProfit"],
             Self::CostOfSales => &[
                 "CostOfRevenue",
@@ -544,6 +569,64 @@ impl CompanyFacts {
             .filter(|other| other.value == fact.value && other.filed >= old)
             .map(|other| other.filed)
             .min()
+    }
+
+    /// The figure for a day, or for the fiscal year that ended on it.
+    pub(crate) fn on(&self, concept: Concept, end: NaiveDate, as_of: NaiveDate) -> Option<&Fact> {
+        concept
+            .tags()
+            .iter()
+            .find_map(|tag| self.under(tag, concept, end, as_of))
+    }
+
+    /// The figures for two days or years, under the same tag.
+    pub(crate) fn pair(
+        &self,
+        concept: Concept,
+        now: NaiveDate,
+        before: NaiveDate,
+        as_of: NaiveDate,
+    ) -> Option<(&Fact, &Fact)> {
+        concept.tags().iter().find_map(|tag| {
+            self.under(tag, concept, now, as_of)
+                .zip(self.under(tag, concept, before, as_of))
+        })
+    }
+
+    fn under(
+        &self,
+        tag: &str,
+        concept: Concept,
+        end: NaiveDate,
+        as_of: NaiveDate,
+    ) -> Option<&Fact> {
+        let unit = match concept.kind() {
+            Kind::AverageShares => "shares".to_string(),
+            _ => self.currency(as_of)?,
+        };
+        self.series(tag, &unit, as_of)
+            .into_iter()
+            .filter(|fact| (fact.end - end).num_days().abs() <= BOUNDARY_DAYS)
+            .filter(|fact| match concept.kind() {
+                Kind::Balance => fact.start.is_none(),
+                _ => fact.is_year(),
+            })
+            .max_by_key(|fact| fact.filed)
+    }
+
+    /// The days on which accounts were filed, oldest first.
+    pub(crate) fn filing_days(&self, as_of: NaiveDate) -> Vec<NaiveDate> {
+        let mut days: Vec<NaiveDate> = MAIN_FLOWS
+            .iter()
+            .flat_map(|concept| concept.tags())
+            .filter_map(|tag| self.facts.get(*tag))
+            .flatten()
+            .filter(|fact| fact.filed <= as_of)
+            .map(|fact| fact.filed)
+            .collect();
+        days.sort();
+        days.dedup();
+        days
     }
 
     /// Whether a shorter stretch can be taken off `long`: both restated or
