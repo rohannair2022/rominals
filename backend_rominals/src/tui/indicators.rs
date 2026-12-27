@@ -200,7 +200,8 @@ pub(crate) fn verdict(candles: &[Candle]) -> Option<(Verdict, String)> {
 }
 
 /// A moment when the indicators lined up for a rise. It means "look now",
-/// not "buy": in a test on 12 stocks these did no better than chance.
+/// not "buy": in tests on daily and shorter candles these did no better than
+/// chance (`evalstats::evidence_for`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct EntrySetup {
     pub(crate) timestamp: i64,
@@ -213,7 +214,7 @@ const SETUP_CANDLES: usize = 5;
 /// The newest recent setup that still holds: MACD crossed above its signal
 /// while EMA 9 was above EMA 21, the price above EMA 9 and RSI from 40 to 70.
 /// It ends early if the trend or MACD turns down.
-pub(super) fn entry_setup(finished: &[Candle]) -> Option<EntrySetup> {
+pub(crate) fn entry_setup(finished: &[Candle]) -> Option<EntrySetup> {
     let rising = |count: usize| {
         let candles = &finished[..count];
         let closes = closes(candles);

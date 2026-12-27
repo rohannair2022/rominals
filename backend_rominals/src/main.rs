@@ -4,6 +4,7 @@ mod api;
 mod ask;
 mod db;
 mod env;
+mod evalstats;
 mod facts;
 mod forecast;
 mod guard;
