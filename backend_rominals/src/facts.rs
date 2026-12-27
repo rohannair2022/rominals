@@ -344,14 +344,16 @@ impl Builder<'_> {
             ),
             Err(_) => self.miss("analysts' price target"),
         }
-        if let Some(estimate) = &forecast.estimate {
+        if let Some(estimate) = &forecast.estimate
+            && let Some((low, high)) = estimate.range
+        {
+            // Not validated, so it must not count for or against the stock.
             self.micro(
-                lean_of(gap(estimate.price), (-5.0, 10.0)),
+                Lean::Neutral,
                 "app's estimate",
                 format!(
-                    "The app's own rough 12-month estimate is {:.2}, {}, with {}",
-                    estimate.price,
-                    words(estimate.price),
+                    "The app's own 12-month estimate is {} and goes from {low:.2} to {high:.2}, with {}",
+                    forecast.validation.label(),
                     estimate.why
                 ),
             );

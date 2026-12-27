@@ -901,13 +901,18 @@ fn forecast_lines(forecast: &Forecast, now: Option<f64>, width: usize) -> Vec<Li
                 "FUNDAMENTALS",
                 estimate.price,
                 estimate.range,
-                "about 8 in 10",
+                forecast.validation.label(),
             ),
-            None => missing("FUNDAMENTALS", "Not enough earnings or sales estimates"),
+            None => missing("FUNDAMENTALS", "Not enough estimates or price history"),
         },
     ];
     if let Some(combined) = forecast.combined() {
-        lines.push(row("AVERAGE", combined, None, ""));
+        lines.push(row(
+            "AVERAGE",
+            combined,
+            forecast.combined_range(),
+            forecast.validation.label(),
+        ));
     }
     if let Some(ratings) = forecast.ratings {
         lines.push(Line::from(vec![
@@ -927,7 +932,7 @@ fn forecast_lines(forecast: &Forecast, now: Option<f64>, width: usize) -> Vec<Li
     if let Some(estimate) = &forecast.estimate {
         add(&format!("Fundamentals: {}.", estimate.why), VALUE);
         add(
-            "A rough guide: in past tests it was typically 15% off after a year.",
+            &format!("Not validated. {}", forecast.validation.reason()),
             DIM,
         );
     }
@@ -1287,6 +1292,7 @@ pub(super) mod tests {
             assert!(screen.contains("PRICE FORECAST  12 MONTHS"), "{screen}");
             assert!(screen.contains("130.00    +30%  90.00-160.00 lowest-highest"));
             assert!(screen.contains("30 buy  8 hold  2 sell"));
+            assert!(screen.contains("not validated"), "{screen}");
         }
         let screen = screen_at(&app, 160, 45);
         assert!(screen.contains("AVERAGE") && screen.contains("steady"));
