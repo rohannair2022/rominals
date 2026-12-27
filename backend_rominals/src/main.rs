@@ -8,6 +8,7 @@ mod facts;
 mod forecast;
 mod guard;
 mod holdings;
+mod journal;
 mod portfolio;
 mod quant;
 mod technical;

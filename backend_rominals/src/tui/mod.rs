@@ -3,6 +3,7 @@ pub(crate) mod candles;
 pub(crate) mod controls;
 mod datasets;
 pub(crate) mod indicators;
+mod journal_tab;
 mod keymap;
 mod palette;
 mod portfolio_tab;
@@ -1152,7 +1153,7 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
             for change in app.book_changes.drain(..) {
                 let _ = book.send(change);
             }
-            if app.active_tab != MainTab::Portfolio {
+            if !matches!(app.active_tab, MainTab::Portfolio | MainTab::Journal) {
                 portfolio_asked = None;
             } else if portfolio_asked.is_none_or(|time| time.elapsed() >= PORTFOLIO_INTERVAL) {
                 portfolio_asked = Some(Instant::now());

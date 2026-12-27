@@ -404,6 +404,10 @@ impl Book {
         db::open_default().map(Self::new)
     }
 
+    pub(crate) fn db(&self) -> &Connection {
+        &self.db
+    }
+
     pub(crate) fn trades(&self) -> rusqlite::Result<Vec<Trade>> {
         self.db
             .prepare(

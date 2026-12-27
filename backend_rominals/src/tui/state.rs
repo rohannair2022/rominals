@@ -52,6 +52,7 @@ pub(crate) enum MainTab {
     Analysts,
     Radar,
     Portfolio,
+    Journal,
     Summary,
 }
 
@@ -149,6 +150,7 @@ pub(crate) struct App {
     /// The user's positions; `None` until the tab is first opened.
     pub(crate) portfolio: Option<Result<Report, String>>,
     pub(crate) trade_selected: usize,
+    pub(crate) journal_scroll: u16,
     /// Delete was pressed once on this trade.
     pub(crate) trade_to_remove: Option<i64>,
     /// Set by the keys; the main loop passes them to the book.
@@ -240,6 +242,7 @@ impl Default for App {
             quote_in_flight: None,
             portfolio: None,
             trade_selected: 0,
+            journal_scroll: 0,
             trade_to_remove: None,
             book_changes: Vec::new(),
             trail: Vec::new(),
@@ -524,6 +527,7 @@ impl App {
         match self.active_tab {
             MainTab::Summary => Some(&mut self.summary.scroll),
             MainTab::Technical => Some(&mut self.technical_scroll),
+            MainTab::Journal => Some(&mut self.journal_scroll),
             MainTab::Watchlist | MainTab::Analysts | MainTab::Radar | MainTab::Portfolio => None,
             MainTab::Market => self
                 .active_finnhub_dataset_mut()

@@ -4,7 +4,9 @@
 
 use super::state::{App, MainTab};
 use crate::api::yahoo::CandleRange;
-use crate::portfolio::{Trade, parse_trade};
+use crate::holdings::Change;
+use crate::journal;
+use crate::portfolio::parse_trade;
 use chrono::Local;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -136,6 +138,14 @@ pub(crate) const BINDINGS: &[Binding] = &[
         Some("Portfolio"),
     ),
     bind(
+        Command::Tab(MainTab::Journal),
+        "CTRL+K",
+        ctrl('k'),
+        "Journal: theses, catalysts and outcomes",
+        &["JRNL", "JOURNAL", "THESES"],
+        None,
+    ),
+    bind(
         Command::Refresh,
         "CTRL+R",
         ctrl('r'),
@@ -248,6 +258,10 @@ pub(crate) const OTHER_KEYS: &[(&str, &str)] = &[
         "BUY 10 AAPL 190.50",
         "In the palette: write a trade down (or SELL)",
     ),
+    (
+        "THESIS AAPL ...",
+        "In the palette: write down a view (then CLOSE AAPL)",
+    ),
     ("DELETE", "Remove the selected stock, or trade (twice)"),
     ("ESC", "Close this or the palette; otherwise quit"),
     ("CTRL+C", "Quit"),
@@ -269,8 +283,8 @@ pub(crate) fn command_for(event: &KeyEvent) -> Option<Command> {
 pub(crate) struct Entry {
     pub(crate) ticker: Option<String>,
     pub(crate) command: Option<Command>,
-    /// Writes this trade down.
-    pub(crate) trade: Option<Trade>,
+    /// Writes a trade or a thesis down.
+    pub(crate) change: Option<Change>,
     pub(crate) label: String,
     pub(crate) key: &'static str,
 }
@@ -332,7 +346,7 @@ fn commands(query: &str, ticker: Option<&str>) -> Vec<(i32, Entry)> {
                 Entry {
                     ticker: ticker.map(str::to_string),
                     command: Some(binding.command),
-                    trade: None,
+                    change: None,
                     label,
                     key: if ticker.is_none() { binding.key } else { "" },
                 },
@@ -347,7 +361,7 @@ fn load(ticker: &str, detail: &str) -> Entry {
     Entry {
         ticker: Some(ticker.to_string()),
         command: None,
-        trade: None,
+        change: None,
         label: format!("{ticker:<8} {detail}"),
         key: "",
     }
@@ -359,7 +373,7 @@ fn trade_row(query: &str) -> Option<Entry> {
     if !["BUY", "BOUGHT", "SELL", "SOLD"].contains(&first) || first == query {
         return None;
     }
-    let (trade, label) = match parse_trade(query, Local::now().date_naive()) {
+    let (change, label) = match parse_trade(query, Local::now().date_naive()) {
         Ok(trade) => {
             let side = if trade.shares > 0.0 { "bought" } else { "sold" };
             let mut label = format!(
@@ -373,14 +387,42 @@ fn trade_row(query: &str) -> Option<Entry> {
                 label += &format!(", fee {}", trade.fee);
             }
             label += &format!(", {} (no order is placed)", trade.day);
-            (Some(trade), label)
+            (Some(Change::Record(trade)), label)
         }
         Err(problem) => (None, problem),
     };
     Some(Entry {
         ticker: None,
         command: None,
-        trade,
+        change,
+        label,
+        key: "",
+    })
+}
+
+/// The same for `THESIS AAPL ...` and `CLOSE AAPL ...`, in the user's own
+/// capitals.
+fn journal_row(typed: &str) -> Option<Entry> {
+    let (word, _) = typed.trim_start().split_once(' ')?;
+    let read = match word.to_uppercase().as_str() {
+        "THESIS" => journal::parse_thesis(typed).map(|draft| {
+            let label = format!("Write down this thesis on {}", draft.ticker);
+            (Change::Write(draft), label)
+        }),
+        "CLOSE" => journal::parse_close(typed).map(|(ticker, outcome)| {
+            let label = format!("Close the thesis on {ticker}: {outcome}");
+            (Change::Close { ticker, outcome }, label)
+        }),
+        _ => return None,
+    };
+    let (change, label) = match read {
+        Ok((change, label)) => (Some(change), label),
+        Err(problem) => (None, problem),
+    };
+    Some(Entry {
+        ticker: None,
+        command: None,
+        change,
         label,
         key: "",
     })
@@ -389,7 +431,7 @@ fn trade_row(query: &str) -> Option<Entry> {
 /// The palette's rows for what has been typed, best first.
 pub(crate) fn entries(app: &App, typed: &str) -> Vec<Entry> {
     let query = typed.trim().to_uppercase();
-    if let Some(row) = trade_row(&query) {
+    if let Some(row) = trade_row(&query).or_else(|| journal_row(typed)) {
         return vec![row];
     }
     let known = |ticker: &str| {

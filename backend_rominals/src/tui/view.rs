@@ -2,6 +2,7 @@ use super::analysts_tab;
 use super::candles;
 use super::datasets::{dataset_lines, prose_lines, short_title, wrap};
 use super::indicators::{self, Curve, Overlay, Verdict};
+use super::journal_tab;
 use super::palette;
 use super::portfolio_tab;
 use super::radar;
@@ -1041,6 +1042,8 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
         Span::raw(" "),
         tab(" PORTFOLIO ", MainTab::Portfolio),
         Span::raw(" "),
+        tab(" JOURNAL ", MainTab::Journal),
+        Span::raw(" "),
         tab(summary_title, MainTab::Summary),
     ]);
     if let Some(ticker) = app.unseen_moves.last()
@@ -1206,6 +1209,7 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
         MainTab::Analysts => analysts_tab::render_tab(frame, app, body),
         MainTab::Radar => radar::render_tab(frame, app, body),
         MainTab::Portfolio => portfolio_tab::render_tab(frame, app, body),
+        MainTab::Journal => journal_tab::render_tab(frame, app, body),
         MainTab::Summary => render_summary_tab(frame, app, body),
     }
     frame.render_widget(Paragraph::new(status_line(app)), status);

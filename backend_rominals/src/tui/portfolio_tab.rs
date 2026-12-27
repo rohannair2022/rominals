@@ -64,12 +64,13 @@ fn count(shares: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn position_line(row: &Row) -> Line<'static> {
+/// Average cost and value make way on a narrow screen.
+fn position_line(row: &Row, wide: bool) -> Line<'static> {
     let position = &row.position;
     let price = row.price.as_ref();
     let now = price.map(|price| price.now);
     let day = price.and_then(|price| price.day_percent);
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(format!("{:<9}", position.ticker), theme::bold(AMBER)),
         value(cell(Some(count(position.shares)), 10)),
         value(cell(position.average_cost().map(money), 12)),
@@ -80,7 +81,12 @@ fn position_line(row: &Row) -> Line<'static> {
         signed_cell(now.and_then(|now| position.gain_share(now)), 9, percent),
         value(cell(row.weight.map(|w| format!("{:.1}%", w * 100.0)), 8)),
         dim(format!("  {}", position.currency)),
-    ])
+    ];
+    if !wide {
+        spans.remove(5);
+        spans.remove(2);
+    }
+    Line::from(spans)
 }
 
 fn rate_text(rate: &Rate) -> String {
@@ -106,33 +112,33 @@ fn total_lines(total: &Total, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(vec![
             Span::styled(format!("IN {:<5}", total.currency), theme::bold(AMBER)),
-            value(cell(total.value.map(money), 14)),
+            value(cell(total.value.map(money), 21)),
         ]),
         Line::from(vec![
-            label(format!("{:<18}", "Not yet taken")),
+            label(format!("{:<15}", "Not yet taken")),
             signed_cell(gain, 14, signed_money),
         ]),
         Line::from(vec![
-            label(format!("{:<18}", "Taken")),
+            label(format!("{:<15}", "Taken")),
             signed_cell(total.realised, 14, signed_money),
         ]),
         Line::from(vec![
-            label(format!("{:<18}", "Time-weighted")),
+            label(format!("{:<15}", "Time-weighted")),
             rate(total.time_weighted.as_ref()),
         ]),
         Line::from(vec![
-            label(format!("{:<18}", "SPY, same days")),
+            label(format!("{:<15}", "SPY, same days")),
             match total.market {
                 Some(market) => Span::styled(percent(market), theme::signed(market)),
                 None => dim("n/a"),
             },
             match ahead {
-                Some(ahead) => value(format!("  you {:+.1} points", ahead * 100.0)),
+                Some(ahead) => value(format!("  you {:+.1}", ahead * 100.0)),
                 None => dim(""),
             },
         ]),
         Line::from(vec![
-            label(format!("{:<18}", "Money-weighted")),
+            label(format!("{:<15}", "Money-weighted")),
             match &total.money_weighted {
                 Ok(money) => rate(Some(money)),
                 Err(why) => dim(format!("n/a: {why}")),
@@ -200,13 +206,14 @@ pub(super) fn render_tab(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let wide = area.width >= 100;
+    let wide = area.width >= 106;
+    let halves = area.width >= 78;
     let list = report.rows.len() as u16 + 2;
     let [top, middle, bottom] = rows(
         area,
         [
             Constraint::Length(list.clamp(3, (area.height / 2).max(3))),
-            Constraint::Length(if wide { 7 } else { 14 }),
+            Constraint::Length(if halves { 7 } else { 14 }),
             Constraint::Min(0),
         ],
     );
@@ -216,12 +223,19 @@ pub(super) fn render_tab(frame: &mut Frame, app: &App, area: Rect) {
         &format!("PORTFOLIO  {} HELD", report.rows.len()),
         dim(format!("YAHOO {time}  may be delayed ")).into(),
     );
-    let heads = format!(
-        "{:<9}{:>10}{:>12}{:>12}{:>8}{:>14}{:>14}{:>9}{:>8}",
-        "TICKER", "SHARES", "AVG COST", "PRICE", "TODAY", "VALUE", "GAIN", "GAIN %", "WEIGHT"
-    );
+    let heads = if wide {
+        format!(
+            "{:<9}{:>10}{:>12}{:>12}{:>8}{:>14}{:>14}{:>9}{:>8}",
+            "TICKER", "SHARES", "AVG COST", "PRICE", "TODAY", "VALUE", "GAIN", "GAIN %", "WEIGHT"
+        )
+    } else {
+        format!(
+            "{:<9}{:>10}{:>12}{:>8}{:>14}{:>9}{:>8}",
+            "TICKER", "SHARES", "PRICE", "TODAY", "GAIN", "GAIN %", "WEIGHT"
+        )
+    };
     let mut lines = vec![Line::from(label(heads))];
-    lines.extend(report.rows.iter().map(position_line));
+    lines.extend(report.rows.iter().map(|row| position_line(row, wide)));
     if usize::from(body.height) < lines.len() && body.height > 1 {
         let hidden = lines.len() - usize::from(body.height) + 1;
         lines.truncate(usize::from(body.height) - 1);
@@ -240,7 +254,7 @@ pub(super) fn render_tab(frame: &mut Frame, app: &App, area: Rect) {
         "TOTALS",
         dim(format!("{to}dividends left out on both sides ")).into(),
     );
-    let halves: [Rect; 2] = if wide {
+    let halves: [Rect; 2] = if halves {
         ratatui::layout::Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)])
             .spacing(2)
             .areas(body)

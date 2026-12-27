@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 /// Longest thing that can be typed in the palette.
-const MAX_QUERY: usize = 60;
+const MAX_QUERY: usize = 400;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Popup {
@@ -75,7 +75,7 @@ pub(crate) fn handle(app: &mut App, key: &KeyEvent) -> Outcome {
                     let chosen = entries.into_iter().nth((*selected).min(last));
                     // A row that only explains a problem can't be chosen.
                     let does = |entry: &Entry| {
-                        entry.ticker.is_some() || entry.command.is_some() || entry.trade.is_some()
+                        entry.ticker.is_some() || entry.command.is_some() || entry.change.is_some()
                     };
                     if let Some(entry) = chosen.filter(does) {
                         app.popup = Popup::None;
@@ -141,9 +141,13 @@ fn render_palette(frame: &mut Frame, app: &App, query: &str, selected: usize) {
         dim("↑↓ choose  ENTER go  ESC close ").into(),
     );
     let [input, list] = rows(body, [Constraint::Length(2), Constraint::Min(0)]);
+    // The end of a long line, where the typing is.
+    let room = usize::from(input.width).saturating_sub(4);
+    let hidden = query.chars().count().saturating_sub(room);
+    let shown: String = query.chars().skip(hidden).collect();
     let mut typed = vec![
         label("> "),
-        Span::styled(query.to_string(), theme::bold(YELLOW)),
+        Span::styled(shown, theme::bold(YELLOW)),
         Span::styled("█", theme::fg(YELLOW)),
     ];
     if query.is_empty() {

@@ -75,4 +75,6 @@ fn preview_screens() {
     app.set_portfolio(Ok(crate::holdings::tests::sample()));
     app.toggle(super::state::MainTab::Portfolio);
     save(&app, "portfolio");
+    app.toggle(super::state::MainTab::Journal);
+    save(&app, "journal");
 }

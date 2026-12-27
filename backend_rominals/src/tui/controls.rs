@@ -57,9 +57,12 @@ fn choose<F>(app: &mut App, entry: Entry, fetch_quote: F) -> bool
 where
     F: Fn(&mut App, &str, bool),
 {
-    if let Some(trade) = entry.trade {
-        app.active_tab = MainTab::Portfolio;
-        app.book_changes.push(Change::Record(trade));
+    if let Some(change) = entry.change {
+        app.active_tab = match change {
+            Change::Write(_) | Change::Close { .. } => MainTab::Journal,
+            _ => MainTab::Portfolio,
+        };
+        app.book_changes.push(change);
         return true;
     }
     let Some(ticker) = entry.ticker else {

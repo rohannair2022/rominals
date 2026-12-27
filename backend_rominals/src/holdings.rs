@@ -2,6 +2,7 @@
 //! and US dollars, and how they did against SPY.
 
 use crate::api::yahoo::{self, CandleRange, DailyHistory, percent_change};
+use crate::journal::{self, Draft, Thesis};
 use crate::portfolio::{
     Book, Concentration, Flow, Position, Rate, Trade, concentration, money_weighted, positions,
     price_warning, time_weighted, value_history,
@@ -20,6 +21,12 @@ const OLDEST_CLOSE_DAYS: u64 = 7;
 pub(crate) enum Change {
     Record(Trade),
     Remove(i64),
+    Write(Draft),
+    /// Closes the open thesis on a stock, with what happened.
+    Close {
+        ticker: String,
+        outcome: String,
+    },
     /// The tab was opened: work the numbers out again.
     Look,
 }
@@ -64,6 +71,24 @@ pub(crate) struct Report {
     /// The last finished day the returns include.
     pub(crate) returns_to: Option<NaiveDate>,
     pub(crate) at: i64,
+    pub(crate) today: NaiveDate,
+    pub(crate) theses: Vec<Thesis>,
+    /// Prices now of the stocks with an open thesis.
+    pub(crate) thesis_prices: HashMap<String, f64>,
+    /// SPY's closes, oldest first.
+    pub(crate) market: Vec<(NaiveDate, f64)>,
+}
+
+impl Report {
+    /// How SPY moved from the last close before or on `from` to that of `to`.
+    pub(crate) fn market_change(&self, from: NaiveDate, to: NaiveDate) -> Option<f64> {
+        let on = |day: NaiveDate| {
+            let after = self.market.partition_point(|(date, _)| *date <= day);
+            let (date, close) = self.market.get(after.checked_sub(1)?)?;
+            (*date + Days::new(OLDEST_CLOSE_DAYS) >= day).then_some(*close)
+        };
+        Some(on(to)? / on(from)? - 1.0)
+    }
 }
 
 #[derive(Default)]
@@ -272,14 +297,25 @@ pub(crate) fn report(
         problems,
         returns_to: ends.into_iter().flatten().max(),
         at,
+        today,
+        theses: Vec::new(),
+        thesis_prices: HashMap::new(),
+        market: prices
+            .daily
+            .get(MARKET)
+            .map(|history| {
+                let closes = history.bars.iter();
+                closes.map(|bar| (bar.date, bar.candle.close)).collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
 /// Asks Yahoo for what the trades need: a day's quote for each stock held, and
 /// the daily history, which is shared with the rest of the dashboard.
-fn fetch(trades: &[Trade]) -> Prices {
+fn fetch(trades: &[Trade], theses: &[Thesis]) -> Prices {
     let mut tickers: BTreeSet<String> = trades.iter().map(|trade| trade.ticker.clone()).collect();
-    let held: BTreeSet<String> = positions(trades)
+    let mut held: BTreeSet<String> = positions(trades)
         .unwrap_or_default()
         .into_iter()
         .filter(|position| position.shares > 0.0)
@@ -294,6 +330,8 @@ fn fetch(trades: &[Trade]) -> Prices {
         }
     }
     tickers.insert(MARKET.to_string());
+    let open = theses.iter().filter(|thesis| thesis.outcome.is_none());
+    held.extend(open.map(|thesis| thesis.draft.ticker.clone()));
     let mut prices = Prices::default();
     for ticker in tickers.iter().chain(&rates) {
         if let Ok(history) = yahoo::fetch_daily_history(ticker) {
@@ -328,19 +366,41 @@ pub(crate) fn run(asked: &Receiver<Change>, send: impl Fn(Result<Report, String>
     while let Ok(change) = asked.recv() {
         let work = || -> Result<Report, String> {
             let book = Book::open_default().map_err(|err| err.to_string())?;
+            let now = Local::now();
+            let price_of = |ticker: &str| {
+                let quote = yahoo::fetch_quote_snapshot(ticker, CandleRange::Day).ok()?;
+                quote.meta.regular_market_price
+            };
             match &change {
                 Change::Record(trade) => book.record(trade)?,
                 Change::Remove(id) => book.remove(*id)?,
+                Change::Write(draft) => {
+                    journal::write(book.db(), draft, price_of(&draft.ticker), now.timestamp())?
+                }
+                Change::Close { ticker, outcome } => journal::close(
+                    book.db(),
+                    ticker,
+                    outcome,
+                    price_of(ticker),
+                    now.timestamp(),
+                )?,
                 Change::Look => {}
             }
             let trades = book.trades().map_err(|err| err.to_string())?;
-            let prices = if trades.is_empty() {
+            let theses = journal::load(book.db()).map_err(|err| err.to_string())?;
+            let prices = if trades.is_empty() && theses.is_empty() {
                 Prices::default()
             } else {
-                fetch(&trades)
+                fetch(&trades, &theses)
             };
-            let now = Local::now();
-            report(trades, &prices, now.date_naive(), now.timestamp())
+            let mut report = report(trades, &prices, now.date_naive(), now.timestamp())?;
+            report.theses = theses;
+            report.thesis_prices = prices
+                .now
+                .iter()
+                .map(|(ticker, price)| (ticker.clone(), price.now))
+                .collect();
+            Ok(report)
         };
         if !send(work()) {
             return;
@@ -419,7 +479,32 @@ pub(crate) mod tests {
         prices.now.insert("AAPL".into(), price(130.0, "USD"));
         prices.now.insert("RY.TO".into(), price(156.0, "CAD"));
         prices.now.insert("USDCAD=X".into(), price(1.5, "CAD"));
-        report(trades, &prices, today, 1_798_120_000).unwrap()
+        let mut report = report(trades, &prices, today, 1_798_120_000).unwrap();
+        let draft = crate::journal::parse_thesis(crate::journal::EXAMPLE).unwrap();
+        // Noon in UTC, so that every time zone but the last few has the 20th.
+        let at = day("2026-12-20").and_hms_opt(12, 0, 0).unwrap().and_utc();
+        report.theses = vec![
+            Thesis {
+                id: 2,
+                written_at: at.timestamp(),
+                price: Some(100.0),
+                draft: draft.clone(),
+                outcome: None,
+            },
+            Thesis {
+                id: 1,
+                written_at: at.timestamp(),
+                price: Some(100.0),
+                draft,
+                outcome: Some(crate::journal::Outcome {
+                    text: "Services grew 4%: wrong".to_string(),
+                    at: at.timestamp() + 2 * 86_400,
+                    price: Some(80.0),
+                }),
+            },
+        ];
+        report.thesis_prices.insert("AAPL".to_string(), 130.0);
+        report
     }
 
     fn close(a: f64, b: f64) {
