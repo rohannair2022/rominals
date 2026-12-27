@@ -5,6 +5,7 @@ mod ask;
 mod env;
 mod facts;
 mod forecast;
+mod fundamentals;
 mod guard;
 mod quant;
 mod technical;
