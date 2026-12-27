@@ -453,8 +453,14 @@ impl CompanyFacts {
                 .min()
         };
         let seen_since = |fact: &Fact, day: NaiveDate| fact.filed >= day;
+        // The shorter stretch of last year is only filed again with this
+        // year's report, up to a year after the full year was restated.
+        let followed = |day: NaiveDate| {
+            changed(long)
+                .is_some_and(|first| (0..=*YEAR_DAYS.end()).contains(&(day - first).num_days()))
+        };
         changed(long).is_none_or(|day| seen_since(short, day))
-            && changed(short).is_none_or(|day| seen_since(long, day))
+            && changed(short).is_none_or(|day| seen_since(long, day) || followed(day))
     }
 
     /// `long` without `short`, which starts on the same day.
@@ -958,6 +964,10 @@ mod tests {
         assert_eq!(trailing("2009-10-27").unwrap().value / 1e6, 5704.0);
         // 8,235 + 3,378 - 2,255, all on the new basis.
         assert_eq!(trailing("2010-01-25").unwrap().value / 1e6, 9358.0);
+        // The nine months of 2009 were only filed again in July:
+        // 8,235 + 9,705 - 5,703.
+        let july = trailing("2010-07-21").unwrap();
+        assert_eq!(july.value / 1e6, 12_237.0);
     }
 
     #[test]
