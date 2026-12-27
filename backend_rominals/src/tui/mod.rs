@@ -3,6 +3,7 @@ pub(crate) mod controls;
 mod datasets;
 pub(crate) mod indicators;
 mod state;
+mod technical;
 mod theme;
 mod view;
 mod watchlist;
@@ -18,7 +19,12 @@ use crate::api::mlx::{
 };
 use crate::api::news;
 use crate::api::news_store::NewsStore;
-use crate::api::yahoo::{CandleRange, QuoteSnapshot, build_analysis_context, fetch_quote_snapshot};
+use crate::api::yahoo::{
+    CandleRange, QuoteSnapshot, build_analysis_context, fetch_daily_history, fetch_quote_snapshot,
+};
+use crate::forecast::Forecast;
+use crate::quant::{self, Outlook};
+use crate::technical::{BENCHMARK, Earnings, Facts, Summary, analyze, summarize};
 use crate::watch::notes::{self, ChartNote, NotesRequest};
 use crate::watch::{self, WatchEvent};
 use chrono::{Local, Utc};
@@ -72,6 +78,23 @@ enum AnalysisEvent {
         ticker: String,
         range: CandleRange,
         result: Result<QuoteSnapshot, String>,
+    },
+    OutlookReady {
+        request_id: u64,
+        outlook: Outlook,
+    },
+    ForecastReady {
+        request_id: u64,
+        forecast: Forecast,
+    },
+    /// Sent twice: at once, and again when the earnings date is known.
+    TechnicalReady {
+        request_id: u64,
+        result: Box<Result<Facts, String>>,
+    },
+    TechnicalSummary {
+        request_id: u64,
+        result: Result<Summary, String>,
     },
     /// The regular refresh of the stock on screen.
     QuoteRefreshed {
@@ -320,6 +343,9 @@ fn queue_analysis_request(
 ) {
     app.analysis_request_id = app.analysis_request_id.saturating_add(1);
     app.analysis_loading = true;
+    app.outlook = None;
+    app.forecast = None;
+    app.reset_technical();
     app.reset_mlx_sections();
     app.reset_summary();
     app.finnhub_status = Some("Preparing Finnhub dataset fetch...".to_string());
@@ -340,12 +366,51 @@ fn queue_analysis_request(
         let mut macro_context = String::new();
         let mut finnhub_micro_context = String::new();
         let mut company = None;
+        let mut prospects = None;
+        let mut price = None;
+        let mut next_earnings = None;
         let topics_handle =
             google_news::enabled().then(|| thread::spawn(google_news::fetch_topic_stories));
 
         let yahoo_handle = thread::spawn(move || {
             fetch_quote_snapshot(&ticker_for_yahoo_fetch, yahoo_range)
                 .map_err(|err| err.to_string())
+        });
+
+        let ticker_for_outlook = ticker_for_thread.clone();
+        let tx_for_outlook = tx.clone();
+        let outlook_handle = thread::spawn(move || {
+            let benchmark = (ticker_for_outlook != BENCHMARK).then(|| {
+                thread::spawn(|| fetch_daily_history(BENCHMARK).map_err(|err| err.to_string()))
+            });
+            let history = fetch_daily_history(&ticker_for_outlook).map_err(|err| err.to_string());
+            let candles = history
+                .as_ref()
+                .map(|history| history.candles())
+                .unwrap_or_default();
+            let outlook = Outlook::new(&candles);
+            if let Some(outlook) = outlook.clone() {
+                let _ = tx_for_outlook.send(AnalysisEvent::OutlookReady {
+                    request_id,
+                    outlook,
+                });
+            }
+            let benchmark = benchmark
+                .and_then(|handle| handle.join().ok())
+                .and_then(Result::ok);
+            let technical = move |earnings| {
+                analyze(
+                    &ticker_for_outlook,
+                    history.as_ref().map_err(String::clone)?,
+                    benchmark.as_ref(),
+                    earnings,
+                )
+            };
+            let _ = tx_for_outlook.send(AnalysisEvent::TechnicalReady {
+                request_id,
+                result: Box::new(technical(Earnings::Checking)),
+            });
+            (outlook, quant::yearly_move(&candles), technical)
         });
 
         let _ = tx_for_finnhub.send(AnalysisEvent::FinnhubStatus {
@@ -356,6 +421,8 @@ fn queue_analysis_request(
 
         match fetch_finnhub_snapshot(&ticker_for_thread) {
             Ok(snapshot) => {
+                prospects = snapshot.prospects.clone();
+                next_earnings = snapshot.next_earnings;
                 macro_context = snapshot.macro_context.clone();
                 if !snapshot.micro_context.trim().is_empty() {
                     finnhub_micro_context = snapshot.micro_context.clone();
@@ -386,6 +453,7 @@ fn queue_analysis_request(
 
         match yahoo_result {
             Ok(snapshot) => {
+                price = snapshot.meta.regular_market_price;
                 micro_context = build_analysis_context(&snapshot.meta);
                 company = snapshot
                     .meta
@@ -407,6 +475,47 @@ fn queue_analysis_request(
                     result: Err(err),
                 });
             }
+        }
+
+        let (outlook, yearly_move) = match outlook_handle.join() {
+            Ok((outlook, yearly_move, technical)) => {
+                let result = technical(Earnings::from(next_earnings));
+                let facts = result.as_ref().ok().cloned();
+                let _ = tx.send(AnalysisEvent::TechnicalReady {
+                    request_id,
+                    result: Box::new(result),
+                });
+                if let Some(facts) = facts {
+                    let tx = tx.clone();
+                    thread::spawn(move || {
+                        // Another ticker may have been loaded in the meantime.
+                        if LATEST_REQUEST.load(Ordering::Relaxed) == request_id {
+                            let result = summarize(&facts);
+                            let _ = tx.send(AnalysisEvent::TechnicalSummary { request_id, result });
+                        }
+                    });
+                }
+                (outlook, yearly_move)
+            }
+            Err(_) => {
+                let _ = tx.send(AnalysisEvent::TechnicalReady {
+                    request_id,
+                    result: Box::new(Err("The analysis stopped unexpectedly".to_string())),
+                });
+                (None, None)
+            }
+        };
+        if let Some(outlook) = outlook {
+            micro_context = format!("{micro_context}\n\n{}", outlook.context());
+        }
+        if let (Some(prospects), Some(price)) = (prospects, price)
+            && let Some(forecast) = Forecast::new(&prospects, price, yearly_move)
+        {
+            micro_context = format!("{micro_context}\n\n{}", forecast.context());
+            let _ = tx.send(AnalysisEvent::ForecastReady {
+                request_id,
+                forecast,
+            });
         }
 
         if !finnhub_micro_context.trim().is_empty() {
@@ -607,6 +716,32 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
                     app.yahoo_candles.clear();
                     app.yahoo_live_prices.clear();
                 }
+            }
+        }
+        AnalysisEvent::OutlookReady {
+            request_id,
+            outlook,
+        } => {
+            if request_id == app.analysis_request_id {
+                app.outlook = Some(outlook);
+            }
+        }
+        AnalysisEvent::ForecastReady {
+            request_id,
+            forecast,
+        } => {
+            if request_id == app.analysis_request_id {
+                app.forecast = Some(forecast);
+            }
+        }
+        AnalysisEvent::TechnicalReady { request_id, result } => {
+            if request_id == app.analysis_request_id {
+                app.technical = Some(*result);
+            }
+        }
+        AnalysisEvent::TechnicalSummary { request_id, result } => {
+            if request_id == app.analysis_request_id {
+                app.technical_summary = Some(result);
             }
         }
         AnalysisEvent::QuoteRefreshed {
@@ -953,4 +1088,35 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
 
     cleanup_result?;
     run_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Loads a ticker the way Enter does, until the Technical tab is full:
+    /// `cargo test --release live_ticker_load -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the network, API keys and the local model"]
+    fn live_ticker_load() {
+        let ticker = std::env::var("ROMINALS_TEST_TICKERS").unwrap_or_else(|_| "AAPL".into());
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::default();
+        let start = Instant::now();
+        let mut shown = false;
+        fetch_and_store_quote(&mut app, &ticker, &tx, true);
+        while app.technical_summary.is_none() && start.elapsed() < Duration::from_secs(100) {
+            drain_analysis_events(&mut app, &rx);
+            if app.technical.is_some() && !shown {
+                shown = true;
+                println!("facts after {:.1?}", start.elapsed());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        println!("summary after {:.1?}", start.elapsed());
+        let facts = app.technical.unwrap().unwrap();
+        println!("{}\n{:#?}", facts.context(), app.technical_summary);
+        assert_ne!(facts.earnings, "checking");
+        assert!(app.technical_summary.unwrap().is_ok());
+    }
 }

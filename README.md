@@ -41,6 +41,10 @@ Press `+` to add a stock to your watchlist and `Ctrl+L` to open it. Massive
 moves are flagged with the news that likely caused them, there and on the price
 chart; see [move alerts](docs/CONFIGURATION.md#watchlist-and-move-alerts).
 
+Every ticker you load also gets a technical analysis for swing trades of about
+five days: press `Ctrl+S` to see its setup, entry, stop, target and levels; see
+[technical analysis](docs/CONFIGURATION.md#technical-analysis).
+
 The dashboard shows its main keys along the bottom, and sends alerts in the
 background while it is open. Alerts need
 [OpenClaw](https://docs.openclaw.ai/) linked to WhatsApp; see

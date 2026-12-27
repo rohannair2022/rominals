@@ -5,7 +5,10 @@
 use crate::api::finnhub::FinnhubClient;
 use crate::api::mlx::{ChatMessage, chat_stream, ensure_llm_ready, shutdown_mlx_server};
 use crate::api::news::fetch_company_news;
-use crate::api::yahoo::{CandleRange, build_analysis_context, fetch_quote_snapshot};
+use crate::api::yahoo::{
+    CandleRange, build_analysis_context, fetch_daily_candles, fetch_quote_snapshot,
+};
+use crate::quant::Outlook;
 use crate::tui::controls::normalize_ticker;
 use std::error::Error;
 use std::io::{self, BufRead, Write};
@@ -25,6 +28,11 @@ const HELP: &str = "Commands: /ticker SYMBOL  focus a stock (or write $SYMBOL in
 fn load_focus(ticker: &str) -> Result<Focus, Box<dyn Error>> {
     let snapshot = fetch_quote_snapshot(ticker, CandleRange::Day)?;
     let mut context = build_analysis_context(&snapshot.meta);
+    if let Ok(candles) = fetch_daily_candles(ticker)
+        && let Some(outlook) = Outlook::new(&candles)
+    {
+        context = format!("{context}\n\n{}", outlook.context());
+    }
     let mut headline_count = 0;
     if let Ok(client) = FinnhubClient::from_env()
         && let Ok(mut items) = fetch_company_news(&client, ticker, 3)

@@ -2,6 +2,9 @@ mod alerts;
 mod api;
 mod ask;
 mod env;
+mod forecast;
+mod quant;
+mod technical;
 mod tui;
 mod watch;
 

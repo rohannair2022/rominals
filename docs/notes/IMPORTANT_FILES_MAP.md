@@ -28,6 +28,12 @@ Current baseline: **local AI through four backends** (Ollama, MLX, llama.cpp, Op
 | `backend_rominals/src/alerts/mod.rs` | Alerts loop: polls Finnhub, skips handled stories, sends and logs. |
 | `backend_rominals/src/alerts/significance.rs` | Decides what gets sent: the scoring prompt, default threshold, and company and sector tags. |
 
+## Analysis
+
+| File | Real purpose |
+|---|---|
+| `backend_rominals/src/technical.rs` | Swing setup, levels, bias and counterargument from daily candles, and the check on the model's numbers. |
+
 ## API clients
 
 | File | Real purpose |
@@ -50,6 +56,7 @@ Current baseline: **local AI through four backends** (Ollama, MLX, llama.cpp, Op
 | `backend_rominals/src/tui/view.rs` | Screen layout and rendering. |
 | `backend_rominals/src/tui/candles.rs` | Candle chart. |
 | `backend_rominals/src/tui/datasets.rs` | Turns dataset JSON into readable, coloured lines. |
+| `backend_rominals/src/tui/technical.rs` | Technical tab: facts, summary and level chart. |
 | `backend_rominals/src/tui/theme.rs` | Every colour. |
 
 ## Notes system (your anti-vibe coding support)

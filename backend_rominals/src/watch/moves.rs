@@ -5,10 +5,22 @@ use crate::env::env_value;
 use crate::tui::candles::finished;
 use crate::tui::indicators::latest_rsi;
 
+/// For stocks with too little history to know their usual move.
 const DEFAULT_DAY_PERCENT: f64 = 5.0;
+/// How many times its usual daily move a stock has to make.
+const TIMES_USUAL: f64 = 3.0;
+/// Whatever is usual, smaller moves never count and bigger ones always do.
+const SCALED_PERCENT: (f64, f64) = (2.0, 20.0);
 const FAST_SECONDS: i64 = 15 * 60;
 const RSI_HIGH: f64 = 80.0;
 const RSI_LOW: f64 = 20.0;
+
+/// The same limit for every stock, if the user has set one.
+pub(super) fn fixed_percent() -> Option<f64> {
+    env_value("ROMINALS_MOVE_PERCENT")
+        .and_then(|raw| raw.trim_end_matches('%').parse().ok())
+        .filter(|percent| (1.0..=50.0).contains(percent))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Limits {
@@ -18,20 +30,15 @@ pub(super) struct Limits {
 }
 
 impl Limits {
-    pub(super) fn from_env() -> Self {
-        Self {
-            day: env_value("ROMINALS_MOVE_PERCENT")
-                .and_then(|raw| raw.trim_end_matches('%').parse().ok())
-                .filter(|percent| (1.0..=50.0).contains(percent))
-                .unwrap_or(DEFAULT_DAY_PERCENT),
-        }
-    }
-
-    /// For a fund that multiplies its index's moves.
-    pub(super) fn times(self, leverage: f64) -> Self {
-        Self {
-            day: self.day * leverage,
-        }
+    /// `fixed` is the user's own limit. `usual` is the stock's usual daily
+    /// move, which already includes a fund's `leverage`.
+    pub(super) fn new(fixed: Option<f64>, usual: Option<f64>, leverage: f64) -> Self {
+        let day = match (fixed, usual) {
+            (Some(fixed), _) => fixed * leverage,
+            (None, Some(usual)) => (usual * TIMES_USUAL).clamp(SCALED_PERCENT.0, SCALED_PERCENT.1),
+            (None, None) => DEFAULT_DAY_PERCENT * leverage,
+        };
+        Self { day }
     }
 
     /// Change within `FAST_SECONDS` that counts.
@@ -170,6 +177,18 @@ pub(super) mod tests {
                 (kind.trim().to_string(), trigger.level)
             })
             .collect()
+    }
+
+    #[test]
+    fn limits_follow_the_stock_unless_the_user_sets_one() {
+        let day = |fixed, usual, leverage| Limits::new(fixed, usual, leverage).day;
+        assert_eq!(day(None, Some(1.5), 1.0), 4.5);
+        // The usual move of a leveraged fund is already three times as big.
+        assert_eq!(day(None, Some(4.0), 3.0), 12.0);
+        assert_eq!(day(None, Some(0.3), 1.0), 2.0);
+        assert_eq!(day(None, Some(12.0), 3.0), 20.0);
+        assert_eq!(day(None, None, 3.0), 15.0);
+        assert_eq!(day(Some(4.0), Some(1.5), 3.0), 12.0);
     }
 
     #[test]

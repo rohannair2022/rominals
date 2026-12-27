@@ -20,6 +20,9 @@ rominals/
 │       ├── main.rs                # CLI arg parsing, picks the mode
 │       ├── ask.rs                 # ask mode: terminal chat
 │       ├── env.rs                 # reads settings from environment variables
+│       ├── forecast.rs            # 12-month price: analysts' targets and our estimate
+│       ├── quant.rs               # GARCH, regimes, simulated range, verdict odds
+│       ├── technical.rs           # Technical tab: levels, swing setup, bias, number check
 │       ├── alerts/
 │       │   ├── mod.rs             # alerts: poll, dedupe, send, log
 │       │   └── significance.rs    # story scoring and tagging
@@ -35,8 +38,9 @@ rominals/
 │       │   ├── state.rs           # central App state model
 │       │   ├── controls.rs        # keyboard controls and ticker normalization
 │       │   ├── candles.rs         # candle chart
-│       │   ├── indicators.rs      # EMA, Bollinger, RSI, MACD, entry setups
+│       │   ├── indicators.rs      # EMA, Bollinger, Kalman, RSI, MACD, entry setups
 │       │   ├── datasets.rs        # Finnhub JSON to readable tables
+│       │   ├── technical.rs       # Technical tab
 │       │   ├── theme.rs           # colours
 │       │   ├── watchlist.rs       # watchlist tab and panel
 │       │   └── view.rs            # ratatui rendering
@@ -179,9 +183,16 @@ sequenceDiagram
 
 ## Current UI surface vs internal pipeline
 
-- Visible tabs are **Market** (Yahoo + Finnhub side by side), **Watchlist** (`Ctrl+L`) and **AI Summary** (`Ctrl+T`).
+- Visible tabs are **Market** (Yahoo + Finnhub side by side), **Watchlist** (`Ctrl+L`), **Technical** (`Ctrl+S`) and **AI Summary** (`Ctrl+T`).
 - The AI Summary tab shows the condensed macro + micro summary. On terminals at least 110 columns wide, the macro and micro worker outputs sit beside it.
 - `tui/theme.rs` holds every colour; `tui/datasets.rs` turns Finnhub JSON into tables.
+
+## Technical analysis
+
+`technical::analyze` turns the daily candles that `Outlook` also uses, and SPY's,
+into `Facts`. It runs twice per ticker load: as soon as the prices are in, and
+again once Finnhub has given the earnings date. `technical::summarize` then has
+the model put the facts into words on a thread of its own, and checks its numbers.
 
 ## RSS feeds
 

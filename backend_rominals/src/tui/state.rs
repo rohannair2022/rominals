@@ -6,6 +6,9 @@ use crate::api::mlx::worker_section_titles;
 use crate::api::news::{MARKET_NEWS_TITLE, NewsItem};
 use crate::api::news_store::clean_url;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
+use crate::forecast::Forecast;
+use crate::quant::Outlook;
+use crate::technical::{Facts, Summary};
 use crate::watch::notes::ChartNote;
 use crate::watch::{MAX_TICKERS, StockMove, WatchEvent, WatchQuote};
 use chrono::Utc;
@@ -41,6 +44,7 @@ pub(crate) struct YahooLivePoint {
 pub(crate) enum MainTab {
     Market,
     Watchlist,
+    Technical,
     Summary,
 }
 
@@ -90,6 +94,16 @@ pub(crate) struct App {
     pub(crate) yahoo_range: CandleRange,
     /// Indicator lines on the price chart.
     pub(crate) overlay: Overlay,
+    /// Statistics on the stock's daily prices.
+    pub(crate) outlook: Option<Outlook>,
+    /// The 12-month price forecast, for the AI summary tab.
+    pub(crate) forecast: Option<Forecast>,
+    /// Trend, levels and swing setup, or why there are none. `None` while
+    /// they are being worked out.
+    pub(crate) technical: Option<Result<Facts, String>>,
+    /// The model's words on them, or its error.
+    pub(crate) technical_summary: Option<Result<Summary, String>>,
+    pub(crate) technical_scroll: u16,
     /// Shown in the menu bar while it lasts.
     pub(crate) entry_setup: Option<EntrySetup>,
     /// The last setup the bell rang for.
@@ -155,6 +169,11 @@ impl Default for App {
             scroll_max: Cell::new(u16::MAX),
             yahoo_range: CandleRange::default(),
             overlay: Overlay::default(),
+            outlook: None,
+            forecast: None,
+            technical: None,
+            technical_summary: None,
+            technical_scroll: 0,
             entry_setup: None,
             rung_setup: None,
             analysis_loading: false,
@@ -351,8 +370,23 @@ impl App {
     pub(crate) fn toggle_tab(&mut self) {
         self.active_tab = match self.active_tab {
             MainTab::Market => MainTab::Summary,
-            MainTab::Summary | MainTab::Watchlist => MainTab::Market,
+            MainTab::Summary | MainTab::Watchlist | MainTab::Technical => MainTab::Market,
         };
+    }
+
+    /// Opens the technical analysis, or goes back to the Market tab.
+    pub(crate) fn toggle_technical(&mut self) {
+        self.active_tab = if self.active_tab == MainTab::Technical {
+            MainTab::Market
+        } else {
+            MainTab::Technical
+        };
+    }
+
+    pub(crate) fn reset_technical(&mut self) {
+        self.technical = None;
+        self.technical_summary = None;
+        self.technical_scroll = 0;
     }
 
     pub(crate) fn reset_summary(&mut self) {
@@ -367,6 +401,7 @@ impl App {
     pub(crate) fn active_scroll_mut(&mut self) -> Option<&mut u16> {
         match self.active_tab {
             MainTab::Summary => Some(&mut self.summary.scroll),
+            MainTab::Technical => Some(&mut self.technical_scroll),
             MainTab::Watchlist => None,
             MainTab::Market => self
                 .active_finnhub_dataset_mut()

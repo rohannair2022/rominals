@@ -2,12 +2,15 @@ use super::candles;
 use super::datasets::{dataset_lines, prose_lines, short_title, wrap};
 use super::indicators::{self, Curve, Overlay, Verdict};
 use super::state::{App, MARKET_MOVERS_TITLE, MainTab, SummaryStatus, YahooLivePoint};
+use super::technical;
 use super::theme::{self, AMBER, DIM, DOWN, UP, VALUE, YELLOW};
 use super::watchlist;
 use crate::api::fmp::DAILY_CALLS;
 use crate::api::google_news;
 use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE};
 use crate::api::yahoo::{Candle, CandleRange, Meta};
+use crate::forecast::Forecast;
+use crate::quant::{Outlook, RANGE_DAYS};
 use chrono::{Local, TimeZone};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -143,7 +146,7 @@ pub(super) fn panel(frame: &mut Frame, area: Rect, title: &str, right: Line<'sta
 
 /// Clamps a stored scroll position to the content. Returns it with the last
 /// line number visible, for the panel title.
-fn scroll_position(app: &App, stored: u16, lines: usize, height: u16) -> (u16, String) {
+pub(super) fn scroll_position(app: &App, stored: u16, lines: usize, height: u16) -> (u16, String) {
     let max = lines.saturating_sub(usize::from(height));
     app.scroll_max.set(max.min(usize::from(u16::MAX)) as u16);
     let scroll = usize::from(stored).min(max);
@@ -309,7 +312,7 @@ fn live_price_points(points: &[YahooLivePoint]) -> Vec<(f64, f64)> {
         .collect()
 }
 
-fn padded_bounds(values: &[f64]) -> Option<(f64, f64)> {
+pub(super) fn padded_bounds(values: &[f64]) -> Option<(f64, f64)> {
     if values.is_empty() {
         return None;
     }
@@ -375,7 +378,7 @@ fn verdict_line(app: &App, shown: &[Candle]) -> Line<'static> {
 /// The newest indicator values, as many as fit in `width`. They only describe
 /// the candles on screen, so they change with the candle size.
 fn indicator_line(curves: &[Curve], candles: &[Candle], width: u16) -> Line<'static> {
-    let mut groups: Vec<Vec<Span>> = curves
+    let mut groups: Vec<Vec<Span<'static>>> = curves
         .iter()
         .map(|curve| {
             vec![
@@ -418,6 +421,11 @@ fn indicator_line(curves: &[Curve], candles: &[Candle], width: u16) -> Line<'sta
     }
     groups.push(macd);
 
+    fit(groups, width)
+}
+
+/// As many of the groups as fit in `width`.
+fn fit(groups: Vec<Vec<Span<'static>>>, width: u16) -> Line<'static> {
     let mut line = Line::default();
     for group in groups {
         let group_width: usize = group.iter().map(Span::width).sum();
@@ -428,6 +436,46 @@ fn indicator_line(curves: &[Curve], candles: &[Candle], width: u16) -> Line<'sta
         line.spans.push(Span::raw("  "));
     }
     line
+}
+
+/// Statistics from daily prices, whatever candles are on screen.
+fn outlook_line(outlook: &Outlook, width: u16) -> Line<'static> {
+    let mut groups = vec![vec![
+        label("DAILY "),
+        value(format!("±{:.1}%", outlook.usual_move)),
+        dim(" usual"),
+    ]];
+    if let Some(regime) = outlook.regime {
+        let color = if regime.volatile >= 0.5 {
+            YELLOW
+        } else {
+            VALUE
+        };
+        groups.push(vec![
+            Span::styled(regime.name(), theme::fg(color)),
+            dim(format!(" {:.0}% sure", regime.sure() * 100.0)),
+        ]);
+    }
+    let (low, high) = outlook.range;
+    groups.push(vec![
+        label(format!("{RANGE_DAYS}D ")),
+        value(format!("{low:.2}-{high:.2}")),
+        dim(" 9 in 10"),
+    ]);
+    if let Some(odds) = outlook.odds {
+        let verdict = match odds.verdict {
+            Verdict::Good => "GOOD",
+            Verdict::Bad => "BAD",
+            Verdict::Mixed => "MIXED",
+        };
+        let note = if odds.clear { "" } else { ", no edge" };
+        groups.push(vec![
+            label(format!("AFTER {verdict} ")),
+            value(format!("up {:.0}%", odds.up * 100.0)),
+            dim(format!(" (any day {:.0}%{note})", odds.usual * 100.0)),
+        ]);
+    }
+    fit(groups, width)
 }
 
 /// One line for each numbered mark on the chart: what moved and why.
@@ -478,14 +526,16 @@ fn render_price_chart(frame: &mut Frame, app: &App, area: Rect) {
     let mut body = panel(frame, area, &title, menu);
     let curves = indicators::curves(&grouped, app.overlay);
     if app.overlay != Overlay::Off && !grouped.is_empty() && body.height >= 9 {
-        let [readout, chart] = rows(body, [Constraint::Length(2), Constraint::Min(0)]);
-        frame.render_widget(
-            Paragraph::new(vec![
-                indicator_line(&curves, &grouped, readout.width),
-                verdict_line(app, &grouped),
-            ]),
-            readout,
-        );
+        let mut lines = vec![
+            indicator_line(&curves, &grouped, body.width),
+            verdict_line(app, &grouped),
+        ];
+        if let Some(outlook) = &app.outlook {
+            lines.push(outlook_line(outlook, body.width));
+        }
+        let height = lines.len() as u16;
+        let [readout, chart] = rows(body, [Constraint::Length(height), Constraint::Min(0)]);
+        frame.render_widget(Paragraph::new(lines), readout);
         body = chart;
     }
     let notes = note_lines(app, body.width.into());
@@ -711,6 +761,74 @@ fn summary_status_text(app: &App) -> String {
     }
 }
 
+/// The analysts' target, our own estimate and their average, against the
+/// price now.
+fn forecast_lines(forecast: &Forecast, now: Option<f64>, width: usize) -> Vec<Line<'static>> {
+    let row = |name: &str, price: f64, range: Option<(f64, f64)>, note: &str| {
+        let mut spans = vec![label(format!("{name:<13}")), value(format!("{price:>9.2}"))];
+        if let Some(now) = now.filter(|now| *now > 0.0) {
+            let change = (price / now - 1.0) * 100.0;
+            spans.push(Span::styled(
+                format!("{change:>+7.0}%"),
+                theme::signed(change),
+            ));
+        }
+        if let Some((low, high)) = range {
+            spans.push(dim(format!("  {low:.2}-{high:.2} {note}")));
+        }
+        Line::from(spans)
+    };
+    let missing = |name: &str, reason: &str| {
+        Line::from(vec![label(format!("{name:<13}")), dim(reason.to_string())])
+    };
+    let mut lines = vec![
+        match &forecast.target {
+            Ok(target) => row(
+                "ANALYSTS",
+                target.average,
+                Some((target.low, target.high)),
+                "lowest-highest",
+            ),
+            Err(reason) => missing("ANALYSTS", &format!("No price target: {reason}")),
+        },
+        match &forecast.estimate {
+            Some(estimate) => row(
+                "FUNDAMENTALS",
+                estimate.price,
+                estimate.range,
+                "about 8 in 10",
+            ),
+            None => missing("FUNDAMENTALS", "Not enough earnings or sales estimates"),
+        },
+    ];
+    if let Some(combined) = forecast.combined() {
+        lines.push(row("AVERAGE", combined, None, ""));
+    }
+    if let Some(ratings) = forecast.ratings {
+        lines.push(Line::from(vec![
+            label(format!("{:<13}", "RATINGS")),
+            Span::styled(format!("{} buy", ratings.buy), theme::fg(UP)),
+            value(format!("  {} hold  ", ratings.hold)),
+            Span::styled(format!("{} sell", ratings.sell), theme::fg(DOWN)),
+        ]));
+    }
+    let mut add = |text: &str, color| {
+        lines.extend(
+            wrap(text, width)
+                .into_iter()
+                .map(|line| Line::styled(line, theme::fg(color))),
+        );
+    };
+    if let Some(estimate) = &forecast.estimate {
+        add(&format!("Fundamentals: {}.", estimate.why), VALUE);
+        add(
+            "A rough guide: in past tests it was typically 15% off after a year.",
+            DIM,
+        );
+    }
+    lines
+}
+
 fn render_summary_tab(frame: &mut Frame, app: &App, area: Rect) {
     // The two worker outputs sit beside the summary when there is room.
     let summary_area = if area.width >= 110 {
@@ -737,6 +855,33 @@ fn render_summary_tab(frame: &mut Frame, app: &App, area: Rect) {
 
     let width = usize::from(summary_area.width.saturating_sub(2));
     let mut lines = Vec::new();
+    let mut summary_area = summary_area;
+    if let Some(forecast) = &app.forecast {
+        let now = app
+            .quote
+            .as_ref()
+            .and_then(|meta| meta.regular_market_price);
+        let found = forecast_lines(forecast, now, width);
+        let height = found.len() as u16 + 1;
+        const TITLE: &str = "PRICE FORECAST  12 MONTHS";
+        if summary_area.height >= height + 12 {
+            let [top, rest] = rows(
+                summary_area,
+                [Constraint::Length(height), Constraint::Min(0)],
+            );
+            let right = now.map_or_else(Line::default, |now| {
+                Line::from(vec![label("NOW "), value(format!("{now:.2} "))])
+            });
+            let body = panel(frame, top, TITLE, right);
+            frame.render_widget(Paragraph::new(found), body);
+            summary_area = rest;
+        } else {
+            // Too little room for a panel, so it scrolls with the summary.
+            lines.push(Line::from(label(TITLE)));
+            lines.extend(found);
+            lines.push(Line::default());
+        }
+    }
     if app.summary.status != SummaryStatus::Ready {
         let color = match app.summary.status {
             SummaryStatus::Failed(_) => DOWN,
@@ -812,6 +957,8 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
         tab(" MARKET ", MainTab::Market),
         Span::raw(" "),
         tab(" WATCHLIST ", MainTab::Watchlist),
+        Span::raw(" "),
+        tab(technical::tab_title(app), MainTab::Technical),
         Span::raw(" "),
         tab(summary_title, MainTab::Summary),
     ]);
@@ -929,9 +1076,10 @@ fn key_line() -> Line<'static> {
     let mut spans = vec![Span::styled(" ENTER ", theme::block(UP)), value(" Go  ")];
     for (key, action) in [
         ("CTRL+T", "Market / AI"),
+        ("CTRL+S", "Technical"),
         ("CTRL+L", "Watchlist"),
         ("CTRL+R", "Refresh"),
-        ("CTRL+D W M Y A", "Chart range"),
+        ("CTRL+D W M Y A", "Range"),
         ("CTRL+E", "Indicators"),
         ("TAB", "Next data"),
         ("↑ ↓", "Scroll"),
@@ -965,6 +1113,7 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
     match app.active_tab {
         MainTab::Market => render_market_view(frame, app, body),
         MainTab::Watchlist => watchlist::render_tab(frame, app, body),
+        MainTab::Technical => technical::render_tab(frame, app, body),
         MainTab::Summary => render_summary_tab(frame, app, body),
     }
     frame.render_widget(Paragraph::new(status_line(app)), status);
@@ -1004,6 +1153,33 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_tab_has_the_price_forecast() {
+        let mut app = App {
+            active_tab: MainTab::Summary,
+            quote: Some(Meta {
+                regular_market_price: Some(100.0),
+                ..sample_meta()
+            }),
+            forecast: Some(crate::forecast::tests::sample()),
+            ..App::default()
+        };
+        app.summary.content = "BOTTOM LINE: steady".to_string();
+        for (width, height) in [(160, 45), (90, 18)] {
+            let screen = screen_at(&app, width, height);
+            assert!(screen.contains("PRICE FORECAST  12 MONTHS"), "{screen}");
+            assert!(screen.contains("130.00    +30%  90.00-160.00 lowest-highest"));
+            assert!(screen.contains("30 buy  8 hold  2 sell"));
+        }
+        let screen = screen_at(&app, 160, 45);
+        assert!(screen.contains("AVERAGE") && screen.contains("steady"));
+
+        app.forecast.as_mut().unwrap().target = Err("not in the free FMP plan".to_string());
+        let screen = screen_at(&app, 160, 45);
+        assert!(screen.contains("No price target: not in the free FMP plan"));
+        assert!(!screen.contains("AVERAGE"));
+    }
+
+    #[test]
     fn fmp_calls_left_are_shown_with_a_key() {
         let mut app = App::default();
         assert!(!screen_at(&app, 160, 40).contains("calls left"));
@@ -1026,6 +1202,33 @@ mod tests {
     }
 
     #[test]
+    fn the_outlook_has_its_own_line_and_goes_with_the_indicators() {
+        let mut app = App::default();
+        app.active_ticker = Some("AAPL".to_string());
+        app.quote = Some(sample_meta());
+        app.yahoo_candles = flat_candles(&[100.0; 60]);
+        app.outlook = Some(Outlook {
+            usual_move: 1.8,
+            regime: Some(crate::quant::Regime {
+                volatile: 0.08,
+                switch: 0.02,
+            }),
+            range: (181.0, 205.5),
+            odds: Some(crate::quant::Odds {
+                verdict: Verdict::Good,
+                up: 0.53,
+                usual: 0.52,
+                clear: false,
+            }),
+        });
+        let wide = screen_at(&app, 240, 50);
+        assert!(wide.contains("DAILY ±1.8% usual  CALM 92% sure  5D 181.00-205.50 9 in 10"));
+        assert!(wide.contains("AFTER GOOD up 53% (any day 52%, no edge)"));
+        app.overlay = Overlay::Off;
+        assert!(!screen_at(&app, 240, 50).contains("CALM"));
+    }
+
+    #[test]
     fn indicators_follow_the_chosen_overlay() {
         let mut app = App::default();
         app.active_ticker = Some("AAPL".to_string());
@@ -1043,6 +1246,9 @@ mod tests {
         app.overlay = app.overlay.next();
         let bands = screen_at(&app, 240, 50);
         assert!(bands.contains("BB HIGH") && !bands.contains("EMA9"));
+
+        app.overlay = app.overlay.next();
+        assert!(screen_at(&app, 240, 50).contains("KALMAN"));
 
         app.overlay = app.overlay.next();
         let off = screen_at(&app, 240, 50);

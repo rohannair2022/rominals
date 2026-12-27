@@ -46,6 +46,9 @@ pub(crate) struct StockMove {
     pub(crate) price: f64,
     pub(crate) previous_close: f64,
     pub(crate) change_pct: f64,
+    /// The stock's usual daily move before this, in percent.
+    #[serde(default)]
+    pub(crate) usual_pct: Option<f64>,
     pub(crate) currency: Option<String>,
     /// What set it off, most important first.
     pub(crate) triggers: Vec<String>,
@@ -77,6 +80,15 @@ impl StockMove {
         }
     }
 
+    /// How the move compares with the stock's usual day.
+    pub(crate) fn against_usual(&self) -> Option<String> {
+        let usual = self.usual_pct.filter(|usual| *usual > 0.0)?;
+        Some(format!(
+            "{:.1}x its usual daily move of {usual:.1}%",
+            self.change_pct.abs() / usual
+        ))
+    }
+
     pub(super) fn message(&self) -> String {
         let mut lines = vec![
             format!(
@@ -93,6 +105,7 @@ impl StockMove {
             )
             .replace("  ", " "),
         ];
+        lines.extend(self.against_usual());
         let signals: Vec<&str> = self
             .triggers
             .iter()
@@ -278,6 +291,7 @@ pub(super) mod tests {
             price: 93.8,
             previous_close: 100.0,
             change_pct: -6.2,
+            usual_pct: None,
             currency: Some("USD".to_string()),
             triggers: vec!["down 6.2% today".to_string()],
             live: true,
@@ -355,6 +369,9 @@ pub(super) mod tests {
         assert!(text.starts_with("*NVDA down 6.2% today*\n93.80 USD (last close 100.00)"));
         assert!(text.contains("Signals: RSI 18, oversold\nWhy: No clear news reason found"));
         assert!(text.ends_with("Market: S&P 500 -1.9%"));
+        stock_move.usual_pct = Some(2.0);
+        let text = stock_move.message();
+        assert!(text.contains("100.00)\n3.1x its usual daily move of 2.0%\nSignals"));
         stock_move.holdings = Some("MU -8.1%".to_string());
         assert!(stock_move.message().contains("Why: MU -8.1%, but no clear"));
         stock_move.cause = Some(Cause {

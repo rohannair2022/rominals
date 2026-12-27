@@ -134,12 +134,16 @@ Quotes are checked every 30 seconds. These count as a massive move:
 
 | Signal | When |
 |---|---|
-| Day move | 5% from the last close, and again at 10%, 15% and so on |
-| Fast move | 3% within 15 minutes |
-| New 52-week high or low | Only on a day with a move of 2.5% or more |
-| RSI (2-minute candles) at 80 or above, or 20 or below | Only on a day with a move of 2.5% or more |
+| Day move | Three times the stock's usual daily move, and again at six times, nine times and so on |
+| Fast move | 60% of that within 15 minutes |
+| New 52-week high or low | Only on a day with at least half of that move |
+| RSI (2-minute candles) at 80 or above, or 20 or below | Only on a day with at least half of that move |
 
-`ROMINALS_MOVE_PERCENT` changes the 5%, and the others change with it. Each
+The usual move comes from up to five years of daily prices (see
+[daily statistics](#daily-statistics)) and is worked out once per trading day.
+The day limit is never under 2% or over 20%. Stocks with less than about six
+months of history use 5%. `ROMINALS_MOVE_PERCENT` sets one fixed limit for
+every stock instead, and the others change with it. Each
 signal is reported once a day, and the smaller ones not within an hour of the
 stock's last report.
 
@@ -156,8 +160,8 @@ reason, not a proven one. Without a good match it says so, and looks again
 every 10 minutes for two hours. The S&P 500 and Nasdaq are shown too, since
 they are often the reason.
 
-**Funds:** SOXL and TQQQ aim for three times their index's move, so their limits
-are three times as wide: 15% on the day and 9% in 15 minutes. Moves of SOXL,
+**Funds:** SOXL and TQQQ aim for three times their index's move. Their usual move
+already includes that; a fixed limit is made three times as wide. Moves of SOXL,
 TQQQ, DRAM and CHPX are explained by whichever of their main holdings moved the
 same way, at least as much as the index, and by the news on the three biggest
 of those. Holdings change, so check the list at the top of
@@ -169,7 +173,7 @@ next open.
 
 | Variable | Purpose |
 |---|---|
-| `ROMINALS_MOVE_PERCENT` | Day move that counts as massive, `1` to `50`, default `5` |
+| `ROMINALS_MOVE_PERCENT` | Fixed day move that counts as massive, `1` to `50`. Unset: three times the stock's usual move |
 | `ROMINALS_MOVE_ALERTS` | `off` keeps moves on screen but out of WhatsApp |
 
 ### News on the chart
@@ -268,6 +272,28 @@ Two panels are also given to the AI:
 - **Macro Data** (the whole market): Treasury yields, CPI, the Fed funds rate,
   unemployment and sector performance, all from FMP.
 
+### Price forecast
+
+The AI Summary tab starts with where the price could be in 12 months. The AI
+gets the same numbers.
+
+- **ANALYSTS**: the average, lowest and highest price target from FMP. Its free
+  plan leaves out many stocks; those show only the ratings.
+- **FUNDAMENTALS**: Rominals' own estimate. It is a formula, not a guess by the
+  AI model. It starts from a usual year (+7%) and adds part of the growth in
+  earnings and sales that analysts expect over the next four reports, and part
+  of the way back to the stock's usual P/E and P/S of the last three years. The
+  range follows from how much the stock moved in the last year.
+- **AVERAGE**: halfway between the two, when there are both.
+
+Tested on about 50 large US stocks since 2018, the estimate was typically 15%
+off after a year; assuming no change at all was 17% off. The test used the
+growth that really followed, so with analysts' estimates it will do worse, and
+it left out companies that have since disappeared. Treat it as a rough guide.
+Funds have no forecast.
+
+### FMP calls
+
 FMP's free plan allows 250 calls a day. Answers are saved in `news.db` and
 shared by every stock and restart: yields for 6 hours, sectors for 12, the
 economy and price targets for a day, and "not in the free plan" for 30 days.
@@ -285,16 +311,56 @@ answers are shown instead.
 | Type a ticker, then `Enter` | Load a stock and run the AI analysis |
 | `Ctrl+R` | Refresh the current stock and rerun the analysis |
 | `Ctrl+T` | Switch between the Market and AI Summary tabs |
+| `Ctrl+S` | Open or close the Technical tab |
 | `Tab` / `Shift+Tab`, `←` / `→`, `[` / `]` | Next or previous section |
 | `1`-`9` | Jump to one of the first nine sections |
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
-| `Ctrl+E` | Chart indicators: EMA 9 and 21, Bollinger Bands (20, 2), or off. RSI (14) and MACD (12, 26, 9) are shown with both. All are worked out from the candles on screen |
+| `Ctrl+E` | Chart indicators: EMA 9 and 21, Bollinger Bands (20, 2), a Kalman line, or off. RSI (14) and MACD (12, 26, 9) are shown with all of them. The Kalman line is about as quick as EMA 9, but gives less weight to candles with long wicks. All are worked out from the candles on screen |
 | `Ctrl+N` | Open new Market Movers stories |
 | `Ctrl+L` | Open or close the watchlist |
 | `+` | Add the typed ticker, or the stock on screen, to the watchlist |
 | `Delete` | Remove the selected stock, on the watchlist |
 | `↑` / `↓`, `PageUp` / `PageDown`, `Home` | Scroll |
 | `Esc`, `Ctrl+C` or `Ctrl+Q` | Quit |
+
+### Technical analysis
+
+Loading a ticker also fills the Technical tab (`Ctrl+S`), for long trades held
+about five trading days. It uses up to three years of finished daily candles,
+adjusted for splits but not dividends, so today's prices count only once
+Yahoo's day is over (around midnight, New York time, for US stocks). If the
+data is stale or has impossible prices, it says so and shows nothing else.
+
+- **SETUP**: the price fell below the prior week's low, then closed back above
+  it in the same week, within the last five days. Entry is that close, the stop
+  is the low of the dip minus half the ATR, and the target is the nearest
+  resistance above: a zone, the prior week's high or the 52-week high. Under
+  2:1 reward to risk it is rejected. It ends when the stop or target is hit.
+  The tab then reads `TECHNICAL (SETUP)`. `NONE` is the usual result.
+- **BIAS**: adds up the trend, swings, strength against SPY, MACD, RSI, volume
+  and nearby levels, with the three strongest reasons and the best argument
+  against it. `WRONG AT` is the price that proves it wrong.
+- **TREND**: `UP` when the close is above the 50-day average and that is above
+  the 200-day; `DOWN` when both are the other way round.
+- **SUPPORT** and **RESISTANCE**: prices where at least two swing highs or lows
+  of the last year lie within half an ATR. A swing counts only after three more
+  days have closed.
+- **EARNINGS**: from Finnhub. A report within seven days becomes the main risk
+  of a setup; `unverified` means none is listed.
+- **IN WORDS**: the local model's summary. Every number in it must be in the
+  facts, or it is asked once more and then marked `UNVERIFIED`. The check can't
+  tell whether a number was used for the right thing, so trust the figures above
+  it over the text.
+
+On terminals at least 110 columns wide, a chart of the last 60 days shows up to
+six labelled levels.
+
+Replayed over about four years for 30 large US stocks and funds, the setup came
+up 174 times; most reclaims were rejected for too little reward. 49% made money,
+with an average gain of 0.29 times the risk (standard error 0.13), or 0.77% a
+trade against 0.45% for any five days. That is weak evidence: the trades
+overlap, costs are left out, and the stocks were picked today, knowing they did
+well. To repeat it: `cargo test --release setup_backtest -- --ignored --nocapture`.
 
 ### TA verdict
 
@@ -307,6 +373,23 @@ ranges use the candles on screen.
 It describes the chart and does not predict the next move. On a month of
 2-minute prices for 12 US tickers, `GOOD` was not followed by better half hours
 than `BAD`.
+
+### Daily statistics
+
+The `DAILY` line under the verdict uses up to five years of finished daily
+candles, whatever range is on screen. The AI gets all but the last item too.
+
+| Shown | Meaning | Method |
+|---|---|---|
+| `±1.8% usual` | Size of a usual move for the next day | GARCH(1,1) |
+| `CALM 92% sure` | Whether the stock is in its calm or its volatile regime | Two-state hidden Markov model |
+| `5D 181.00-205.50 9 in 10` | Where 9 of 10 simulated prices end, 5 trading days after the last close | Monte Carlo, 5,000 paths |
+| `AFTER GOOD up 53% (any day 52%, no edge)` | How often the day after the current daily verdict closed higher | Bayes, starting from the rate for any day |
+
+They describe the size of moves, not their direction. Replayed over 250 days
+for 13 tickers, the 5-day range held 89% of the time, and no current verdict
+had a clear edge. News such as earnings can break any of them. To repeat it:
+`cargo test --release quant_backtest -- --ignored --nocapture`.
 
 ### Entry setups
 
