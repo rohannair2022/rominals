@@ -1,30 +1,67 @@
 # Rominals
 
 A mini Bloomberg-style terminal for your own computer, built in Rust. Type a
-ticker to see its price, charts, news and filings, with a summary from an AI
-model running locally.
+ticker to see its price, charts, news and filings, a technical analysis, and a
+summary written by an AI model that runs locally.
 
-![Rominals dashboard showing AAPL](docs/images/dashboard-aapl.png)
+![Market tab showing AAPL: price chart, indicators, watchlist and market-moving news](docs/images/dashboard-aapl.png)
+
+## What it does
+
+- **Market**: live prices, candle charts with indicators, and 15 panels of
+  news, filings, earnings, insider trades and macro data.
+- **AI Summary**: a 12-month price forecast and a short read on the company and
+  the market.
+- **Technical**: trend, momentum, support and resistance, and a swing setup with
+  entry, stop and target.
+- **Watchlist**: follows up to 30 stocks and looks for the news behind big moves.
+- **Alerts**: sends important AI news to a WhatsApp group (optional).
+- **Ask**: chat with the model about a stock.
+
+### AI Summary (`Ctrl+T`)
+
+![AI Summary tab showing AAPL: price forecast, summary, and macro and micro outlooks](docs/images/ai-summary-aapl.png)
+
+Two workers read the macro and company data side by side, then their notes are
+condensed into one summary. The forecast above it is
+[a formula, not the model's guess](docs/CONFIGURATION.md#price-forecast).
+
+### Technical analysis (`Ctrl+S`)
+
+![Technical tab showing COIN: setup, bias, levels and a daily chart](docs/images/technical-coin.png)
+
+Every number is calculated from finished daily candles. The model only puts them
+into words, and a summary with a number that isn't in the data is marked
+`UNVERIFIED`. Most stocks have no setup on most days. See
+[the rules and how they tested](docs/CONFIGURATION.md#technical-analysis).
 
 ## Setup
 
-Get a [Finnhub](https://finnhub.io) API key, then follow the steps for your system.
+You need a free [Finnhub](https://finnhub.io) API key. A
+[Financial Modeling Prep](https://financialmodelingprep.com) key is optional and
+adds interest rates, sectors and price targets.
 
 **Windows** (installs Rust, Ollama and the AI model if missing):
 
 ```powershell
+git clone https://github.com/rohannair2022/rominals
+cd rominals
 powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1
 setx ROMINALS_FINNHUB_API_KEY "your_key"
+setx ROMINALS_FMP_API_KEY "your_key"      # optional
 ```
 
-Then open a new terminal.
+Then open a new terminal in the `rominals` folder.
 
 **macOS and Linux** (install [Rust](https://rustup.rs) first):
 
 ```bash
+git clone https://github.com/rohannair2022/rominals
+cd rominals
 python3 -m pip install mlx-lm    # Apple Silicon Macs
 ollama pull qwen2.5:3b           # Linux and Intel Macs, needs Ollama
 export ROMINALS_FINNHUB_API_KEY="your_key"
+export ROMINALS_FMP_API_KEY="your_key"    # optional
 ```
 
 ## Run
@@ -37,16 +74,27 @@ cargo run --release -- alerts      # send big AI news to WhatsApp without the da
 cargo run --release -- check-feeds # test every RSS feed in feeds.txt
 ```
 
-Press `+` to add a stock to your watchlist and `Ctrl+L` to open it. Massive
-moves are flagged with the news that likely caused them, there and on the price
-chart; see [move alerts](docs/CONFIGURATION.md#watchlist-and-move-alerts).
+On Windows, `scripts\rominals-terminal.ps1` opens the dashboard in its own
+black-and-amber window, as in the pictures.
 
-Every ticker you load also gets a technical analysis for swing trades of about
-five days: press `Ctrl+S` to see its setup, entry, stop, target and levels; see
-[technical analysis](docs/CONFIGURATION.md#technical-analysis).
+## Main keys
 
-The dashboard shows its main keys along the bottom, and sends alerts in the
-background while it is open. Alerts need
+| Key | Action |
+|---|---|
+| Ticker, then `Enter` | Load a stock |
+| `Ctrl+T` | Market or AI Summary |
+| `Ctrl+S` | Technical analysis |
+| `Ctrl+L` | Watchlist (`+` adds a stock) |
+| `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
+| `Ctrl+E` | Change the chart indicators |
+| `Tab` or `1`-`9` | Choose a data panel |
+| `Esc` | Quit |
+
+[All keys](docs/CONFIGURATION.md#dashboard-keys)
+
+## WhatsApp alerts
+
+The dashboard can send alerts in the background while it is open. This needs
 [OpenClaw](https://docs.openclaw.ai/) linked to WhatsApp; see
 [alert settings](docs/CONFIGURATION.md#alerts).
 
@@ -55,5 +103,9 @@ background while it is open. Alerts need
 - [Configuration](docs/CONFIGURATION.md): all settings, AI backends, alerts and keys
 - [Architecture](docs/ARCHITECTURE.md): how it works inside
 
-Market Movers uses a Google News feed that Google's `robots.txt` closes to
-automated access. Set `ROMINALS_GOOGLE_NEWS=off` to turn it off.
+## Good to know
+
+- Rominals is for research and learning, not financial advice. The model is
+  small and can be wrong, so check anything that matters.
+- Market Movers uses a Google News feed that Google's `robots.txt` closes to
+  automated access. Set `ROMINALS_GOOGLE_NEWS=off` to turn it off.
