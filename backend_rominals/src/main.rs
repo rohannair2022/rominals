@@ -10,6 +10,7 @@ mod guard;
 mod quant;
 mod technical;
 mod tui;
+mod valuation;
 mod watch;
 
 use std::error::Error;
