@@ -1462,7 +1462,7 @@ fn sector_of(industry: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guard::{Checker, Cite, Heading, Layout};
+    use crate::guard::{Checker, Cite, Heading, Layout, ProseCheck};
     use serde_json::json;
 
     fn panel(title: &str, content: String) -> FinnhubDatasetSnapshot {
@@ -2241,5 +2241,74 @@ mod tests {
             failed += false_rejects.len() + false_accepts.len();
         }
         assert_eq!(failed, 0);
+    }
+
+    fn problems(sheet: &Sheet, text: &str) -> Vec<String> {
+        let check = ProseCheck {
+            sheet,
+            subject: "AAPL (Apple Inc.)",
+            also: "",
+        };
+        check.problems(text)
+    }
+
+    #[test]
+    fn no_fact_contradicts_the_sheet_it_is_in() {
+        let sheet = example();
+        assert!(
+            sheet
+                .facts
+                .iter()
+                .filter(|fact| !fact.claims.is_empty())
+                .count()
+                >= 15
+        );
+        for fact in &sheet.facts {
+            assert_eq!(problems(&sheet, &fact.text), [""; 0], "{}", fact.text);
+        }
+    }
+
+    #[test]
+    fn the_model_sees_direction_side_period_unit_and_conclusion() {
+        let sheet = example();
+        let ids: Vec<usize> = (1..=sheet.facts.len()).collect();
+        let listed = sheet.listed(&ids);
+        for label in [
+            "(CHECKED: AAPL shares down, below the market (SPY), over 3 months, in percent; \
+             SPY market up, over 3 months, in percent)",
+            "(CHECKED: AAPL close below the 200-day average)",
+            "in times; so the shares are expensive)",
+            "(CHECKED: AAPL free cash flow below zero, over 1 year, in dollars)",
+        ] {
+            assert!(listed.contains(label), "no {label} in {listed}");
+        }
+    }
+
+    #[test]
+    fn technical_text_is_checked_and_has_a_plain_version() {
+        let mut facts = crate::technical::tests::sample();
+        facts.ticker = "AAPL".to_string();
+        facts.averages[2].1 = Some(facts.close + 10.0);
+        facts.quarter = Some(Relative {
+            stock: -5.2,
+            benchmark: 3.1,
+        });
+        let sheet = technical_sheet(&facts);
+        for right in [
+            technical_plain(&facts),
+            facts.context(),
+            "The shares fell 5.2% over 3 months, behind SPY, and closed below the 200-day average."
+                .to_string(),
+        ] {
+            assert_eq!(problems(&sheet, &right), [""; 0], "{right}");
+        }
+        for wrong in [
+            "The shares rose 5.2% over 3 months.",
+            "It closed above the 200-day average.",
+            "It outperformed the market over 3 months.",
+            "Support is at 512.",
+        ] {
+            assert_eq!(problems(&sheet, wrong).len(), 1, "{wrong}");
+        }
     }
 }
