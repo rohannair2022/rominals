@@ -20,6 +20,7 @@ rominals/
 │       ├── main.rs                # CLI arg parsing, picks the mode
 │       ├── ask.rs                 # ask mode: terminal chat
 │       ├── env.rs                 # reads settings from environment variables
+│       ├── quant.rs               # GARCH, regimes, simulated range, verdict odds
 │       ├── alerts/
 │       │   ├── mod.rs             # alerts: poll, dedupe, send, log
 │       │   └── significance.rs    # story scoring and tagging
@@ -35,7 +36,7 @@ rominals/
 │       │   ├── state.rs           # central App state model
 │       │   ├── controls.rs        # keyboard controls and ticker normalization
 │       │   ├── candles.rs         # candle chart
-│       │   ├── indicators.rs      # EMA, Bollinger, RSI, MACD, entry setups
+│       │   ├── indicators.rs      # EMA, Bollinger, Kalman, RSI, MACD, entry setups
 │       │   ├── datasets.rs        # Finnhub JSON to readable tables
 │       │   ├── theme.rs           # colours
 │       │   ├── watchlist.rs       # watchlist tab and panel

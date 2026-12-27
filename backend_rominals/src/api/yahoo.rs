@@ -2,6 +2,9 @@ use serde::Deserialize;
 use std::error::Error;
 use std::io;
 
+/// A daily candle younger than this may still be changing.
+const SESSION_OVER_SECONDS: i64 = 8 * 60 * 60;
+
 #[derive(Debug, Deserialize)]
 struct ChartResponse {
     chart: Chart,
@@ -290,8 +293,25 @@ pub fn fetch_quote_snapshot(
     ticker: &str,
     candle_range: CandleRange,
 ) -> Result<QuoteSnapshot, Box<dyn Error>> {
-    let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{ticker}");
     let (range, interval) = candle_range.yahoo_query();
+    fetch_chart(ticker, range, interval)
+}
+
+/// Five years of finished daily candles, oldest first.
+pub fn fetch_daily_candles(ticker: &str) -> Result<Vec<Candle>, Box<dyn Error>> {
+    let mut candles = fetch_chart(ticker, "5y", "1d")?.candles;
+    let now = chrono::Utc::now().timestamp();
+    if candles
+        .last()
+        .is_some_and(|last| now - last.timestamp < SESSION_OVER_SECONDS)
+    {
+        candles.pop();
+    }
+    Ok(candles)
+}
+
+fn fetch_chart(ticker: &str, range: &str, interval: &str) -> Result<QuoteSnapshot, Box<dyn Error>> {
+    let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{ticker}");
 
     let client = reqwest::blocking::Client::builder()
         .user_agent("Mozilla/5.0 (rust-yfinance/0.1)")

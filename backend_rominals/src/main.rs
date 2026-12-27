@@ -2,6 +2,7 @@ mod alerts;
 mod api;
 mod ask;
 mod env;
+mod quant;
 mod tui;
 mod watch;
 

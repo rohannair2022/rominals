@@ -116,6 +116,9 @@ fn move_lines(stock_move: &StockMove, width: usize) -> Vec<Line<'static>> {
                 .map(|line| Line::styled(line, theme::fg(color))),
         );
     };
+    if let Some(text) = stock_move.against_usual() {
+        add(&text, VALUE);
+    }
     match &stock_move.cause {
         Some(cause) => {
             add(&format!("Likely why: {}", cause.reason), YELLOW);

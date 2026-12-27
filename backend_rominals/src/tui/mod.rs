@@ -18,7 +18,10 @@ use crate::api::mlx::{
 };
 use crate::api::news;
 use crate::api::news_store::NewsStore;
-use crate::api::yahoo::{CandleRange, QuoteSnapshot, build_analysis_context, fetch_quote_snapshot};
+use crate::api::yahoo::{
+    CandleRange, QuoteSnapshot, build_analysis_context, fetch_daily_candles, fetch_quote_snapshot,
+};
+use crate::quant::Outlook;
 use crate::watch::notes::{self, ChartNote, NotesRequest};
 use crate::watch::{self, WatchEvent};
 use chrono::{Local, Utc};
@@ -72,6 +75,10 @@ enum AnalysisEvent {
         ticker: String,
         range: CandleRange,
         result: Result<QuoteSnapshot, String>,
+    },
+    OutlookReady {
+        request_id: u64,
+        outlook: Outlook,
     },
     /// The regular refresh of the stock on screen.
     QuoteRefreshed {
@@ -320,6 +327,7 @@ fn queue_analysis_request(
 ) {
     app.analysis_request_id = app.analysis_request_id.saturating_add(1);
     app.analysis_loading = true;
+    app.outlook = None;
     app.reset_mlx_sections();
     app.reset_summary();
     app.finnhub_status = Some("Preparing Finnhub dataset fetch...".to_string());
@@ -346,6 +354,17 @@ fn queue_analysis_request(
         let yahoo_handle = thread::spawn(move || {
             fetch_quote_snapshot(&ticker_for_yahoo_fetch, yahoo_range)
                 .map_err(|err| err.to_string())
+        });
+
+        let ticker_for_outlook = ticker_for_thread.clone();
+        let tx_for_outlook = tx.clone();
+        let outlook_handle = thread::spawn(move || {
+            let outlook = Outlook::new(&fetch_daily_candles(&ticker_for_outlook).ok()?)?;
+            let _ = tx_for_outlook.send(AnalysisEvent::OutlookReady {
+                request_id,
+                outlook: outlook.clone(),
+            });
+            Some(outlook)
         });
 
         let _ = tx_for_finnhub.send(AnalysisEvent::FinnhubStatus {
@@ -407,6 +426,10 @@ fn queue_analysis_request(
                     result: Err(err),
                 });
             }
+        }
+
+        if let Ok(Some(outlook)) = outlook_handle.join() {
+            micro_context = format!("{micro_context}\n\n{}", outlook.context());
         }
 
         if !finnhub_micro_context.trim().is_empty() {
@@ -607,6 +630,14 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
                     app.yahoo_candles.clear();
                     app.yahoo_live_prices.clear();
                 }
+            }
+        }
+        AnalysisEvent::OutlookReady {
+            request_id,
+            outlook,
+        } => {
+            if request_id == app.analysis_request_id {
+                app.outlook = Some(outlook);
             }
         }
         AnalysisEvent::QuoteRefreshed {

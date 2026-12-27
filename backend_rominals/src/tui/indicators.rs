@@ -23,6 +23,7 @@ pub(crate) enum Overlay {
     #[default]
     Averages,
     Bands,
+    Kalman,
     Off,
 }
 
@@ -30,7 +31,8 @@ impl Overlay {
     pub(crate) fn next(self) -> Self {
         match self {
             Self::Averages => Self::Bands,
-            Self::Bands => Self::Off,
+            Self::Bands => Self::Kalman,
+            Self::Kalman => Self::Off,
             Self::Off => Self::Averages,
         }
     }
@@ -76,6 +78,7 @@ pub(super) fn curves(candles: &[Candle], overlay: Overlay) -> Vec<Curve> {
                 curve("LOW".to_string(), theme::CYAN, lower),
             ]
         }
+        Overlay::Kalman => vec![curve("KALMAN".to_string(), theme::CYAN, kalman(candles))],
         Overlay::Off => Vec::new(),
     }
 }
@@ -102,6 +105,41 @@ fn ema(prices: &[f64], period: usize) -> Series {
         result[index] = Some(average);
     }
     result
+}
+
+/// Kalman filter: the price under the noise. Each close moves the estimate by
+/// a gain that depends on the candle: long wicks for this chart mean a noisy
+/// price, which counts for less. On ordinary candles it is about as quick as
+/// EMA 9. It only looks back, so past values never change.
+fn kalman(candles: &[Candle]) -> Series {
+    /// Noise of an ordinary candle, against how far the real price drifts in
+    /// one. This gives a gain of 0.2.
+    const NOISE: f64 = 20.0;
+    let wick = |candle: &Candle| (candle.high - candle.low) - (candle.close - candle.open).abs();
+    let Some(first) = candles.first() else {
+        return Vec::new();
+    };
+    let (mut estimate, mut doubt) = (first.close, NOISE);
+    let mut wicks = 0.0;
+    candles
+        .iter()
+        .enumerate()
+        .map(|(index, candle)| {
+            wicks += wick(candle);
+            let usual = wicks / (index + 1) as f64;
+            let ratio = if usual > f64::EPSILON {
+                wick(candle) / usual
+            } else {
+                1.0
+            };
+            let noise = NOISE * ratio.powi(2).clamp(0.25, 16.0);
+            doubt += 1.0;
+            let gain = doubt / (doubt + noise);
+            estimate += gain * (candle.close - estimate);
+            doubt *= 1.0 - gain;
+            Some(estimate)
+        })
+        .collect()
 }
 
 /// Upper, middle and lower Bollinger Bands.
@@ -270,6 +308,25 @@ mod tests {
                 close: *close,
             })
             .collect()
+    }
+
+    #[test]
+    fn kalman_follows_the_price_but_trusts_long_wicks_less() {
+        let mut closes = vec![100.0; 30];
+        closes.push(110.0);
+        let mut chart = candles(&closes);
+        for candle in &mut chart {
+            candle.high += 0.5;
+            candle.low -= 0.5;
+        }
+        let last = |chart: &[Candle]| kalman(chart).last().copied().flatten().unwrap();
+        let ordinary = last(&chart);
+        assert!((101.5..102.5).contains(&ordinary), "{ordinary}");
+        chart[30].high += 5.0;
+        assert!(last(&chart) < ordinary - 0.5);
+        // Later candles don't change earlier values.
+        assert_eq!(kalman(&chart)[..20], kalman(&chart[..20]));
+        assert!(kalman(&[]).is_empty());
     }
 
     #[test]

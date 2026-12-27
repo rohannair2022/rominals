@@ -423,7 +423,7 @@ mod tests {
         let mut app = App::default();
         let first = app.overlay;
         let key = Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
-        for _ in 0..3 {
+        for _ in 0..4 {
             assert!(handle_event(&mut app, key.clone(), |_, _, _| {}));
             assert!(app.input.is_empty());
         }

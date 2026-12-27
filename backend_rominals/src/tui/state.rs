@@ -6,6 +6,7 @@ use crate::api::mlx::worker_section_titles;
 use crate::api::news::{MARKET_NEWS_TITLE, NewsItem};
 use crate::api::news_store::clean_url;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
+use crate::quant::Outlook;
 use crate::watch::notes::ChartNote;
 use crate::watch::{MAX_TICKERS, StockMove, WatchEvent, WatchQuote};
 use chrono::Utc;
@@ -90,6 +91,8 @@ pub(crate) struct App {
     pub(crate) yahoo_range: CandleRange,
     /// Indicator lines on the price chart.
     pub(crate) overlay: Overlay,
+    /// Statistics on the stock's daily prices.
+    pub(crate) outlook: Option<Outlook>,
     /// Shown in the menu bar while it lasts.
     pub(crate) entry_setup: Option<EntrySetup>,
     /// The last setup the bell rang for.
@@ -155,6 +158,7 @@ impl Default for App {
             scroll_max: Cell::new(u16::MAX),
             yahoo_range: CandleRange::default(),
             overlay: Overlay::default(),
+            outlook: None,
             entry_setup: None,
             rung_setup: None,
             analysis_loading: false,

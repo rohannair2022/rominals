@@ -19,8 +19,11 @@ use crate::api::google_news::run_parallel;
 use crate::api::mlx::ensure_llm_ready;
 use crate::api::news_store::state_dir;
 use crate::api::openclaw::{OpenClawSender, SendOutcome};
-use crate::api::yahoo::{CandleRange, QuoteSnapshot, fetch_quote_snapshot, percent_change};
+use crate::api::yahoo::{
+    CandleRange, QuoteSnapshot, fetch_daily_candles, fetch_quote_snapshot, percent_change,
+};
 use crate::env::env_value;
+use crate::quant;
 use crate::tui::candles::finished;
 use crate::tui::indicators::{Verdict, latest_rsi, verdict};
 use cause::{News, Shift};
@@ -29,6 +32,7 @@ use moves::Limits;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,6 +48,8 @@ const SEND_WITHIN_SECONDS: i64 = 30 * 60;
 /// News often follows the move, so unexplained ones are looked at again.
 const RECHECK: Duration = Duration::from_secs(10 * 60);
 const RECHECK_FOR_SECONDS: i64 = 2 * 60 * 60;
+/// How soon to ask again for daily prices that could not be loaded.
+const HISTORY_RETRY: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WatchQuote {
@@ -141,6 +147,51 @@ fn watch_quote(snapshot: &QuoteSnapshot) -> Option<WatchQuote> {
     })
 }
 
+/// Each stock's usual daily move, worked out once per trading day from the
+/// days before it, so that a stock's limit stays the same all day.
+#[derive(Default)]
+struct UsualMoves {
+    known: Mutex<HashMap<String, Usual>>,
+}
+
+struct Usual {
+    /// When that day's trading began.
+    open_at: i64,
+    tried: Instant,
+    /// Whether the prices could be loaded.
+    loaded: bool,
+    percent: Option<f64>,
+}
+
+impl UsualMoves {
+    /// `None` when the stock is too new or its prices can't be loaded.
+    fn get(&self, ticker: &str, open_at: i64) -> Option<f64> {
+        if let Ok(known) = self.known.lock()
+            && let Some(usual) = known.get(ticker)
+            && usual.open_at == open_at
+            && (usual.loaded || usual.tried.elapsed() < HISTORY_RETRY)
+        {
+            return usual.percent;
+        }
+        let candles = fetch_daily_candles(ticker).ok();
+        let loaded = candles.is_some();
+        let percent = candles.and_then(|mut candles| {
+            candles.retain(|candle| candle.timestamp < open_at);
+            quant::usual_move(&candles)
+        });
+        if let Ok(mut known) = self.known.lock() {
+            let usual = Usual {
+                open_at,
+                tried: Instant::now(),
+                loaded,
+                percent,
+            };
+            known.insert(ticker.to_string(), usual);
+        }
+        percent
+    }
+}
+
 /// Watches the list until `on_event` returns false. Give it a thread of its
 /// own. A message on `wake` makes it look at once, after the list changed.
 pub(crate) fn run(
@@ -149,7 +200,8 @@ pub(crate) fn run(
     log: impl Fn(&str) + Clone + Send + 'static,
     on_event: impl Fn(WatchEvent) -> bool + Clone + Send + 'static,
 ) -> rusqlite::Result<()> {
-    let limits = Limits::from_env();
+    let fixed = moves::fixed_percent();
+    let usual_moves = UsualMoves::default();
     let mut store = MoveStore::open_default()?;
     let (found, to_explain) = mpsc::channel();
     let explainer = Explainer {
@@ -166,13 +218,20 @@ pub(crate) fn run(
         let started = Instant::now();
         let tickers = load_list();
         let results = run_parallel(PARALLEL_QUOTES, tickers.len(), |index| {
-            fetch_quote_snapshot(&tickers[index], CandleRange::Day).map_err(|err| err.to_string())
+            let ticker = &tickers[index];
+            let snapshot =
+                fetch_quote_snapshot(ticker, CandleRange::Day).map_err(|err| err.to_string())?;
+            let usual = snapshot
+                .candles
+                .first()
+                .and_then(|first| usual_moves.get(ticker, first.timestamp));
+            Ok((snapshot, usual))
         });
         for (ticker, result) in tickers.iter().zip(results) {
             let quote = result
                 .as_ref()
-                .map_err(|err| short_error(err))
-                .and_then(|snapshot| {
+                .map_err(|err: &String| short_error(err))
+                .and_then(|(snapshot, _)| {
                     watch_quote(snapshot).ok_or_else(|| "no price today".to_string())
                 });
             let day = quote.as_ref().ok().map(|quote| quote.day.clone());
@@ -182,10 +241,10 @@ pub(crate) fn run(
             }) {
                 return Ok(());
             }
-            let (Ok(snapshot), Some(day)) = (result, day) else {
+            let (Ok((snapshot, usual)), Some(day)) = (result, day) else {
                 continue;
             };
-            let outcome = check(&mut store, ticker, &day, &snapshot, limits, &found)
+            let outcome = check(&mut store, ticker, &day, &snapshot, (fixed, usual), &found)
                 .and_then(|fresh| Ok((fresh, store.latest(ticker, &day)?)));
             match outcome {
                 Ok((fresh, Some(stock_move))) if shown.get(ticker) != Some(&stock_move) => {
@@ -213,11 +272,11 @@ fn check(
     ticker: &str,
     day: &str,
     snapshot: &QuoteSnapshot,
-    limits: Limits,
+    (fixed, usual): (Option<f64>, Option<f64>),
     found: &Sender<StockMove>,
 ) -> rusqlite::Result<bool> {
     let leverage = Fund::find(ticker).map_or(1.0, |fund| fund.leverage);
-    let triggers = moves::triggers(snapshot, limits.times(leverage));
+    let triggers = moves::triggers(snapshot, Limits::new(fixed, usual, leverage));
     let (Some(last), false) = (snapshot.candles.last(), triggers.is_empty()) else {
         return Ok(false);
     };
@@ -236,6 +295,7 @@ fn check(
         price,
         previous_close,
         change_pct: (price / previous_close - 1.0) * 100.0,
+        usual_pct: usual,
         currency: meta.currency.clone(),
         triggers: Vec::new(),
         open_at: snapshot.candles[0].timestamp,
@@ -435,6 +495,23 @@ pub(crate) mod tests {
                     println!("-- fresh: {fresh}\n{}", stock_move.message());
                 }
             }
+        }
+    }
+
+    /// Prints each stock's usual move and limit; saves and sends nothing:
+    /// `cargo test live_limits -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the network"]
+    fn live_limits() {
+        let usual_moves = UsualMoves::default();
+        for ticker in load_list() {
+            let snapshot = fetch_quote_snapshot(&ticker, CandleRange::Day).unwrap();
+            let open_at = snapshot.candles[0].timestamp;
+            let usual = usual_moves.get(&ticker, open_at);
+            assert_eq!(usual_moves.get(&ticker, open_at), usual);
+            let leverage = Fund::find(&ticker).map_or(1.0, |fund| fund.leverage);
+            let limits = Limits::new(None, usual, leverage);
+            println!("{ticker}: usual {usual:.1?}, limit {:.1}%", limits.day);
         }
     }
 

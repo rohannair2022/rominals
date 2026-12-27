@@ -8,6 +8,7 @@ use crate::api::fmp::DAILY_CALLS;
 use crate::api::google_news;
 use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE};
 use crate::api::yahoo::{Candle, CandleRange, Meta};
+use crate::quant::{Outlook, RANGE_DAYS};
 use chrono::{Local, TimeZone};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -375,7 +376,7 @@ fn verdict_line(app: &App, shown: &[Candle]) -> Line<'static> {
 /// The newest indicator values, as many as fit in `width`. They only describe
 /// the candles on screen, so they change with the candle size.
 fn indicator_line(curves: &[Curve], candles: &[Candle], width: u16) -> Line<'static> {
-    let mut groups: Vec<Vec<Span>> = curves
+    let mut groups: Vec<Vec<Span<'static>>> = curves
         .iter()
         .map(|curve| {
             vec![
@@ -418,6 +419,11 @@ fn indicator_line(curves: &[Curve], candles: &[Candle], width: u16) -> Line<'sta
     }
     groups.push(macd);
 
+    fit(groups, width)
+}
+
+/// As many of the groups as fit in `width`.
+fn fit(groups: Vec<Vec<Span<'static>>>, width: u16) -> Line<'static> {
     let mut line = Line::default();
     for group in groups {
         let group_width: usize = group.iter().map(Span::width).sum();
@@ -428,6 +434,46 @@ fn indicator_line(curves: &[Curve], candles: &[Candle], width: u16) -> Line<'sta
         line.spans.push(Span::raw("  "));
     }
     line
+}
+
+/// Statistics from daily prices, whatever candles are on screen.
+fn outlook_line(outlook: &Outlook, width: u16) -> Line<'static> {
+    let mut groups = vec![vec![
+        label("DAILY "),
+        value(format!("±{:.1}%", outlook.usual_move)),
+        dim(" usual"),
+    ]];
+    if let Some(regime) = outlook.regime {
+        let color = if regime.volatile >= 0.5 {
+            YELLOW
+        } else {
+            VALUE
+        };
+        groups.push(vec![
+            Span::styled(regime.name(), theme::fg(color)),
+            dim(format!(" {:.0}% sure", regime.sure() * 100.0)),
+        ]);
+    }
+    let (low, high) = outlook.range;
+    groups.push(vec![
+        label(format!("{RANGE_DAYS}D ")),
+        value(format!("{low:.2}-{high:.2}")),
+        dim(" 9 in 10"),
+    ]);
+    if let Some(odds) = outlook.odds {
+        let verdict = match odds.verdict {
+            Verdict::Good => "GOOD",
+            Verdict::Bad => "BAD",
+            Verdict::Mixed => "MIXED",
+        };
+        let note = if odds.clear { "" } else { ", no edge" };
+        groups.push(vec![
+            label(format!("AFTER {verdict} ")),
+            value(format!("up {:.0}%", odds.up * 100.0)),
+            dim(format!(" (any day {:.0}%{note})", odds.usual * 100.0)),
+        ]);
+    }
+    fit(groups, width)
 }
 
 /// One line for each numbered mark on the chart: what moved and why.
@@ -478,14 +524,16 @@ fn render_price_chart(frame: &mut Frame, app: &App, area: Rect) {
     let mut body = panel(frame, area, &title, menu);
     let curves = indicators::curves(&grouped, app.overlay);
     if app.overlay != Overlay::Off && !grouped.is_empty() && body.height >= 9 {
-        let [readout, chart] = rows(body, [Constraint::Length(2), Constraint::Min(0)]);
-        frame.render_widget(
-            Paragraph::new(vec![
-                indicator_line(&curves, &grouped, readout.width),
-                verdict_line(app, &grouped),
-            ]),
-            readout,
-        );
+        let mut lines = vec![
+            indicator_line(&curves, &grouped, body.width),
+            verdict_line(app, &grouped),
+        ];
+        if let Some(outlook) = &app.outlook {
+            lines.push(outlook_line(outlook, body.width));
+        }
+        let height = lines.len() as u16;
+        let [readout, chart] = rows(body, [Constraint::Length(height), Constraint::Min(0)]);
+        frame.render_widget(Paragraph::new(lines), readout);
         body = chart;
     }
     let notes = note_lines(app, body.width.into());
@@ -1026,6 +1074,33 @@ mod tests {
     }
 
     #[test]
+    fn the_outlook_has_its_own_line_and_goes_with_the_indicators() {
+        let mut app = App::default();
+        app.active_ticker = Some("AAPL".to_string());
+        app.quote = Some(sample_meta());
+        app.yahoo_candles = flat_candles(&[100.0; 60]);
+        app.outlook = Some(Outlook {
+            usual_move: 1.8,
+            regime: Some(crate::quant::Regime {
+                volatile: 0.08,
+                switch: 0.02,
+            }),
+            range: (181.0, 205.5),
+            odds: Some(crate::quant::Odds {
+                verdict: Verdict::Good,
+                up: 0.53,
+                usual: 0.52,
+                clear: false,
+            }),
+        });
+        let wide = screen_at(&app, 240, 50);
+        assert!(wide.contains("DAILY ±1.8% usual  CALM 92% sure  5D 181.00-205.50 9 in 10"));
+        assert!(wide.contains("AFTER GOOD up 53% (any day 52%, no edge)"));
+        app.overlay = Overlay::Off;
+        assert!(!screen_at(&app, 240, 50).contains("CALM"));
+    }
+
+    #[test]
     fn indicators_follow_the_chosen_overlay() {
         let mut app = App::default();
         app.active_ticker = Some("AAPL".to_string());
@@ -1043,6 +1118,9 @@ mod tests {
         app.overlay = app.overlay.next();
         let bands = screen_at(&app, 240, 50);
         assert!(bands.contains("BB HIGH") && !bands.contains("EMA9"));
+
+        app.overlay = app.overlay.next();
+        assert!(screen_at(&app, 240, 50).contains("KALMAN"));
 
         app.overlay = app.overlay.next();
         let off = screen_at(&app, 240, 50);
