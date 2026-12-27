@@ -517,9 +517,13 @@ impl ProseCheck<'_> {
                 "Street", "EPS", "CPI", "FCF", "ATR", "S&P", "I'm", "I'd", "I'll", "Q1", "Q2",
                 "Q3", "Q4", "Rominals",
             ];
-            for name in unknown_names(sentence.trim_start_matches(['-', '*', '•', ' ']), &known) {
-                if !TERMS.contains(&name.as_str()) {
-                    problems.push(format!("{name} is not in the data"));
+            for part in sentence.split([':', ';']) {
+                // The first word of a list item starts a sentence too.
+                let part = part.trim_start_matches(|letter: char| !letter.is_alphabetic());
+                for name in unknown_names(part, &known) {
+                    if !TERMS.contains(&name.trim_end_matches("'s")) {
+                        problems.push(format!("{name} is not in the data"));
+                    }
                 }
             }
             problems.extend(claims::contradictions(sentence, &basis));
@@ -529,6 +533,7 @@ impl ProseCheck<'_> {
     }
 
     /// The text when it holds up, or else `fallback` and what was wrong.
+    #[allow(dead_code)] // Until `technical::summarize` is wired to it.
     pub(crate) fn or_fallback(
         &self,
         text: &str,
@@ -579,26 +584,114 @@ impl ProseCheck<'_> {
     }
 }
 
-/// Sentences and lines, without what separates them. `5.2` and `U.S.` stay
-/// whole.
+/// Where the first sentence or line of a text ends, once that is certain.
+/// `5.2`, `U.S. ` and the numbering in `1. ` don't end one.
+fn sentence_end(text: &str) -> Option<usize> {
+    for (at, letter) in text.char_indices() {
+        match letter {
+            '\n' => return Some(at + 1),
+            '.' | '!' | '?' if text[at + 1..].starts_with(' ') => {
+                let before = &text[..at];
+                let word = before.rsplit(' ').next().unwrap_or_default();
+                let short =
+                    word.chars().count() < 2 && !word.contains(|l: char| l.is_ascii_digit());
+                let numbering = before.trim_start().chars().all(|l| l.is_ascii_digit());
+                let initials = word.contains('.') && word.contains(|l: char| l.is_alphabetic());
+                if letter != '.' || !(short || numbering || initials) {
+                    return Some(at + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn sentences(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
-    for line in text.lines() {
-        let mut start = 0;
-        for (at, _) in line.match_indices(['.', '!', '?', ':']) {
-            let next = &line[at + 1..];
-            let word = line[start..at].rsplit(' ').next().unwrap_or_default();
-            if next.starts_with(' ') && word.chars().count() > 1 && !word.contains('.')
-                || next.starts_with(' ') && word.contains(|letter: char| letter.is_ascii_digit())
-            {
-                found.push(line[start..at].trim());
-                start = at + 1;
-            }
-        }
-        found.push(line[start..].trim());
+    let mut rest = text;
+    while let Some(end) = sentence_end(rest) {
+        found.push(rest[..end].trim());
+        rest = &rest[end..];
     }
+    found.push(rest.trim());
     found.retain(|sentence| !sentence.is_empty());
     found
+}
+
+/// Checks a text sentence by sentence while the model writes it, so that a
+/// wrong one never reaches the screen.
+pub(crate) struct ProseStream<'a> {
+    check: ProseCheck<'a>,
+    waiting: String,
+    /// The sentences that held up.
+    pub(crate) kept: String,
+    /// How many did not, and why.
+    pub(crate) dropped: usize,
+    pub(crate) problems: Vec<String>,
+}
+
+impl<'a> ProseStream<'a> {
+    pub(crate) fn new(check: ProseCheck<'a>) -> Self {
+        Self {
+            check,
+            waiting: String::new(),
+            kept: String::new(),
+            dropped: 0,
+            problems: Vec::new(),
+        }
+    }
+
+    /// Takes the next piece of the answer and returns what can be shown.
+    pub(crate) fn push(&mut self, chunk: &str) -> String {
+        self.waiting.push_str(chunk);
+        let shown = self.kept.len();
+        while let Some(end) = sentence_end(&self.waiting) {
+            let sentence: String = self.waiting.drain(..end).collect();
+            self.take(&sentence);
+        }
+        self.kept[shown..].to_string()
+    }
+
+    /// The same for what is left at the end.
+    pub(crate) fn finish(&mut self) -> String {
+        let shown = self.kept.len();
+        let sentence = std::mem::take(&mut self.waiting);
+        self.take(&sentence);
+        self.kept[shown..].to_string()
+    }
+
+    fn take(&mut self, sentence: &str) {
+        let problems = self.check.problems(sentence);
+        if problems.is_empty() {
+            self.kept.push_str(sentence);
+            return;
+        }
+        self.dropped += 1;
+        // The line break still belongs to the sentence before.
+        if sentence.ends_with('\n') && !self.kept.is_empty() {
+            self.kept.push('\n');
+        }
+        for problem in problems {
+            if !self.problems.contains(&problem) {
+                self.problems.push(problem);
+            }
+        }
+    }
+
+    /// What was left out and the facts to read instead, if anything was.
+    pub(crate) fn note(&self, question: &str) -> Option<String> {
+        let count = match self.dropped {
+            0 => return None,
+            1 => "1 sentence".to_string(),
+            count => format!("{count} sentences"),
+        };
+        Some(format!(
+            "LEFT OUT: {count} that did not match the data ({})\n{}",
+            self.problems.join("; "),
+            self.check.plain(question)
+        ))
+    }
 }
 
 /// Whether a point has a number or a word of some length in common with a
@@ -678,7 +771,7 @@ pub(crate) fn unknown_numbers(reply: &str, facts: &str) -> Vec<String> {
 /// people and places the model brought in itself. The first word of a
 /// sentence can't be judged.
 fn unknown_names(reply: &str, facts: &str) -> Vec<String> {
-    const COMMON: [&str; 9] = ["ai", "us", "eps", "p", "e", "s", "i", "ceo", "gdp"];
+    const COMMON: [&str; 10] = ["ai", "us", "u", "eps", "p", "e", "s", "i", "ceo", "gdp"];
     let words = |text: &str| -> Vec<String> {
         text.to_lowercase()
             .split(|letter: char| !letter.is_alphanumeric())
@@ -864,5 +957,116 @@ mod tests {
             unknown_names("The ban by Congress helps AMD's AI chips", facts),
             ["Congress", "AMD's"]
         );
+    }
+
+    /// Facts with claims, as `facts.rs` writes them.
+    fn claimed() -> Sheet {
+        use crate::claims::{Period, Side, Way};
+        let mut sheet = Sheet::default();
+        let mut add = |lean, source: &str, text: &str, claim| {
+            sheet.add(Scope::Micro, lean, source, text.to_string());
+            sheet.claim(claim);
+        };
+        add(
+            Lean::Good,
+            "growth",
+            "Revenue grew 15.06% in the last 12 months",
+            Claim::new("revenue", &["revenue", "sales"])
+                .value("15.06%")
+                .way(Way::Up)
+                .over(Period::Year),
+        );
+        add(
+            Lean::Bad,
+            "chart",
+            "The last close of 205.00 is below the 200-day average of 221.00",
+            Claim::new("close", &["close", "shares"]).than(
+                Side::Below,
+                "the 200-day average",
+                &["200-day", "221.00"],
+            ),
+        );
+        add(
+            Lean::Neutral,
+            "news: Reuters",
+            "Headline of Dec 24: \"Revenue record\"",
+            Claim::default(),
+        );
+        sheet
+    }
+
+    fn prose(sheet: &Sheet) -> ProseCheck<'_> {
+        ProseCheck {
+            sheet,
+            subject: "AAPL (Apple Inc.)",
+            also: "Is 30 a lot?",
+        }
+    }
+
+    #[test]
+    fn text_without_citations_gets_the_same_checks() {
+        let sheet = claimed();
+        let check = prose(&sheet);
+        for right in [
+            "Revenue grew 15.06%. The shares are below the 200-day average of 221.00.",
+            "In short: Apple's sales are up, not down. 30 is not in the way.",
+            "1. Revenue rose 15.06%\n2. The close is under the 200-day average",
+            "The RSI is a gauge of momentum. Wall Street watches it.",
+        ] {
+            assert_eq!(check.problems(right), [""; 0], "{right}");
+        }
+        for (wrong, problem) in [
+            ("Revenue grew 16%.", "16 is not in the data"),
+            ("It beat Samsung.", "Samsung is not in the data"),
+            ("Good news. Revenue fell 15.06%.", "wrong direction: fell"),
+            ("It is above the 200-day average.", "wrong side: above"),
+            ("Revenue grew $15.06.", "wrong unit for $15.06"),
+        ] {
+            assert_eq!(check.problems(wrong), [problem], "{wrong}");
+            let (text, _) = check.or_fallback(wrong, || "computed".to_string());
+            assert_eq!(text, "computed");
+        }
+        let (text, _) = check.or_fallback("Revenue grew.", || "computed".to_string());
+        assert_eq!(text, "Revenue grew.");
+    }
+
+    #[test]
+    fn the_plain_answer_uses_the_facts_that_were_asked_about() {
+        let sheet = claimed();
+        let check = prose(&sheet);
+        assert_eq!(
+            check.plain("How is revenue?"),
+            "The data itself says: Revenue grew 15.06% in the last 12 months."
+        );
+        // Nothing in common: the first good and the first bad fact.
+        assert!(check.plain("Why?").ends_with("average of 221.00."));
+        assert!(!check.plain("Why? Headline?").contains("record"));
+        let empty = Sheet::default();
+        assert!(prose(&empty).plain("Why?").contains("does not show that"));
+    }
+
+    #[test]
+    fn a_wrong_sentence_never_reaches_the_screen() {
+        let sheet = claimed();
+        let mut stream = ProseStream::new(prose(&sheet));
+        let mut shown = String::new();
+        let answer = "Revenue grew 15.06%. The U.S. shares fell to 99.50. So far so good.\n\
+                      Revenue fell 15.06%";
+        for letter in answer.chars() {
+            shown.push_str(&stream.push(&letter.to_string()));
+            assert!(!shown.contains("99"));
+        }
+        shown.push_str(&stream.finish());
+        assert_eq!(shown, "Revenue grew 15.06%. So far so good.\n");
+        assert_eq!(shown, stream.kept);
+        let note = stream.note("revenue").unwrap();
+        assert!(note.starts_with("LEFT OUT: 2 sentences"), "{note}");
+        assert!(note.contains("99.50 is not in the data; wrong direction: fell"));
+        assert!(note.ends_with("Revenue grew 15.06% in the last 12 months."));
+
+        let mut clean = ProseStream::new(prose(&sheet));
+        clean.push("Revenue grew.");
+        clean.finish();
+        assert_eq!(clean.note("revenue"), None);
     }
 }
