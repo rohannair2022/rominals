@@ -146,6 +146,14 @@ pub(crate) const BINDINGS: &[Binding] = &[
         None,
     ),
     bind(
+        Command::Tab(MainTab::Evidence),
+        "CTRL+X",
+        ctrl('x'),
+        "Evidence: how each signal tested",
+        &["EVID", "EVIDENCE", "BACKTEST"],
+        None,
+    ),
+    bind(
         Command::Refresh,
         "CTRL+R",
         ctrl('r'),

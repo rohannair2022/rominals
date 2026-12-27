@@ -76,6 +76,9 @@ pub(crate) fn normal_inverse(p: f64) -> f64 {
 
 /// Chance of a value at least this large when the null is true.
 pub(crate) fn chi_square_p(statistic: f64, degrees: u8) -> f64 {
+    if statistic.is_nan() {
+        return f64::NAN;
+    }
     let statistic = statistic.max(0.0);
     match degrees {
         1 => 2.0 * upper_tail(statistic.sqrt()),
@@ -147,6 +150,10 @@ pub(crate) fn newey_west_error(values: &[f64], lag: usize) -> f64 {
             * (1..=lag)
                 .map(|step| (1.0 - step as f64 / (lag + 1) as f64) * covariance(step))
                 .sum::<f64>();
+    // `max` would turn a missing number into no error at all.
+    if long_run.is_nan() {
+        return f64::NAN;
+    }
     (long_run.max(0.0) / count).sqrt()
 }
 
@@ -251,7 +258,8 @@ pub(crate) fn moments(returns: &[f64]) -> Option<Moments> {
     let power =
         |n: i32| returns.iter().map(|r| (r - average).powi(n)).sum::<f64>() / returns.len() as f64;
     let variance = power(2);
-    (variance > 0.0).then(|| Moments {
+    // Rounding gives equal returns a tiny spread, and so an enormous ratio.
+    (variance > (average.abs() * 1e-12).powi(2)).then(|| Moments {
         sharpe: average / variance.sqrt(),
         skew: power(3) / variance.powf(1.5),
         kurtosis: power(4) / (variance * variance),
@@ -294,7 +302,9 @@ pub(crate) fn deflated_sharpe(
 
 /// How far to trust a signal. The rule was written down before measuring:
 /// supported needs t of 3 in the promised direction, in both halves of the
-/// sample and after costs; weak needs t of 2.
+/// sample and after costs; weak needs t of 2. A range is weak when its average
+/// is within two points of the promise and supported only if it also holds
+/// from year to year.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Grade {
     Supported,
@@ -385,14 +395,16 @@ missing; 95 trials",
             ..gap(958, 0.045, 0.055)
         },
         Signal::Range => Evidence {
-            grade: Grade::Supported,
+            // Right on average, but not steadily: see the note.
+            grade: Grade::Weak,
             sample: 30_487,
             effect: 89.11,
             error: 0.62,
             unit: "% of prices ended inside, 90% promised",
             horizon: 5,
-            note: "from 84% to 93% for single stocks with full history; in the crash of February \
-2020, 53 of 58 fell out below; only stocks that still trade today",
+            note: "right on average but not in bad years: about 85% in 2018, 2020 and 2022, and \
+84% to 93% for single stocks; in the crash of February 2020, 53 of 58 fell out below; only \
+stocks that still trade today",
         },
         Signal::Intraday => Evidence {
             grade: Grade::Untested,
@@ -409,6 +421,15 @@ missing; 95 trials",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_that_mean_nothing_give_no_confident_answer() {
+        assert_eq!(moments(&[0.1; 20]), None);
+        assert_eq!(moments(&[-0.3; 7]), None);
+        assert!(moments(&[0.1, 0.1 + 1e-9, 0.1]).is_some());
+        assert!(newey_west_error(&[1.0, f64::NAN, 2.0], 1).is_nan());
+        assert!(chi_square_p(f64::NAN, 1).is_nan());
+    }
 
     #[test]
     fn grades_follow_from_their_figures() {
@@ -435,8 +456,9 @@ mod tests {
             assert!(found.note.contains(&format!("{TRIALS} trials")));
         }
         let range = evidence_for(Range);
-        assert_eq!(range.grade.label(), "SUPPORTED");
-        assert!((range.effect - 90.0).abs() < 2.0 * range.error);
+        assert_eq!(range.grade.label(), "WEAK");
+        // A less certain figure must not pass more easily.
+        assert!((range.effect - 90.0).abs() + 1.645 * range.error < 2.0);
         assert_eq!(evidence_for(Intraday).grade.label(), "UNTESTED");
     }
 
@@ -756,7 +778,9 @@ mod tests {
         assert_eq!(lucky_sharpe(0.04, 1), 0.0);
 
         // The worked example in Bailey and Lopez de Prado: a yearly ratio of
-        // 2.5 over 1250 days, 46 tries with variance 1/2, gives 0.9505.
+        // 2.5 over 1250 days, 46 tries, gives 0.9505. The skew, kurtosis and
+        // variance here were not read from the paper: they are from memory,
+        // and reproduce the result it prints.
         let example = Moments {
             sharpe: 2.5 / 250.0_f64.sqrt(),
             skew: -3.0,

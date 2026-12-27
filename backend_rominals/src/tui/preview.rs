@@ -77,4 +77,6 @@ fn preview_screens() {
     save(&app, "portfolio");
     app.toggle(super::state::MainTab::Journal);
     save(&app, "journal");
+    app.toggle(super::state::MainTab::Evidence);
+    save(&app, "evidence");
 }

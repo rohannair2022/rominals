@@ -435,6 +435,13 @@ answers are shown instead.
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
 | `Ctrl+E` | Chart indicators: EMA 9 and 21, Bollinger Bands (20, 2), a Kalman line, or off. RSI (14) and MACD (12, 26, 9) are shown with all of them. The Kalman line is about as quick as EMA 9, but gives less weight to candles with long wicks. All are worked out from the candles on screen |
 | `Ctrl+N` | Open new Market Movers stories |
+| `Ctrl+P` | Find a command, a stock or both: `AAPL TA`. Also where trades and theses are written down |
+| `Space` after a ticker | The same, with the ticker filled in |
+| `?` | Every key, from the same table the program uses |
+| `<` / `>` | The stock before or after this one |
+| `Ctrl+O` | Open or close the Portfolio tab |
+| `Ctrl+K` | Open or close the Journal tab |
+| `Ctrl+X` | Open or close the Evidence tab |
 | `Ctrl+L` | Open or close the watchlist |
 | `+` | Add the typed ticker, or the stock on screen, to the watchlist |
 | `Delete` | Remove the selected stock, on the watchlist |
@@ -455,6 +462,23 @@ the live part takes a third of the chart and a `BIG MOVE` label appears. The
 price is checked every two seconds. Coloured dashed lines mark the previous
 close and the nearest levels from the technical analysis, if they are in view.
 
+### Portfolio and Journal
+
+Both are written in the `Ctrl+P` line and kept in `news.db` on this computer.
+Rominals can't place orders: it only records what you type.
+
+- `BUY 10 AAPL 190.50` or `SELL 5 RY.TO 151 FEE 9.99 2026-12-01`. The currency is
+  CAD for Canadian tickers and USD otherwise, unless one is given (`SHOP 100 CAD`).
+- `THESIS AAPL services keep growing | BY earnings 2027-01-28 | WRONG services under 5%`.
+  The `WRONG` part is required. `CLOSE AAPL what happened` ends it; it can't be edited.
+
+Cost is the average cost, fees included. Totals are in CAD and USD, with each
+trade at its own day's exchange rate. The time-weighted return ignores when money
+was added and is compared with SPY over the same days; the money-weighted return
+includes it. Neither includes dividends. A missing price leaves a total empty.
+If a price doesn't fit that day's prices on Yahoo, for example after a split, the
+tab says so.
+
 ### Technical analysis
 
 Loading a ticker also fills the Technical tab (`Ctrl+S`), for long trades held
@@ -469,9 +493,11 @@ data is stale or has impossible prices, it says so and shows nothing else.
   resistance above: a zone, the prior week's high or the 52-week high. Under
   2:1 reward to risk it is rejected. It ends when the stop or target is hit.
   The tab then reads `TECHNICAL (SETUP)`. `NONE` is the usual result.
-- **BIAS**: adds up the trend, swings, strength against SPY, MACD, RSI, volume
-  and nearby levels, with the three strongest reasons and the best argument
-  against it. `WRONG AT` is the price that proves it wrong.
+- **CHART**: `STRONG`, `MIXED` or `WEAK`. It adds up the trend, swings, strength
+  against SPY, MACD, volume and nearby levels, with the three strongest reasons
+  and the best argument against it. It describes the chart; it did not predict
+  the next 5 days (see [Evidence](#evidence)). `CHANGES AT` is the price at
+  which the description no longer holds.
 - **TREND**: `UP` when the close is above the 50-day average and that is above
   the 200-day; `DOWN` when both are the other way round.
 - **SUPPORT** and **RESISTANCE**: prices where at least two swing highs or lows
@@ -487,12 +513,28 @@ data is stale or has impossible prices, it says so and shows nothing else.
 On terminals at least 110 columns wide, a chart of the last 60 days shows up to
 six labelled levels.
 
-Replayed over about four years for 30 large US stocks and funds, the setup came
-up 174 times; most reclaims were rejected for too little reward. 49% made money,
-with an average gain of 0.29 times the risk (standard error 0.13), or 0.77% a
-trade against 0.45% for any five days. That is weak evidence: the trades
-overlap, costs are left out, and the stocks were picked today, knowing they did
-well. To repeat it: `cargo test --release setup_backtest -- --ignored --nocapture`.
+Replayed over 63 large US stocks from 2015 to 2026, bought at the next open and
+with 0.1% costs, the setup came up 958 times. 43% made money, and the average
+gain was 0.045 times the risk above random entries of the same shape (standard
+error 0.055): no edge. An earlier test on 30 stocks had found 0.29 times the
+risk; that did not repeat.
+
+### Evidence
+
+`Ctrl+X` lists every signal with its grade, how large its effect was, the error
+and the number of cases. The grade also stands beside the signal wherever it is
+shown.
+
+- `SUPPORTED`: at least 3 standard errors in the promised direction, in both
+  halves of the years and after costs. No signal has this grade.
+- `WEAK`: at least 2 standard errors; or, for the price range, right on average
+  but not in every year.
+- `NO EDGE`: the difference from any other day was too small to tell from luck.
+- `UNTESTED`: not measured. Signals on 2-minute candles are in this group.
+
+The stocks were picked in 2026 and all still trade, so failed companies are
+missing. To repeat it, save Yahoo's daily prices as `<TICKER>.json` in a folder:
+`EVAL_DATA=<folder> cargo test --release eval_ -- --ignored --nocapture`.
 
 ### TA verdict
 
@@ -515,17 +557,17 @@ candles, whatever range is on screen. The AI gets all but the last item too.
 |---|---|---|
 | `±1.8% usual` | Size of a usual move for the next day | GARCH(1,1) |
 | `CALM 92% sure` | Whether the stock is in its calm or its volatile regime | Two-state hidden Markov model |
-| `5D 181.00-205.50 9 in 10` | Where 9 of 10 simulated prices end, 5 trading days after the last close | Monte Carlo, 5,000 paths |
+| `5D 181.00-205.50 about 9 in 10` | Where 9 of 10 simulated prices end, 5 trading days after the last close | Monte Carlo, 5,000 paths |
 | `AFTER GOOD up 53% (any day 52%, no edge)` | How often the day after the current daily verdict closed higher | Bayes, starting from the rate for any day |
 
-They describe the size of moves, not their direction. Replayed over 250 days
-for 13 tickers, the 5-day range held 89% of the time, and no current verdict
-had a clear edge. News such as earnings can break any of them. To repeat it:
+They describe the size of moves, not their direction. Replayed over 63 stocks
+since 2015, the 5-day range held 89% of the time, but only about 85% in 2018,
+2020 and 2022. News such as earnings can break any of them. To repeat it:
 `cargo test --release quant_backtest -- --ignored --nocapture`.
 
 ### Entry setups
 
-A flashing `TA ENTRY SETUP` badge and one beep mean that MACD has just crossed
+A `TA ENTRY SETUP` note in the menu bar and one beep mean that MACD has just crossed
 above its signal line while EMA 9 is above EMA 21, the price is above EMA 9 and
 RSI is from 40 to 70. It uses finished 2-minute candles on the day chart (from
 about 70 minutes after the open) and daily candles on the year chart; the other

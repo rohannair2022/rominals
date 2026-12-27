@@ -51,7 +51,7 @@ fn every_quit_key_quits_from_every_tab() {
     }
 }
 
-const TABS: [MainTab; 8] = [
+const TABS: [MainTab; 9] = [
     MainTab::Market,
     MainTab::Watchlist,
     MainTab::Technical,
@@ -59,6 +59,7 @@ const TABS: [MainTab; 8] = [
     MainTab::Radar,
     MainTab::Portfolio,
     MainTab::Journal,
+    MainTab::Evidence,
     MainTab::Summary,
 ];
 
@@ -72,6 +73,7 @@ fn every_tab_key_opens_its_tab_from_the_overview_and_goes_back() {
         ('l', MainTab::Watchlist),
         ('o', MainTab::Portfolio),
         ('k', MainTab::Journal),
+        ('x', MainTab::Evidence),
     ] {
         for key in [key, key.to_ascii_uppercase()] {
             let mut app = loaded();
@@ -236,6 +238,7 @@ fn every_tab_draws_its_own_screen_at_every_size() {
         MainTab::Radar => "COMMODITIES",
         MainTab::Portfolio => "PORTFOLIO",
         MainTab::Journal => "JOURNAL",
+        MainTab::Evidence => "NO EDGE",
         MainTab::Summary => "SUMMARY",
     };
     for loaded_ticker in [false, true] {
