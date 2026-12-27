@@ -13,6 +13,7 @@ mod holdings;
 mod journal;
 mod portfolio;
 mod quant;
+mod risk;
 mod technical;
 mod tui;
 mod valuation;
