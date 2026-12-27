@@ -2,6 +2,7 @@ mod alerts;
 mod analysts;
 mod api;
 mod ask;
+mod claims;
 mod env;
 mod facts;
 mod forecast;

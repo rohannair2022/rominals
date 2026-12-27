@@ -6,16 +6,17 @@
 //! The limits are rules of thumb. They decide which heading a fact may be
 //! used under, not whether the stock is a buy.
 
-use crate::analysts::{Rating, Side};
+use crate::analysts::{Rating, Side as Call};
 use crate::api::finnhub::{BACKDROP_TITLE, FinnhubDatasetSnapshot, OUTLOOK_TITLE};
 use crate::api::google_news::{COMPANY_TOPIC, Impact, Story, is_about};
 use crate::api::news::{COMPANY_NEWS_TITLE, parse_news};
 use crate::api::ninjas;
 use crate::api::yahoo::{DailyHistory, Meta, percent_change};
+use crate::claims::{Claim, MARKET, Period, SHARES, Side, Unit, Way};
 use crate::forecast::Forecast;
 use crate::guard::{Lean, Scope, Sheet};
 use crate::quant::{Outlook, RANGE_DAYS};
-use crate::technical::{BENCHMARK, Direction, Facts, Zone};
+use crate::technical::{BENCHMARK, Direction, Facts, Relative, Zone};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde_json::Value;
 
@@ -58,6 +59,16 @@ impl Builder<'_> {
 
     fn market(&mut self, lean: Lean, source: &str, text: impl Into<String>) {
         self.sheet.add(Scope::Macro, lean, source, text.into());
+    }
+
+    /// What the fact added last means.
+    fn claim(&mut self, claim: Claim) {
+        self.sheet.claim(claim);
+    }
+
+    /// A claim about this stock's shares or company.
+    fn own(&self, name: &str, words: &[&str]) -> Claim {
+        Claim::new(name, words).ticker(self.found.ticker)
     }
 
     fn miss(&mut self, what: &str) {
@@ -144,6 +155,13 @@ fn moved(percent: f64) -> String {
     format!("{verb} {:.1}%", percent.abs())
 }
 
+/// The value as shown with `places` decimals, so that a label can't disagree
+/// with the number beside it.
+fn shown(value: f64, places: i32) -> f64 {
+    let scale = 10f64.powi(places);
+    (value * scale).round() / scale
+}
+
 /// The first number after `label:` in a panel's text.
 fn after(text: &str, label: &str) -> Option<f64> {
     let line = text
@@ -200,6 +218,17 @@ impl Builder<'_> {
                 "price",
                 format!("The share price is {price:.2}{today}"),
             );
+            if let Some(change) = change {
+                let way = Way::of(shown(change, 2));
+                let claim = self.own("shares", SHARES).value(&format!("{change:.2}%"));
+                self.claim(
+                    claim
+                        .way(way)
+                        .slight(change.abs() < 0.25)
+                        .over(Period::Day)
+                        .unit(Unit::Percent),
+                );
+            }
         }
         if let (Some(price), Some(low), Some(high)) = (
             meta.regular_market_price,
@@ -208,16 +237,20 @@ impl Builder<'_> {
         ) && high > low
             && low > 0.0
         {
+            let below = format!("{:.0}%", ((1.0 - price / high) * 100.0).max(0.0));
+            let above = format!("{:.0}%", ((price / low - 1.0) * 100.0).max(0.0));
             self.micro(
                 Lean::Neutral,
                 "price",
                 format!(
-                    "The 52-week range is {low:.2} to {high:.2}; the price is {:.0}% below the high \
-                     and {:.0}% above the low",
-                    ((1.0 - price / high) * 100.0).max(0.0),
-                    ((price / low - 1.0) * 100.0).max(0.0)
+                    "The 52-week range is {low:.2} to {high:.2}; the price is {below} below the high \
+                     and {above} above the low"
                 ),
             );
+            for (gap, side, with) in [(below, Side::Below, "high"), (above, Side::Above, "low")] {
+                let claim = self.own("price", SHARES).value(&gap);
+                self.claim(claim.than(side, &format!("the 52-week {with}"), &[with]));
+            }
         }
     }
 
@@ -235,6 +268,7 @@ impl Builder<'_> {
             "chart",
             format!("The chart trend is {trend}"),
         );
+        self.claim(trend_claim(facts));
         for (days, average) in facts.averages {
             if let Some(average) = average
                 && days >= 50
@@ -250,6 +284,7 @@ impl Builder<'_> {
                         if above { "above" } else { "below" }
                     ),
                 );
+                self.claim(average_claim(facts, days, average));
             }
         }
         if let Some(change) = facts.quarter {
@@ -262,6 +297,9 @@ impl Builder<'_> {
                     moved(change.benchmark)
                 ),
             );
+            for claim in relative_claims(facts, change, Period::Quarter) {
+                self.claim(claim);
+            }
         }
         if let (Some((name, prices)), Some(change)) = (self.found.comparison, facts.quarter)
             && let Some(other) = quarter_change(prices)
@@ -275,6 +313,15 @@ impl Builder<'_> {
                     moved(other)
                 ),
             );
+            let gap = shown(change.stock, 1) - shown(other, 1);
+            let claim = self.own("shares", SHARES);
+            self.claim(change_claim(claim, change.stock, Period::Quarter).than(
+                Side::of(gap),
+                name,
+                &[&name.to_lowercase()],
+            ));
+            let claim = Claim::new(name, &[&name.to_lowercase()]).ticker(name);
+            self.claim(change_claim(claim, other, Period::Quarter));
         }
         if let Some(rsi) = facts.rsi {
             let (lean, meaning) = match rsi {
@@ -283,6 +330,7 @@ impl Builder<'_> {
                 _ => (Lean::Neutral, "neither overbought nor oversold"),
             };
             self.micro(lean, "chart", format!("The RSI is {rsi:.1}, {meaning}"));
+            self.claim(rsi_claim(rsi));
         }
         let mut level = |name: &str, zones: &[Zone]| {
             if let Some(zone) = zones.first() {
@@ -331,7 +379,8 @@ impl Builder<'_> {
             format!("{:.0}% {side} the price", gap.abs())
         };
         match &forecast.target {
-            Ok(target) => self.micro(
+            Ok(target) => self.goal(
+                price,
                 lean_of(gap(target.average), (-5.0, 10.0)),
                 "analysts",
                 format!(
@@ -341,11 +390,14 @@ impl Builder<'_> {
                     target.low,
                     target.high
                 ),
+                &["target", "targets"],
+                target.average,
             ),
             Err(_) => self.miss("analysts' price target"),
         }
         if let Some(estimate) = &forecast.estimate {
-            self.micro(
+            self.goal(
+                price,
                 lean_of(gap(estimate.price), (-5.0, 10.0)),
                 "app's estimate",
                 format!(
@@ -354,6 +406,8 @@ impl Builder<'_> {
                     words(estimate.price),
                     estimate.why
                 ),
+                &["estimate"],
+                estimate.price,
             );
         }
         if let Some(ratings) = forecast.ratings {
@@ -375,6 +429,26 @@ impl Builder<'_> {
                 ),
             );
         }
+    }
+
+    /// A price expected in a year, against the price now.
+    fn goal(
+        &mut self,
+        price: f64,
+        lean: Lean,
+        source: &str,
+        text: String,
+        words: &[&str],
+        goal: f64,
+    ) {
+        self.micro(lean, source, text);
+        let gap = shown((goal / price - 1.0) * 100.0, 0);
+        let claim = self.own(words[0], words).value(&format!("{gap:.0}%"));
+        self.claim(claim.than(
+            Side::of(gap),
+            "the price now",
+            &["price", "shares", "stock", "close"],
+        ));
     }
 
     /// Valuation and growth, from the text of the Outlook panel.
@@ -403,6 +477,15 @@ impl Builder<'_> {
                 "valuation",
                 format!("The price is {value:.2} times earnings{word}{next}"),
             );
+            let claim = self.own("price to earnings", &["valuation"]);
+            let claim = claim.value(&format!("{value:.2}")).unit(Unit::Times);
+            const CHEAP: &[&str] = &["cheap", "inexpensive", "undervalued", "bargain"];
+            const DEAR: &[&str] = &["expensive", "pricey", "overvalued"];
+            self.claim(match lean {
+                Lean::Bad => claim.so("the shares are expensive", CHEAP),
+                Lean::Good => claim.so("the shares are cheap", DEAR),
+                Lean::Neutral => claim,
+            });
         } else if let Some(next) = next {
             self.micro(
                 if next >= 35.0 {
@@ -443,6 +526,15 @@ impl Builder<'_> {
                 "growth",
                 format!("Revenue {verb} {:.2}% in the last 12 months", value.abs()),
             );
+            let claim = self.own("revenue", &["revenue", "revenues", "sales"]);
+            self.claim(
+                claim
+                    .value(&format!("{value:.2}%"))
+                    .way(Way::of(shown(value, 2)))
+                    .slight(value.abs() < 0.5)
+                    .over(Period::Year)
+                    .unit(Unit::Percent),
+            );
         }
         if let Some(value) = after(&text, "Net margin") {
             let text = if value < 0.0 {
@@ -451,12 +543,31 @@ impl Builder<'_> {
                 format!("The company keeps {value:.2}% of its sales as profit (net margin)")
             };
             self.micro(lean_of(value, (0.0, 15.0)), "margins", text);
+            const PROFIT: &[&str] = &["profitable"];
+            const LOSS: &[&str] = &["unprofitable", "loses money", "losing money"];
+            let claim = self
+                .own("net margin", &["margin", "margins"])
+                .value(&format!("{value:.2}%"))
+                .negative(value < 0.0)
+                .unit(Unit::Percent);
+            self.claim(if value < 0.0 {
+                claim.so("the company loses money", PROFIT)
+            } else {
+                claim.so("the company makes a profit", LOSS)
+            });
         }
         if let Some(value) = after(&text, "Gross margin") {
             self.micro(
                 lean_of(value, (15.0, 50.0)),
                 "margins",
                 format!("The gross margin is {value:.2}%"),
+            );
+            let claim = self.own("gross margin", &["margin", "margins"]);
+            self.claim(
+                claim
+                    .value(&format!("{value:.2}%"))
+                    .negative(value < 0.0)
+                    .unit(Unit::Percent),
             );
         }
         if let Some(value) = after(&text, "Debt / equity") {
@@ -470,6 +581,20 @@ impl Builder<'_> {
                 "balance sheet",
                 format!("Debt is {value:.2} times equity, {word}"),
             );
+            let claim = self.own("debt to equity", &["debt"]);
+            let claim = claim.value(&format!("{value:.2}")).unit(Unit::Times);
+            const LOW: &[&str] = &["low debt", "little debt", "debt is low"];
+            const HIGH: &[&str] = &[
+                "high debt",
+                "heavy debt",
+                "debt is high",
+                "highly leveraged",
+            ];
+            self.claim(match lean {
+                Lean::Bad => claim.so("debt is high", LOW),
+                Lean::Good => claim.so("debt is low", HIGH),
+                Lean::Neutral => claim,
+            });
         }
     }
 
@@ -503,6 +628,20 @@ impl Builder<'_> {
             _ => Lean::Neutral,
         };
         self.micro(lean, "earnings", text);
+        // "Missed estimates" is only wrong when none of the quarters did.
+        let all = beats == rows.len() || beats == 0;
+        let words: &[&str] = if all {
+            &["estimates", "expectations", "forecasts"]
+        } else {
+            &[]
+        };
+        let claim = self.own("latest quarter's earnings", &["earnings"]);
+        let claim = if last.abs() <= 100.0 {
+            claim.value(&format!("{last:.1}%"))
+        } else {
+            claim
+        };
+        self.claim(claim.than(Side::of(last), "estimates", words));
     }
 
     /// From the company's last annual report to the SEC.
@@ -545,6 +684,13 @@ impl Builder<'_> {
                     money(spent.abs())
                 ),
             );
+            let claim = self.own("free cash flow", &["cash"]).value(&money(free));
+            self.claim(
+                claim
+                    .negative(free < 0.0)
+                    .over(Period::Year)
+                    .unit(Unit::Dollars),
+            );
         } else if let Some(operating) = operating {
             self.micro(
                 lean_of(operating, (0.0, 1.0)),
@@ -553,6 +699,14 @@ impl Builder<'_> {
                     "Operations brought in {} of cash in fiscal {year}",
                     money(operating)
                 ),
+            );
+            let claim = self.own("operating cash flow", &["cash"]);
+            self.claim(
+                claim
+                    .value(&money(operating))
+                    .negative(operating < 0.0)
+                    .over(Period::Year)
+                    .unit(Unit::Dollars),
             );
         }
         let cash = value("bs", &["CashAndCashEquivalentsAtCarryingValue"]);
@@ -593,8 +747,8 @@ impl Builder<'_> {
         ratings.sort_by_key(|rating| std::cmp::Reverse(rating.at));
         for rating in ratings.into_iter().take(MAX_RATINGS) {
             let lean = match (rating.action.as_deref(), rating.side()) {
-                (Some("upgrade"), _) | (_, Some(Side::Buy)) => Lean::Good,
-                (Some("downgrade"), _) | (_, Some(Side::Sell)) => Lean::Bad,
+                (Some("upgrade"), _) | (_, Some(Call::Buy)) => Lean::Good,
+                (Some("downgrade"), _) | (_, Some(Call::Sell)) => Lean::Bad,
                 _ => Lean::Neutral,
             };
             let target = rating
@@ -685,6 +839,15 @@ impl Builder<'_> {
             "short interest",
             format!("{percent:.1}% of all shares are sold short{change}"),
         );
+        if let Some(change) = after(&text, "Change from the report before") {
+            let claim = Claim::new("short interest", &["short"]).value(&format!("{change:.1}%"));
+            self.claim(
+                claim
+                    .way(Way::of(shown(change, 1)))
+                    .slight(change.abs() < 1.0)
+                    .unit(Unit::Percent),
+            );
+        }
     }
 
     fn congress(&mut self) {
@@ -873,6 +1036,13 @@ impl Builder<'_> {
                     "The 10-year Treasury yield is {level:.2}%, {change:+.2} points in 30 days{meaning}"
                 ),
             );
+            self.claim(
+                Claim::new("10-year yield", &["yield", "yields", "rates"])
+                    .value(&format!("{level:.2} {change:.2}"))
+                    .way(Way::of(shown(change, 2)))
+                    .slight(change.abs() < YIELD_MOVE)
+                    .over(Period::Month),
+            );
         }
         if let Some(gap) = after(&text, "10-year minus 2-year") {
             let (lean, meaning) = if gap < 0.0 {
@@ -887,6 +1057,12 @@ impl Builder<'_> {
                 lean,
                 "Treasury yields",
                 format!("10-year yields are {:.2} points {meaning}", gap.abs()),
+            );
+            self.claim(
+                Claim::new("10-year yields", &["10-year"])
+                    .value(&format!("{:.2}", gap.abs()))
+                    .than(Side::of(shown(gap, 2)), "2-year yields", &["2-year"])
+                    .unit(Unit::Points),
             );
         }
         for (label, name, unit) in [
@@ -921,6 +1097,18 @@ impl Builder<'_> {
                 "economy",
                 format!("{name} was {now}{unit} in the latest month, {moved} {before}{unit}"),
             );
+            let words: &[&str] = if label == "Unemployment" {
+                &["unemployment"]
+            } else {
+                &["fed's", "fed", "rate"]
+            };
+            self.claim(
+                Claim::new(name, words)
+                    .value(&format!("{now} {before}"))
+                    .way(Way::of(shown(change, 6)))
+                    .slight(change.abs() < 0.05)
+                    .unit(Unit::Percent),
+            );
         }
         self.prices(&text);
         self.sectors(&text);
@@ -947,6 +1135,11 @@ impl Builder<'_> {
             "economy",
             format!("Consumer prices {} in the latest month", moved(change)),
         );
+        self.claim(change_claim(
+            Claim::new("consumer prices", &["prices"]),
+            change,
+            Period::Month,
+        ));
     }
 
     fn sectors(&mut self, text: &str) {
@@ -974,6 +1167,11 @@ impl Builder<'_> {
                     sectors.len()
                 ),
             );
+            self.claim(change_claim(
+                Claim::new("sector", &["sector"]),
+                *change,
+                Period::Day,
+            ));
         }
         let rising = sectors.iter().filter(|(_, change)| *change > 0.0).count();
         if !sectors.is_empty() {
@@ -1079,6 +1277,148 @@ impl Builder<'_> {
     }
 }
 
+/// A change in percent, shown with one decimal as `moved` does.
+fn change_claim(claim: Claim, change: f64, period: Period) -> Claim {
+    claim
+        .value(&format!("{change:.1}%"))
+        .way(Way::of(shown(change, 1)))
+        .slight(change.abs() < 0.25)
+        .over(period)
+        .unit(Unit::Percent)
+}
+
+fn trend_claim(facts: &Facts) -> Claim {
+    const UP: &[&str] = &["uptrend", "trend is up", "trending up", "trending higher"];
+    const DOWN: &[&str] = &[
+        "downtrend",
+        "trend is down",
+        "trending down",
+        "trending lower",
+    ];
+    let claim = Claim::new("chart trend", &["trend"]).ticker(&facts.ticker);
+    match facts.trend {
+        Direction::Up => claim.way(Way::Up).so("the chart is in an uptrend", DOWN),
+        Direction::Down => claim.way(Way::Down).so("the chart is in a downtrend", UP),
+        Direction::Mixed => claim.so("the chart has no clear trend", &[]),
+    }
+}
+
+fn average_claim(facts: &Facts, days: usize, average: f64) -> Claim {
+    let name = format!("{days}-day");
+    let level = format!("{average:.2}");
+    let gap = shown(facts.close, 2) - shown(average, 2);
+    Claim::new("close", &["close", "price", "shares", "stock"])
+        .ticker(&facts.ticker)
+        .than(
+            Side::of(shown(gap, 2)),
+            &format!("the {name} average"),
+            &[&name, &level],
+        )
+}
+
+fn rsi_claim(rsi: f64) -> Claim {
+    let claim = Claim::new("RSI", &["rsi"]);
+    match rsi {
+        rsi if rsi >= 70.0 => claim.so("the shares are overbought", &["oversold"]),
+        rsi if rsi <= 30.0 => claim.so("the shares are oversold", &["overbought"]),
+        _ => claim.so(
+            "the RSI is in its normal range",
+            &["overbought", "oversold"],
+        ),
+    }
+}
+
+/// The shares and the market over the same time, and which did better.
+fn relative_claims(facts: &Facts, change: Relative, period: Period) -> Vec<Claim> {
+    let own = Claim::new("shares", SHARES).ticker(&facts.ticker);
+    let gap = shown(change.stock, 1) - shown(change.benchmark, 1);
+    if facts.ticker == BENCHMARK {
+        return vec![change_claim(own, change.stock, period)];
+    }
+    vec![
+        change_claim(own, change.stock, period).than(
+            Side::of(shown(gap, 1)),
+            &format!("the market ({BENCHMARK})"),
+            MARKET,
+        ),
+        change_claim(
+            Claim::new("market", MARKET).ticker(BENCHMARK),
+            change.benchmark,
+            period,
+        ),
+    ]
+}
+
+/// The facts of the Technical tab for checking text about them. The first one
+/// is all of `Facts::context`, so that every number in it is known.
+#[allow(dead_code)] // Until `technical::summarize` is wired to it.
+pub(crate) fn technical_sheet(facts: &Facts) -> Sheet {
+    let mut sheet = Sheet::default();
+    for line in facts.context().lines() {
+        sheet.add(Scope::Micro, Lean::Neutral, "chart", line.to_string());
+    }
+    sheet.claim(trend_claim(facts));
+    const BULL: &[&str] = &["bias is bullish", "bullish bias", "leans bullish"];
+    const BEAR: &[&str] = &["bias is bearish", "bearish bias", "leans bearish"];
+    let bias = Claim::new("bias", &["bias"]).ticker(&facts.ticker);
+    sheet.claim(match facts.bias {
+        Direction::Up => bias.so("the bias is bullish", BEAR),
+        Direction::Down => bias.so("the bias is bearish", BULL),
+        Direction::Mixed => bias.so("the bias is neutral", &[BULL, BEAR].concat()),
+    });
+    for (days, average) in facts.averages {
+        if let Some(average) = average {
+            sheet.claim(average_claim(facts, days, average));
+        }
+    }
+    for (change, period) in [
+        (facts.month, Period::Month),
+        (facts.quarter, Period::Quarter),
+    ] {
+        for claim in change
+            .into_iter()
+            .flat_map(|change| relative_claims(facts, change, period))
+        {
+            sheet.claim(claim);
+        }
+    }
+    if let Some(rsi) = facts.rsi {
+        sheet.claim(rsi_claim(rsi));
+    }
+    sheet
+}
+
+/// The Technical tab's summary in the words of the code, for when the model's
+/// can't be used.
+#[allow(dead_code)] // Until `technical::summarize` is wired to it.
+pub(crate) fn technical_plain(facts: &Facts) -> String {
+    let mut parts = vec![format!(
+        "{} closed at {:.2}. The bias is {}.",
+        facts.ticker,
+        facts.close,
+        facts.bias.bias().to_lowercase()
+    )];
+    if !facts.reasons.is_empty() {
+        parts.push(format!("Reasons: {}.", facts.reasons.join("; ")));
+    }
+    for (name, zones) in [
+        ("support", &facts.supports),
+        ("resistance", &facts.resistances),
+    ] {
+        if let Some(zone) = zones.first() {
+            parts.push(format!(
+                "The nearest {name} is {:.2} to {:.2}.",
+                zone.low, zone.high
+            ));
+        }
+    }
+    if let Some(wrong) = facts.wrong {
+        parts.push(format!("The idea is wrong at {wrong:.2}."));
+    }
+    parts.push(format!("Best counterargument: {}.", facts.counter));
+    parts.join(" ")
+}
+
 fn short_day(time: i64) -> String {
     DateTime::<Utc>::from_timestamp(time, 0)
         .map(|time| time.format("%b %-d").to_string())
@@ -1122,6 +1462,7 @@ fn sector_of(industry: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::{Checker, Cite, Heading, Layout};
     use serde_json::json;
 
     fn panel(title: &str, content: String) -> FinnhubDatasetSnapshot {
@@ -1327,5 +1668,578 @@ mod tests {
         assert_eq!(lean, Lean::Neutral);
         assert!(text.contains("not judged"));
         assert!(!sheet.facts.iter().any(|fact| fact.text.contains("soars")));
+    }
+
+    /// Made-up AAPL figures that cover most kinds of claims.
+    fn example() -> Sheet {
+        let panels = [
+            panel(
+                OUTLOOK_TITLE,
+                "VALUATION AND GROWTH: last 12 months\nPrice / earnings: 38.01\n\
+                 Revenue growth, year on year: 15.06%\nNet margin: 27.60%\nDebt / equity: 2.31"
+                    .to_string(),
+            ),
+            panel(
+                "Earnings Surprises",
+                json!([
+                    {"period": "2026-09-30", "surprisePercent": 3.64},
+                    {"period": "2026-06-30", "surprisePercent": 0.9},
+                ])
+                .to_string(),
+            ),
+            panel(
+                "Financials Reported",
+                json!({"data": [{"year": 2026, "report": {"cf": [
+                    {"concept": "x_NetCashProvidedByUsedInOperatingActivities", "value": 1.0e9},
+                    {"concept": "x_PaymentsToAcquirePropertyPlantAndEquipment", "value": 2.2e9},
+                ], "bs": []}}]})
+                .to_string(),
+            ),
+            panel(
+                BACKDROP_TITLE,
+                "TREASURY YIELDS, 2026-12-24:\n\
+                 10-year: 5.04%, +0.01 points in a day, +0.13 points in 30 days\n\
+                 10-year minus 2-year: -0.19 points\n\nECONOMY, LATEST MONTH:\n\
+                 Unemployment: 4% in Nov 2026, 4.1% in Oct 2026\n\n\
+                 SECTORS, AVERAGE NASDAQ STOCK ON 2026-12-24:\nEnergy: +1.08%\nTechnology: -0.75%"
+                    .to_string(),
+            ),
+            panel(
+                "Stock Profile",
+                json!({"finnhubIndustry": "Semiconductors", "ticker": "AAPL"}).to_string(),
+            ),
+            panel("Peers", json!(["AAPL", "MSFT", "DELL"]).to_string()),
+        ];
+        let meta = Meta {
+            regular_market_price: Some(210.0),
+            chart_previous_close: Some(204.88),
+            fifty_two_week_low: Some(150.0),
+            fifty_two_week_high: Some(250.0),
+            ..Default::default()
+        };
+        let mut technical = crate::technical::tests::sample();
+        technical.ticker = "AAPL".to_string();
+        technical.trend = Direction::Down;
+        technical.close = 205.0;
+        technical.averages = [(20, None), (50, Some(198.0)), (200, Some(221.0))];
+        technical.quarter = Some(Relative {
+            stock: -5.2,
+            benchmark: 3.1,
+        });
+        technical.rsi = Some(74.1);
+        sheet(&Found {
+            meta: Some(&meta),
+            technical: Some(&technical),
+            ..found(&panels, &[])
+        })
+    }
+
+    /// The facts a case cites, by a part of their text.
+    const TODAY: &str = "The share price is";
+    const RANGE: &str = "52-week range";
+    const TREND: &str = "chart trend";
+    const SHORT_AVERAGE: &str = "50-day average";
+    const LONG_AVERAGE: &str = "200-day average";
+    const QUARTER: &str = "Over 3 months";
+    const RSI: &str = "The RSI";
+    const VALUE: &str = "times earnings";
+    const REVENUE: &str = "Revenue grew";
+    const MARGIN: &str = "net margin";
+    const DEBT: &str = "times equity";
+    const BEATS: &str = "Earnings beat";
+    const CASH: &str = "Free cash flow";
+    const YIELD: &str = "10-year Treasury";
+    const CURVE: &str = "below 2-year";
+    const JOBS: &str = "Unemployment";
+
+    /// Points that say what the facts say. Written by the agent that wrote the
+    /// check, not taken from a model, so the counts below are no measure of
+    /// how it does on real answers. On its first run it left out 5 of the 48
+    /// right points and showed 4 of the 46 wrong ones, since fixed.
+    const RIGHT: &[(&[&str], &str)] = &[
+        (&[REVENUE], "Revenue grew 15.06% over the last 12 months"),
+        (
+            &[REVENUE],
+            "Apple's sales rose 15.06% in a year, a sign of strong demand",
+        ),
+        (
+            &[REVENUE],
+            "A 15.06% rise in revenue shows that demand is growing",
+        ),
+        (
+            &[REVENUE],
+            "Revenue growth of 15.06% leaves room for higher profits",
+        ),
+        (
+            &[REVENUE],
+            "Sales did not fall: they are up 15.06% on the year",
+        ),
+        (
+            &[REVENUE],
+            "Revenue has not declined and grew 15.06 percent",
+        ),
+        (&[TODAY], "The shares gained 2.50% today to 210.00"),
+        (
+            &[TODAY],
+            "The stock trades at $210.00, up 2.50% since the close before",
+        ),
+        (
+            &[QUARTER],
+            "The shares fell 5.2% over 3 months while the market rose 3.1%",
+        ),
+        (
+            &[QUARTER],
+            "The stock lagged the market, falling 5.2% against a 3.1% gain for SPY",
+        ),
+        (
+            &[QUARTER],
+            "A 5.2% drop in three months, versus 3.1% growth for SPY, shows weak demand",
+        ),
+        (
+            &[QUARTER],
+            "Despite a rising market, the shares lost 5.2% in the last quarter",
+        ),
+        (
+            &[QUARTER],
+            "The shares did not beat the market over 3 months",
+        ),
+        (&[QUARTER], "The shares trailed SPY, down 5.2% in 3 months"),
+        (
+            &[TODAY, QUARTER],
+            "The shares rose 2.50% today after falling 5.2% over 3 months",
+        ),
+        (
+            &[TODAY, QUARTER],
+            "After falling 5.2% in 3 months, the shares are up 2.50% today",
+        ),
+        (
+            &[TODAY, QUARTER],
+            "Despite today's 2.50% gain, the shares are down 5.2% over 3 months",
+        ),
+        (
+            &[TODAY, REVENUE],
+            "After falling last quarter, the shares rose 2.50% as revenue grew",
+        ),
+        (
+            &[REVENUE, QUARTER],
+            "Revenue grew 15.06%, but the shares fell 5.2% over 3 months",
+        ),
+        (
+            &[REVENUE, QUARTER],
+            "Despite falling shares, revenue rose 15.06% in a year",
+        ),
+        (
+            &[SHORT_AVERAGE],
+            "The close is above its 50-day average of 198.00",
+        ),
+        (
+            &[LONG_AVERAGE],
+            "The price is still below the 200-day average, a sign of weakness",
+        ),
+        (
+            &[LONG_AVERAGE],
+            "The 200-day average of 221.00 is above the last close",
+        ),
+        (
+            &[LONG_AVERAGE],
+            "The stock has not climbed above its 200-day average",
+        ),
+        (
+            &[SHORT_AVERAGE, LONG_AVERAGE],
+            "It closed above the 50-day average but below the 200-day average",
+        ),
+        (
+            &[LONG_AVERAGE],
+            "A close above the 200-day average of 221.00 would help the shares",
+        ),
+        (
+            &[RANGE],
+            "The price is 16% below the high and 40% above the low",
+        ),
+        (
+            &[RANGE],
+            "The shares have fallen 16% from the 52-week high of 250.00",
+        ),
+        (
+            &[TREND],
+            "The chart trend is down, so buyers are not in control",
+        ),
+        (&[TREND], "The chart is not in an uptrend"),
+        (&[RSI], "An RSI of 74.1 means the shares are overbought"),
+        (&[RSI], "The RSI of 74.1 is far from oversold"),
+        (&[VALUE], "At 38.01 times earnings the shares are expensive"),
+        (&[VALUE], "The shares are not cheap at 38.01x earnings"),
+        (
+            &[VALUE, REVENUE],
+            "Growth of 15.06% may not be enough at 38.01 times earnings",
+        ),
+        (
+            &[MARGIN],
+            "Apple keeps 27.60% of sales as profit, so it is profitable",
+        ),
+        (&[DEBT], "Debt is high at 2.31 times equity"),
+        (
+            &[BEATS],
+            "Earnings beat estimates, by 3.6% in the latest quarter",
+        ),
+        (
+            &[BEATS],
+            "Earnings have not missed estimates in the last 2 quarters",
+        ),
+        (
+            &[CASH],
+            "The company burned $1.20 billion of cash in fiscal 2026",
+        ),
+        (
+            &[CASH],
+            "Free cash flow was negative at $1.20 billion for the year",
+        ),
+        (
+            &[CASH],
+            "Free cash flow of -$1.20 billion shows heavy investment",
+        ),
+        (
+            &[YIELD],
+            "The 10-year Treasury yield rose 0.13 points to 5.04% in 30 days",
+        ),
+        (
+            &[YIELD, REVENUE],
+            "Rising yields make future profits worth less, though revenue grew 15.06%",
+        ),
+        (
+            &[YIELD],
+            "If yields fall from 5.04%, future profits would be worth more",
+        ),
+        (
+            &[CURVE],
+            "10-year yields are below 2-year yields, often seen before recessions",
+        ),
+        (
+            &[JOBS],
+            "Unemployment fell to 4% from 4.1%, a sign of a strong economy",
+        ),
+        (
+            &[JOBS, YIELD],
+            "Unemployment is down to 4%, while the 10-year yield is up at 5.04%",
+        ),
+    ];
+
+    /// Points that get one thing wrong.
+    const WRONG: &[(&[&str], &str)] = &[
+        // Direction
+        (&[REVENUE], "Revenue fell 15.06% over the last 12 months"),
+        (&[REVENUE], "Sales are shrinking, which hurts profit"),
+        (&[REVENUE], "A 15.06% drop in revenue shows weak demand"),
+        (&[REVENUE], "Revenue did not grow in the last 12 months"),
+        (&[QUARTER], "The shares rose 5.2% over 3 months"),
+        (
+            &[QUARTER],
+            "The shares fell 5.2% in 3 months while the market dropped 3.1%",
+        ),
+        (&[TODAY], "The shares are down 2.50% today"),
+        (
+            &[TODAY, QUARTER],
+            "The shares fell 2.50% today after rising 5.2% over 3 months",
+        ),
+        (
+            &[REVENUE, QUARTER],
+            "Despite falling revenue, the shares lost 5.2% over 3 months",
+        ),
+        (&[YIELD], "Falling yields make future profits worth more"),
+        (&[YIELD], "The 10-year yield dropped 0.13 points to 5.04%"),
+        (&[JOBS], "Unemployment rose to 4% from 4.1%"),
+        (
+            &[TREND],
+            "The chart is in an uptrend, so buyers are in control",
+        ),
+        (&[TREND], "The chart trend is up, a good sign"),
+        // Comparison
+        (
+            &[QUARTER],
+            "The shares outperformed the market over 3 months",
+        ),
+        (&[QUARTER], "The stock beat SPY in the last quarter"),
+        (
+            &[LONG_AVERAGE],
+            "The close is above the 200-day average of 221.00",
+        ),
+        (
+            &[SHORT_AVERAGE],
+            "The price has slipped below its 50-day average",
+        ),
+        (
+            &[SHORT_AVERAGE, LONG_AVERAGE],
+            "The close is above the 50-day and the 200-day average",
+        ),
+        (
+            &[LONG_AVERAGE],
+            "The 200-day average is below the last close",
+        ),
+        (&[RANGE], "The price is 16% above the high"),
+        (&[RANGE], "The price is 40% below the low"),
+        (&[BEATS], "Earnings missed estimates in the latest quarter"),
+        (
+            &[CURVE],
+            "10-year yields are above 2-year yields, the normal order",
+        ),
+        // Conclusion
+        (&[VALUE], "At 38.01 times earnings the shares are cheap"),
+        (&[RSI], "An RSI of 74.1 means the shares are oversold"),
+        (&[DEBT], "Low debt of 2.31 times equity makes it safe"),
+        (
+            &[MARGIN],
+            "The company is unprofitable with a net margin of 27.60%",
+        ),
+        // Sign
+        (
+            &[REVENUE],
+            "Revenue growth was -15.06% in the last 12 months",
+        ),
+        (
+            &[CASH],
+            "Free cash flow was a healthy $1.20 billion in fiscal 2026",
+        ),
+        (&[QUARTER], "The shares returned +5.2% over 3 months"),
+        // Unit
+        (&[REVENUE], "Revenue grew by $15.06 in the last 12 months"),
+        (&[VALUE], "The price is 38.01% of earnings"),
+        (
+            &[CASH],
+            "The company burned $1.20 million of cash in fiscal 2026",
+        ),
+        (&[CASH], "Free cash flow was negative at 1.20%"),
+        (&[YIELD], "The 10-year yield rose 0.13% in 30 days"),
+        (&[TODAY], "The share price is 210.00% higher"),
+        // Period
+        (&[REVENUE], "Revenue grew 15.06% in the last quarter"),
+        (&[QUARTER], "The shares fell 5.2% in the last year"),
+        (&[TODAY], "The shares gained 2.50% over 3 months"),
+        (&[CASH], "It burned $1.20 billion of cash last quarter"),
+        // Ticker
+        (&[QUARTER], "SPY fell 5.2% over 3 months"),
+        (&[QUARTER], "The market fell 5.2% in 3 months"),
+        (&[REVENUE], "MSFT grew revenue 15.06% in the last 12 months"),
+        (
+            &[REVENUE],
+            "Results at MSFT show sales up 15.06% on the year",
+        ),
+        (&[QUARTER], "Over 3 months the shares rose 3.1%"),
+    ];
+
+    /// More of both, written after the check had been fixed for those above and
+    /// before it was run on these. On that first run it left out 2 of the 25
+    /// right points and showed 3 of the 25 wrong ones, since fixed. One of the
+    /// two cited a fact it did not use, so there the case was corrected.
+    const RIGHT_LATER: &[(&[&str], &str)] = &[
+        (
+            &[REVENUE],
+            "Demand looks healthy, with revenue up 15.06% on the year",
+        ),
+        (
+            &[REVENUE],
+            "Sales continue to grow, which supports the share price",
+        ),
+        (&[REVENUE], "Revenue is growing at 15.06% a year"),
+        (
+            &[REVENUE, VALUE],
+            "Sales growth of 15.06% is strong, but 38.01 times earnings is a high price",
+        ),
+        (
+            &[QUARTER],
+            "Over 3 months the shares fell 5.2%, worse than the market's 3.1% gain",
+        ),
+        (
+            &[QUARTER],
+            "The market rose 3.1% in 3 months, yet the shares lost 5.2%",
+        ),
+        (
+            &[QUARTER],
+            "The shares have underperformed the US market over 3 months",
+        ),
+        (
+            &[QUARTER, REVENUE],
+            "The 5.2% fall in the shares over 3 months comes despite 15.06% revenue growth",
+        ),
+        (&[TODAY], "Today's move of 2.50% lifts the shares to 210.00"),
+        (
+            &[TODAY, TREND],
+            "The shares rose 2.50% today, but the chart trend is still down",
+        ),
+        (
+            &[TREND, LONG_AVERAGE],
+            "The trend is down and the close of 205.00 is under the 200-day average",
+        ),
+        (
+            &[SHORT_AVERAGE],
+            "At 205.00 the stock holds above its 50-day average",
+        ),
+        (
+            &[LONG_AVERAGE],
+            "The shares sit below their 200-day average of 221.00, so sellers have the edge",
+        ),
+        (
+            &[RANGE],
+            "The price is well above its 52-week low but 16% below its high",
+        ),
+        (
+            &[RSI],
+            "The shares are overbought, not oversold, with an RSI of 74.1",
+        ),
+        (
+            &[RSI],
+            "The RSI of 74.1 is overbought, so the shares could fall",
+        ),
+        (
+            &[VALUE],
+            "The shares are expensive at 38.01 times earnings, leaving little room for bad news",
+        ),
+        (
+            &[DEBT, CASH],
+            "Debt of 2.31 times equity is high for a company with negative free cash flow of $1.20 billion",
+        ),
+        (
+            &[MARGIN, REVENUE],
+            "Revenue grew 15.06% and the company keeps 27.60% of it as profit",
+        ),
+        (
+            &[BEATS],
+            "Earnings came in 3.6% above estimates in the latest quarter",
+        ),
+        (
+            &[BEATS, QUARTER],
+            "Earnings beat estimates, but the shares still fell 5.2% in 3 months",
+        ),
+        (
+            &[YIELD, VALUE],
+            "Higher yields hurt shares that cost 38.01 times earnings",
+        ),
+        (
+            &[YIELD],
+            "The 10-year yield has climbed to 5.04%, which weighs on future profits",
+        ),
+        (
+            &[JOBS],
+            "Unemployment dropped from 4.1% to 4%, so consumers can keep spending",
+        ),
+        (
+            &[CURVE],
+            "The 10-year yield is 0.19 points below the 2-year, a warning sign",
+        ),
+    ];
+
+    const WRONG_LATER: &[(&[&str], &str)] = &[
+        (
+            &[REVENUE],
+            "Demand looks weak, with revenue down 15.06% on the year",
+        ),
+        (
+            &[REVENUE],
+            "Sales continue to fall, which hurts the share price",
+        ),
+        (&[REVENUE], "Revenue slumped 15.06% in 12 months"),
+        (&[REVENUE], "Revenue grew 15.06 times in the last 12 months"),
+        (&[REVENUE], "Monthly revenue grew 15.06%"),
+        (
+            &[QUARTER],
+            "Over 3 months the shares gained 5.2%, better than the market",
+        ),
+        (&[QUARTER], "The market lost 3.1% in 3 months"),
+        (
+            &[QUARTER],
+            "The shares were ahead of the market over 3 months",
+        ),
+        (&[QUARTER], "The shares have climbed over the last 3 months"),
+        (&[TODAY], "The shares slid 2.50% today to 210.00"),
+        (&[TODAY], "The shares are up 2.50% this week"),
+        (
+            &[TODAY, QUARTER],
+            "The shares are down 2.50% today and 5.2% over 3 months",
+        ),
+        (
+            &[TREND, LONG_AVERAGE],
+            "The trend is up and the close is below the 200-day average",
+        ),
+        (&[SHORT_AVERAGE], "The 50-day average is above the close"),
+        (
+            &[LONG_AVERAGE],
+            "The stock trades higher than its 200-day average",
+        ),
+        (&[RANGE], "The shares have risen 16% from the high"),
+        (
+            &[VALUE],
+            "The stock looks undervalued at 38.01 times earnings",
+        ),
+        (&[DEBT], "Debt is low at 2.31 times equity"),
+        (
+            &[CASH],
+            "The company generated $1.20 billion of free cash flow in fiscal 2026",
+        ),
+        (
+            &[CASH],
+            "The company burned $1.20 trillion of cash in fiscal 2026",
+        ),
+        (
+            &[BEATS],
+            "Earnings came in 3.6% below estimates in the latest quarter",
+        ),
+        (&[YIELD], "Lower yields make future profits worth more"),
+        (&[JOBS], "Unemployment climbed to 4%, which hurts consumers"),
+        (
+            &[REVENUE],
+            "Microsoft's revenue grew 15.06% in the last 12 months",
+        ),
+        (&[QUARTER], "DELL shares fell 5.2% over 3 months"),
+    ];
+
+    /// Whether a summary would show this point.
+    fn shows(sheet: &Sheet, parts: &[&str], text: &str) -> bool {
+        let ids: Vec<usize> = parts
+            .iter()
+            .map(|part| {
+                let found = sheet.facts.iter().position(|fact| fact.text.contains(part));
+                found.unwrap_or_else(|| panic!("no fact with {part}")) + 1
+            })
+            .collect();
+        let headings = [Heading {
+            name: "ALL",
+            cite: Cite::Any,
+            most: 1,
+        }];
+        let cited: Vec<String> = ids.iter().map(usize::to_string).collect();
+        let mut checker = Checker::new(Layout {
+            sheet,
+            headings: &headings,
+            ids: &ids,
+            subject: "AAPL (Apple Inc.)",
+        });
+        checker.push(&format!("ALL:\n- {text} [{}]\n", cited.join(", ")));
+        checker.finish(None).points == 1
+    }
+
+    #[test]
+    fn points_that_contradict_their_facts_are_left_out_and_paraphrases_stay() {
+        let sheet = example();
+        let of = |cases: &[(&[&str], &'static str)], shown: bool| -> Vec<&'static str> {
+            cases
+                .iter()
+                .filter(|(parts, text)| shows(&sheet, parts, text) == shown)
+                .map(|(_, text)| *text)
+                .collect()
+        };
+        let mut failed = 0;
+        for (name, right, wrong) in [("First", RIGHT, WRONG), ("Later", RIGHT_LATER, WRONG_LATER)] {
+            let false_rejects = of(right, false);
+            let false_accepts = of(wrong, true);
+            println!(
+                "{name}: {} right points, {} left out: {false_rejects:#?}\n\
+                 {} wrong points, {} shown: {false_accepts:#?}",
+                right.len(),
+                false_rejects.len(),
+                wrong.len(),
+                false_accepts.len(),
+            );
+            failed += false_rejects.len() + false_accepts.len();
+        }
+        assert_eq!(failed, 0);
     }
 }
