@@ -265,10 +265,10 @@ fn volume_ratio(bars: &[DailyBar]) -> Option<f64> {
     let start = before.len().checked_sub(VOLUME_DAYS)?;
     let volumes: Vec<f64> = before[start..]
         .iter()
-        .map(|bar| bar.volume)
+        .map(|bar| bar.candle.volume)
         .collect::<Option<_>>()?;
     let usual = mean(volumes.into_iter());
-    (usual > 0.0).then_some(last.volume? / usual)
+    (usual > 0.0).then_some(last.candle.volume? / usual)
 }
 
 /// Swing highs, then swing lows, oldest first. Each counts only once the
@@ -905,8 +905,8 @@ pub(crate) mod tests {
                         high,
                         low,
                         close,
+                        volume: Some(1000.0),
                     },
-                    volume: Some(1000.0),
                 };
                 date -= Duration::days(1);
                 bar
@@ -970,12 +970,12 @@ pub(crate) mod tests {
 
         // 19 of the 20 days before the last had 1000 and one had 3000, so the
         // usual is 1100. Neither the last day nor the 21st before it counts.
-        days[29].volume = Some(2200.0);
-        days[9].volume = Some(3000.0);
-        days[8].volume = Some(1e9);
+        days[29].candle.volume = Some(2200.0);
+        days[9].candle.volume = Some(3000.0);
+        days[8].candle.volume = Some(1e9);
         assert_eq!(volume_ratio(&days), Some(2.0));
         assert_eq!(volume_ratio(&days[..20]), None);
-        days[15].volume = None;
+        days[15].candle.volume = None;
         assert_eq!(volume_ratio(&days), None);
     }
 
@@ -1068,7 +1068,6 @@ pub(crate) mod tests {
                 DailyBar {
                     date: day("2024-01-01") + Duration::days(index as i64),
                     candle,
-                    volume: None,
                 }
             })
             .collect();

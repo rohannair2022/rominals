@@ -116,6 +116,7 @@ pub struct Candle {
     pub high: f64,
     pub low: f64,
     pub close: f64,
+    pub volume: Option<f64>,
 }
 
 /// One finished trading day.
@@ -124,7 +125,6 @@ pub struct DailyBar {
     /// The day at the exchange.
     pub date: NaiveDate,
     pub candle: Candle,
-    pub volume: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -292,11 +292,10 @@ fn daily_history(result: &ChartResult, now: i64) -> Option<DailyHistory> {
     let today = date(now)?;
     let mut bars = extract_bars(result)
         .into_iter()
-        .map(|(candle, volume)| {
+        .map(|candle| {
             Some(DailyBar {
                 date: date(candle.timestamp)?,
                 candle,
-                volume,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -526,10 +525,7 @@ impl Yahoo {
 
 fn extract_snapshot(body: ChartResponse, ticker: &str) -> Result<QuoteSnapshot, io::Error> {
     let result = first_result(body, ticker)?;
-    let candles = extract_bars(&result)
-        .into_iter()
-        .map(|(candle, _)| candle)
-        .collect();
+    let candles = extract_bars(&result).into_iter().collect();
     Ok(QuoteSnapshot {
         meta: result.meta,
         candles,
@@ -566,8 +562,8 @@ fn first_result(body: ChartResponse, ticker: &str) -> Result<ChartResult, io::Er
         })
 }
 
-/// Candles with their volumes. Ones with a price missing are left out.
-fn extract_bars(result: &ChartResult) -> Vec<(Candle, Option<f64>)> {
+/// Candles with a price missing are left out.
+fn extract_bars(result: &ChartResult) -> Vec<Candle> {
     let Some(timestamps) = result.timestamp.as_ref() else {
         return Vec::new();
     };
@@ -600,14 +596,14 @@ fn extract_bars(result: &ChartResult) -> Vec<(Candle, Option<f64>)> {
             continue;
         }
 
-        let candle = Candle {
+        candles.push(Candle {
             timestamp,
             open,
             high,
             low,
             close,
-        };
-        candles.push((candle, series_value(&series.volume, index)));
+            volume: series_value(&series.volume, index),
+        });
     }
 
     candles
@@ -716,7 +712,7 @@ mod tests {
                             high: Some(vec![Some(11.0), Some(13.0), Some(15.0)]),
                             low: Some(vec![Some(9.5), Some(11.5), Some(14.0)]),
                             close: Some(vec![Some(10.5), Some(12.5), Some(14.5)]),
-                            volume: None,
+                            volume: Some(vec![Some(700.0), None, Some(1.0)]),
                         }]),
                     }),
                 }]),
@@ -733,7 +729,8 @@ mod tests {
                 open: 10.0,
                 high: 11.0,
                 low: 9.5,
-                close: 10.5
+                close: 10.5,
+                volume: Some(700.0),
             }
         );
     }
@@ -769,7 +766,7 @@ mod tests {
         assert_eq!(days(&sydney, last + 3600), ["2026-12-21"]);
         assert_eq!(days(&sydney, last + 9 * 3600), ["2026-12-21", "2026-12-22"]);
         assert_eq!(
-            daily_history(&sydney, last).unwrap().bars[0].volume,
+            daily_history(&sydney, last).unwrap().bars[0].candle.volume,
             Some(5.0)
         );
         // Bitcoin's Sunday lasts until midnight.

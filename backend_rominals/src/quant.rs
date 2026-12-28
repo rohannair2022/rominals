@@ -513,6 +513,7 @@ pub(crate) mod tests {
                 high: *close,
                 low: *close,
                 close: *close,
+                volume: None,
             })
             .collect()
     }

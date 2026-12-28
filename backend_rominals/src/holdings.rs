@@ -460,8 +460,8 @@ pub(crate) mod tests {
                     high: close * 1.01,
                     low: close * 0.99,
                     close: *close,
+                    volume: None,
                 },
-                volume: None,
             })
             .collect();
         DailyHistory {

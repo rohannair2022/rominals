@@ -571,12 +571,12 @@ pub(crate) mod tests {
                 high: close + 1.0,
                 low: close - 1.0,
                 close: *close,
+                volume: Some(if index + 1 == closes.len() {
+                    300.0
+                } else {
+                    100.0
+                }),
             },
-            volume: Some(if index + 1 == closes.len() {
-                300.0
-            } else {
-                100.0
-            }),
         });
         DailyHistory {
             splits: None,

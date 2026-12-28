@@ -1,9 +1,12 @@
 //! The price chart: candles drawn straight into the terminal grid.
 //!
-//! It only uses `│ █ ▀ ▄ ─ └ • ●`, which Consolas and other console fonts have.
+//! Laid out like the charts on trading sites: prices on the right, a dotted
+//! grid, and volume along the bottom behind the candles.
+//! It only uses `│ █ ▀ ▄ ─ · • ●`, which Consolas and other console fonts have.
 //! While the market is open, the day chart ends in a live part: the prices of
 //! the last minutes on the same scale as the candles.
 
+use super::datasets::compact;
 use super::indicators::Curve;
 use super::state::YahooLivePoint;
 use super::theme;
@@ -14,9 +17,16 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
-const PRICE_LABELS: u16 = 5;
-/// Room for a time label and the space around it.
-const TIME_LABEL_SPACING: u16 = 16;
+/// Fewest rows from one price label to the next.
+const PRICE_LABEL_ROWS: u16 = 2;
+/// Room for a volume such as 123.46M beside the axis.
+const MIN_AXIS_WIDTH: u16 = 8;
+/// The tallest volume bar's part of the chart, and the room that the candles
+/// leave free for the bars.
+const VOLUME_PART: f64 = 0.22;
+const VOLUME_ROOM: f64 = 0.15;
+/// Lower charts need all their rows for the candles.
+const VOLUME_MIN_HEIGHT: u16 = 10;
 /// Time covered by one column of the live part.
 const LIVE_COLUMN_MS: i64 = 5_000;
 const LIVE_COLUMNS: u16 = 12;
@@ -123,6 +133,10 @@ fn merge(candles: &[Candle], period: Period) -> Vec<Candle> {
                 last.high = last.high.max(candle.high);
                 last.low = last.low.min(candle.low);
                 last.close = candle.close;
+                last.volume = match (last.volume, candle.volume) {
+                    (Some(sum), Some(more)) => Some(sum + more),
+                    (sum, more) => sum.or(more),
+                };
             }
             _ => merged.push(*candle),
         }
@@ -191,14 +205,14 @@ pub(super) fn live_columns(width: u16, big_move: bool) -> u16 {
     }
 }
 
-/// Width of the price labels and the axis line beside them.
+/// Width of the price labels and the space around them.
 fn axis_width(candles: &[Candle]) -> u16 {
     let widest = candles
         .iter()
         .map(|candle| format!("{:.2}", candle.high).len())
         .max()
         .unwrap_or(0);
-    widest as u16 + 2
+    (widest as u16 + 2).max(MIN_AXIS_WIDTH)
 }
 
 /// How many candles fit, with a gap after each.
@@ -206,18 +220,106 @@ pub(super) fn capacity(candles: &[Candle], width: u16) -> usize {
     usize::from(width.saturating_sub(axis_width(candles)) / 2)
 }
 
-fn time_label(range: CandleRange, timestamp: i64) -> String {
-    let format = match range {
-        CandleRange::Day => "%H:%M",
-        CandleRange::Week => "%a %d",
-        CandleRange::Month => "%d %b",
-        CandleRange::Year => "%b %Y",
-        CandleRange::All => "%Y",
+/// A label on the time axis, centred on its candle.
+struct Tick {
+    x: u16,
+    left: u16,
+    text: String,
+    /// The start of a longer stretch, such as a year among months.
+    major: bool,
+}
+
+/// Labels where a new day, month or year starts. The longer stretches are
+/// placed first, and the others where there is still room.
+fn ticks(
+    candles: &[Candle],
+    range: CandleRange,
+    plot: Rect,
+    center: impl Fn(usize) -> u16,
+) -> Vec<Tick> {
+    let times: Vec<_> = candles
+        .iter()
+        .map(|candle| Local.timestamp_opt(candle.timestamp, 0).single())
+        .collect();
+    // Where the text changes, so does the stretch.
+    let starts = |format: &str| -> Vec<usize> {
+        let text = |index: usize| times[index].map(|time| time.format(format).to_string());
+        (1..times.len())
+            .filter(|&index| text(index) != text(index - 1))
+            .collect()
     };
-    Local
-        .timestamp_opt(timestamp, 0)
-        .single()
-        .map_or_else(String::new, |time| time.format(format).to_string())
+    let (mut majors, major_format, minors, minor_format) = match range {
+        CandleRange::Day => {
+            let half_hour = |index: &usize| {
+                let part = |index: usize| candles[index].timestamp.div_euclid(30 * 60);
+                part(*index) != part(index - 1)
+            };
+            let minors = (1..candles.len()).filter(half_hour).collect();
+            (starts("%F"), "%d %b", minors, "%H:%M")
+        }
+        CandleRange::Week => (starts("%F"), "%a %d", Vec::new(), ""),
+        CandleRange::Month => (starts("%Y %m"), "%b", starts("%F"), "%-d"),
+        CandleRange::Year => (starts("%Y"), "%Y", starts("%Y %m"), "%b"),
+        CandleRange::All => (starts("%Y"), "%Y", Vec::new(), ""),
+    };
+    if majors.is_empty() || range == CandleRange::Week {
+        majors.insert(0, 0);
+    }
+
+    let mut placed: Vec<Tick> = Vec::new();
+    for (indexes, format, major, gap) in [
+        (majors, major_format, true, 2),
+        (minors, minor_format, false, 5),
+    ] {
+        for index in indexes {
+            let Some(time) = times[index] else { continue };
+            let text = time.format(format).to_string();
+            let width = text.chars().count() as u16;
+            if width > plot.width {
+                continue;
+            }
+            let x = center(index);
+            let left = x
+                .saturating_sub(width / 2)
+                .clamp(plot.left(), plot.right() - width);
+            let free = placed.iter().all(|tick| {
+                let end = tick.left + tick.text.chars().count() as u16;
+                left >= end + gap || left + width + gap <= tick.left
+            });
+            if free {
+                placed.push(Tick {
+                    x,
+                    left,
+                    text,
+                    major,
+                });
+            }
+        }
+    }
+    placed
+}
+
+/// Round prices with room for their labels. True for the ones to stress.
+fn price_labels(scale: &Scale) -> Vec<(f64, bool)> {
+    let most = f64::from((scale.steps / 2 / PRICE_LABEL_ROWS).max(1));
+    let least = (scale.high - scale.low) / most;
+    let power = 10_f64.powf(least.log10().floor());
+    // Labels have two decimals, so closer prices would look the same.
+    let step = [1.0, 2.0, 2.5, 5.0, 10.0]
+        .map(|part| part * power)
+        .into_iter()
+        .find(|step| *step >= least * 0.999)
+        .unwrap_or(least)
+        .max(0.01);
+    if !step.is_finite() {
+        return Vec::new();
+    }
+    let (first, last) = ((scale.low / step).ceil(), (scale.high / step).floor());
+    (0..=(last - first).max(-1.0) as i64)
+        .map(|index| first + index as f64)
+        .filter(|count| *count <= last)
+        .map(|count| (count * step, count % 2.0 == 0.0))
+        .collect()
 }
 
 /// Turns prices into rows. Two steps per row, because a half block can end a
@@ -283,10 +385,9 @@ pub(super) fn draw(
     }
     // Two rows at the bottom hold the time axis and its labels.
     let whole = Rect {
-        x: area.x + axis,
-        y: area.y,
         width: area.width - axis,
         height: area.height - 2,
+        ..area
     };
     let live = extras
         .live
@@ -297,6 +398,16 @@ pub(super) fn draw(
         width: whole.width - live.map_or(0, |live| live.columns + 1),
         ..whole
     };
+    let most_volume = candles
+        .iter()
+        .filter_map(|candle| candle.volume)
+        .fold(0.0, f64::max);
+    let volume = most_volume > 0.0 && plot.height >= VOLUME_MIN_HEIGHT;
+    let low = if volume {
+        low - (high - low) * VOLUME_ROOM
+    } else {
+        low
+    };
     let scale = Scale {
         low,
         high,
@@ -304,7 +415,40 @@ pub(super) fn draw(
     };
     let buffer = frame.buffer_mut();
 
-    draw_axes(buffer, area, whole, &scale);
+    let pitch = (f64::from(plot.width) / candles.len() as f64).min(MAX_PITCH);
+    // Odd widths keep the wick in the middle.
+    let room = (pitch as u16).saturating_sub(1).clamp(1, MAX_BODY_WIDTH);
+    let body_width = if room.is_multiple_of(2) {
+        room - 1
+    } else {
+        room
+    };
+    let center = |index: usize| {
+        let x = plot.x + ((index as f64 + 0.5) * pitch) as u16;
+        x.min(plot.right() - 1)
+    };
+
+    let ticks = ticks(candles, range, plot, center);
+    draw_axes(buffer, area, whole, &scale, &ticks);
+    if volume {
+        for (index, candle) in candles.iter().enumerate() {
+            let height = candle.volume.unwrap_or(0.0) / most_volume;
+            // Up to the gap before the next bar.
+            let left = center(index).saturating_sub(body_width / 2);
+            let next = plot.x + ((index as f64 + 1.5) * pitch) as u16 - body_width / 2;
+            let columns = left.max(plot.left())..(next - 1).min(plot.right());
+            draw_volume(buffer, plot, columns, height, candle);
+        }
+    }
+    let price = extras
+        .price
+        .filter(|(price, _)| (low..=high).contains(price));
+    if let Some((price, color)) = price {
+        let y = whole.y + scale.step(price) / 2;
+        for x in whole.left()..whole.right() {
+            buffer[(x, y)].set_symbol("·").set_style(theme::fg(color));
+        }
+    }
     let levels = || {
         extras
             .levels
@@ -320,18 +464,6 @@ pub(super) fn draw(
         }
     }
 
-    let pitch = (f64::from(plot.width) / candles.len() as f64).min(MAX_PITCH);
-    // Odd widths keep the wick in the middle.
-    let room = (pitch as u16).saturating_sub(1).clamp(1, MAX_BODY_WIDTH);
-    let body_width = if room.is_multiple_of(2) {
-        room - 1
-    } else {
-        room
-    };
-    let center = |index: usize| {
-        let x = plot.x + ((index as f64 + 0.5) * pitch) as u16;
-        x.min(plot.right() - 1)
-    };
     for (index, candle) in candles.iter().enumerate() {
         draw_candle(buffer, plot, &scale, candle, center(index), body_width);
     }
@@ -354,28 +486,65 @@ pub(super) fn draw(
     if let Some(live) = live {
         draw_live(buffer, whole, &scale, live);
     }
-    if let Some((price, color)) = extras
-        .price
-        .filter(|(price, _)| (low..=high).contains(price))
-    {
-        let text = format!("{price:>width$.2}", width = usize::from(axis) - 2);
-        let y = plot.y + scale.step(price) / 2;
-        buffer.set_string(area.x, y, text, theme::block(color));
-    }
 
-    let last = candles.len() - 1;
-    let mut next_free = area.x;
-    let labels = usize::from((plot.width / TIME_LABEL_SPACING).clamp(2, 8));
-    for part in 0..=labels {
-        let index = last * part / labels;
-        let text = time_label(range, candles[index].timestamp);
-        let width = text.chars().count() as u16;
-        let x = center(index)
-            .saturating_sub(width / 2)
-            .min(plot.right().saturating_sub(width));
-        if x >= next_free && x + width <= plot.right() {
-            buffer.set_string(x, area.bottom() - 1, &text, theme::fg(theme::AMBER));
-            next_free = x + width + 1;
+    // The newest volume and price are marked on the axis. The price is last,
+    // so that it wins when they meet.
+    let mut tag = |y: u16, text: String, color: Color| {
+        let width = usize::from(axis);
+        let text = format!(" {text:<pad$}", pad = width - 1);
+        buffer.set_stringn(whole.right(), y, text, width, theme::block(color));
+    };
+    let newest = &candles[candles.len() - 1];
+    if let Some(amount) = newest.volume.filter(|amount| volume && *amount > 0.0) {
+        let rows = volume_steps(plot, amount / most_volume).div_ceil(2);
+        tag(plot.bottom() - rows, compact(amount), color_of(newest));
+    }
+    if let Some((price, color)) = price {
+        tag(plot.y + scale.step(price) / 2, format!("{price:.2}"), color);
+    }
+}
+
+fn color_of(candle: &Candle) -> Color {
+    if candle.close >= candle.open {
+        theme::CANDLE_UP
+    } else {
+        theme::CANDLE_DOWN
+    }
+}
+
+/// Half rows for a volume, given as a part of the biggest one.
+fn volume_steps(plot: Rect, part: f64) -> u16 {
+    let tallest = f64::from(plot.height * 2) * VOLUME_PART;
+    ((part * tallest).round() as u16).max(1)
+}
+
+/// Whole rows are backgrounds, so that a candle can be drawn over them.
+fn draw_volume(
+    buffer: &mut Buffer,
+    plot: Rect,
+    columns: std::ops::Range<u16>,
+    part: f64,
+    candle: &Candle,
+) {
+    if part <= 0.0 {
+        return;
+    }
+    let color = if candle.close >= candle.open {
+        theme::VOLUME_UP
+    } else {
+        theme::VOLUME_DOWN
+    };
+    let steps = volume_steps(plot, part);
+    for x in columns {
+        for row in 1..=steps / 2 {
+            buffer[(x, plot.bottom() - row)]
+                .set_symbol(" ")
+                .set_bg(color);
+        }
+        if steps % 2 == 1 {
+            buffer[(x, plot.bottom() - steps / 2 - 1)]
+                .set_symbol("▄")
+                .set_style(theme::fg(color));
         }
     }
 }
@@ -388,7 +557,8 @@ fn draw_level_name(buffer: &mut Buffer, plot: Rect, scale: &Scale, level: &Level
         return;
     }
     let y = plot.y + scale.step(level.price) / 2;
-    let free = |x: &u16| (*x..x + width).all(|x| matches!(buffer[(x, y)].symbol(), " " | "─"));
+    let free =
+        |x: &u16| (*x..x + width).all(|x| matches!(buffer[(x, y)].symbol(), " " | "─" | "·"));
     if let Some(x) = [plot.right() - width, plot.left()].into_iter().find(free) {
         buffer.set_string(x, y, text, theme::fg(level.color));
     }
@@ -430,9 +600,9 @@ fn draw_live(buffer: &mut Buffer, whole: Rect, scale: &Scale, live: &Live) {
             (low, high, last) = (low.min(price), high.max(price), price);
         }
         let color = if last > from {
-            theme::UP
+            theme::CANDLE_UP
         } else if last < from {
-            theme::DOWN
+            theme::CANDLE_DOWN
         } else {
             theme::VALUE
         };
@@ -477,33 +647,36 @@ fn draw_mark(buffer: &mut Buffer, plot: Rect, scale: &Scale, candle: &Candle, x:
         .set_style(style);
 }
 
-fn draw_axes(buffer: &mut Buffer, area: Rect, plot: Rect, scale: &Scale) {
-    let line = theme::fg(theme::DIM);
-    let axis_x = plot.x - 1;
-    for y in plot.top()..plot.bottom() {
-        buffer[(axis_x, y)].set_symbol("│").set_style(line);
-    }
-    buffer[(axis_x, plot.bottom())]
-        .set_symbol("└")
-        .set_style(line);
-    for x in plot.left()..plot.right() {
-        buffer[(x, plot.bottom())].set_symbol("─").set_style(line);
-    }
-
-    let last_row = plot.height - 1;
-    let labels = PRICE_LABELS.min(plot.height);
-    for index in 0..labels {
-        let part = f64::from(index) / f64::from((labels - 1).max(1));
-        let row = (part * f64::from(last_row)).round() as u16;
-        let price = scale.high - (scale.high - scale.low) * part;
-        let width = usize::from(plot.x - 2 - area.x) + 1;
+/// The grid, and the labels of both axes.
+fn draw_axes(buffer: &mut Buffer, area: Rect, plot: Rect, scale: &Scale, ticks: &[Tick]) {
+    let grid = theme::fg(theme::GRID);
+    for (price, stressed) in price_labels(scale) {
+        let y = plot.y + scale.step(price) / 2;
+        for x in (plot.left()..plot.right()).step_by(2) {
+            buffer[(x, y)].set_symbol("·").set_style(grid);
+        }
+        let color = if stressed { theme::VALUE } else { theme::DIM };
         buffer.set_stringn(
-            area.x,
-            plot.y + row,
-            format!("{price:>pad$.2}", pad = width - 1),
-            width,
-            theme::fg(theme::VALUE),
+            plot.right() + 1,
+            y,
+            format!("{price:.2}"),
+            usize::from(area.right() - plot.right() - 1),
+            theme::fg(color),
         );
+    }
+    for tick in ticks {
+        for y in plot.top()..plot.bottom() {
+            buffer[(tick.x, y)].set_symbol("·").set_style(grid);
+        }
+        let style = if tick.major {
+            theme::bold(theme::VALUE)
+        } else {
+            theme::fg(theme::DIM)
+        };
+        buffer.set_string(tick.left, area.bottom() - 1, &tick.text, style);
+    }
+    for x in plot.left()..plot.right() {
+        buffer[(x, plot.bottom())].set_symbol("─").set_style(grid);
     }
 }
 
@@ -521,7 +694,7 @@ fn draw_curve(
             return;
         }
         let cell = &mut buffer[(x, plot.y + scale.step(price) / 2)];
-        if matches!(cell.symbol(), " " | "─") {
+        if matches!(cell.symbol(), " " | "─" | "·") {
             cell.set_symbol("•").set_style(theme::fg(curve.color));
         }
     };
@@ -551,11 +724,7 @@ fn draw_candle(
     center: u16,
     body_width: u16,
 ) {
-    let style = theme::fg(if candle.close >= candle.open {
-        theme::UP
-    } else {
-        theme::DOWN
-    });
+    let style = theme::fg(color_of(candle));
     let (wick_top, wick_bottom) = (scale.step(candle.high) / 2, scale.step(candle.low) / 2);
     let (top, bottom) = {
         let (open, close) = (scale.step(candle.open), scale.step(candle.close));
@@ -599,6 +768,7 @@ mod tests {
             high,
             low,
             close,
+            volume: None,
         }
     }
 
@@ -679,7 +849,7 @@ mod tests {
                 .filter(|cell| cell.symbol() == symbol && cell.fg == color)
                 .count()
         };
-        for color in [theme::UP, theme::DOWN] {
+        for color in [theme::CANDLE_UP, theme::CANDLE_DOWN] {
             assert!(count("█", color) > 0 && count("│", color) > 0);
         }
         assert!(count("─", theme::AMBER) > 0);
@@ -722,7 +892,8 @@ mod tests {
         let mut dots = 0;
         for (before, after) in without.content().iter().zip(with.content()) {
             if after.symbol() == "•" {
-                assert_eq!((before.symbol(), after.fg), (" ", theme::CYAN));
+                assert!(matches!(before.symbol(), " " | "·"));
+                assert_eq!(after.fg, theme::CYAN);
                 dots += 1;
             } else {
                 assert_eq!(before, after);
@@ -785,16 +956,86 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer();
         // The last column holds the jump from 5.00 up to 9.50.
-        assert_eq!(buffer[(69, 1)].symbol(), "●");
-        assert_eq!(buffer[(69, 5)].symbol(), "█");
-        assert_eq!(buffer[(69, 5)].fg, theme::UP);
+        let last = 69 - MIN_AXIS_WIDTH;
+        assert_eq!(buffer[(last, 1)].symbol(), "●");
+        assert_eq!(buffer[(last, 5)].symbol(), "█");
+        assert_eq!(buffer[(last, 5)].fg, theme::CANDLE_UP);
         // Quiet seconds before it are a flat line.
-        assert_eq!(buffer[(66, 10)].fg, theme::VALUE);
+        assert_eq!(buffer[(last - 3, 10)].fg, theme::VALUE);
         // The price is marked on the axis, on the same row.
-        assert_eq!(buffer[(3, 1)].bg, theme::UP);
+        assert_eq!(buffer[(last + 1, 1)].bg, theme::UP);
         let text = terminal.backend().to_string();
         assert!(text.contains("-60s") && text.contains("now"), "{text}");
         assert_eq!(live_columns(30, true), 0);
         assert!(live_columns(120, true) > live_columns(120, false));
+    }
+
+    #[test]
+    fn merged_candles_add_their_volumes() {
+        let with = |minute: i64, volume| Candle {
+            volume,
+            ..candle(minute * 60, 1.0, 2.0, 0.5, 1.5)
+        };
+        let candles = [with(0, Some(5.0)), with(1, None), with(2, Some(7.0))];
+        let merged = merge(&candles, Period::Minutes(5));
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].volume, Some(12.0));
+        assert_eq!(merge(&candles[1..2], Period::Minutes(5))[0].volume, None);
+    }
+
+    #[test]
+    fn volume_bars_stand_on_the_time_axis_and_are_marked_beside_it() {
+        let candles = [(1_000_000.0, 9.0), (500_000.0, 6.0)].map(|(volume, close)| Candle {
+            volume: Some(volume),
+            ..candle(0, 8.0, 9.5, 5.5, close)
+        });
+        let mut terminal = Terminal::new(TestBackend::new(40, 32)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                let bounds = (5.0, 10.0);
+                let extras = Extras::default();
+                draw(frame, area, &candles, CandleRange::Year, bounds, &extras);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let height = |color| (0..30).filter(move |y| (0..32).any(|x| buffer[(x, *y)].bg == color));
+        assert_eq!(height(theme::VOLUME_UP).count(), 6);
+        assert_eq!(height(theme::VOLUME_DOWN).count(), 3);
+        assert_eq!(height(theme::VOLUME_DOWN).max(), Some(29));
+        assert!(terminal.backend().to_string().contains("500.0K"));
+    }
+
+    #[test]
+    fn price_labels_are_round_and_time_labels_never_touch() {
+        let scale = Scale {
+            low: 138.4,
+            high: 188.6,
+            steps: 90,
+        };
+        let labels = price_labels(&scale);
+        assert_eq!(labels[0], (140.0, true));
+        assert_eq!(labels[1], (142.5, false));
+        assert_eq!(labels.last(), Some(&(187.5, false)));
+
+        let day = 86_400;
+        let candles: Vec<Candle> = (0..200)
+            .map(|index| candle(1_780_000_000 + index * day, 1.0, 2.0, 0.5, 1.5))
+            .collect();
+        for range in CandleRange::ORDERED {
+            for width in [12, 40, 200] {
+                let plot = Rect::new(3, 0, width, 20);
+                let center = |index: usize| 3 + (index * usize::from(width) / 200) as u16;
+                let mut ticks = ticks(&candles, range, plot, center);
+                assert!(!ticks.is_empty(), "{range:?} {width}");
+                ticks.sort_by_key(|tick| tick.left);
+                for pair in ticks.windows(2) {
+                    let end = pair[0].left + pair[0].text.len() as u16;
+                    assert!(end < pair[1].left, "{range:?} {width}");
+                }
+                let last = ticks.last().unwrap();
+                assert!(last.left + last.text.len() as u16 <= plot.right());
+            }
+        }
     }
 }

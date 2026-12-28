@@ -1,6 +1,6 @@
 use super::analysts_tab;
 use super::candles;
-use super::datasets::{dataset_lines, prose_lines, short_title, wrap};
+use super::datasets::{compact, dataset_lines, prose_lines, short_title, wrap};
 use super::evidence_tab;
 use super::indicators::{self, Curve, Overlay, Verdict};
 use super::journal_tab;
@@ -16,7 +16,7 @@ use crate::api::fmp::DAILY_CALLS;
 use crate::api::google_news;
 use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE};
 use crate::api::ninjas;
-use crate::api::yahoo::{Candle, CandleRange, Meta};
+use crate::api::yahoo::{Candle, CandleRange, Meta, percent_change};
 use crate::evalstats::{Signal, evidence_for};
 use crate::forecast::Forecast;
 use crate::quant::{Outlook, RANGE_DAYS};
@@ -560,6 +560,65 @@ fn note_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// The newest candle in numbers: open, high, low, close, its change from the
+/// candle before, and its volume. The company goes in front if it fits.
+fn candle_line(
+    app: &App,
+    candles: &[Candle],
+    size: &str,
+    live: bool,
+    width: usize,
+) -> Line<'static> {
+    let Some((last, before)) = candles.split_last() else {
+        return Line::default();
+    };
+    let color = if last.close >= last.open {
+        theme::CANDLE_UP
+    } else {
+        theme::CANDLE_DOWN
+    };
+    let colored = |text: String| Span::styled(text, theme::fg(color));
+    let mut prices = Vec::new();
+    for (name, price) in [
+        ("O", last.open),
+        ("H", last.high),
+        ("L", last.low),
+        ("C", last.close),
+    ] {
+        prices.extend([value(name), colored(format!("{price:.2} "))]);
+    }
+    let from = before.last().map_or(last.open, |candle| candle.close);
+    if let Some(percent) = percent_change(Some(last.close), Some(from)) {
+        prices.push(colored(format!(
+            "{:+.2} ({percent:+.2}%)",
+            last.close - from
+        )));
+    }
+    let mut groups: Vec<Group> = vec![prices];
+    if let Some(volume) = last.volume {
+        groups.push(vec![value("Volume "), colored(compact(volume))]);
+    }
+    if let Some(meta) = &app.quote {
+        let name = meta.long_name.as_ref().or(meta.short_name.as_ref());
+        let mut text = format!("{} · {size}", name.unwrap_or(&meta.symbol));
+        if let Some(exchange) = &meta.full_exchange_name {
+            text += &format!(" · {exchange}");
+        }
+        let dot = if live { theme::CANDLE_UP } else { theme::DIM };
+        let company = vec![value(text), Span::styled(" ●", theme::fg(dot))];
+        let used: usize = groups
+            .iter()
+            .chain([&company])
+            .flatten()
+            .map(Span::width)
+            .sum();
+        if used + 2 * groups.len() <= width {
+            groups.insert(0, company);
+        }
+    }
+    flow(groups, width, 1).remove(0)
+}
+
 /// Draws the chart. `readout` adds the indicator values above it, for when
 /// the technical panel isn't beside it.
 fn render_price_chart(frame: &mut Frame, app: &App, area: Rect, readout: bool) {
@@ -596,6 +655,9 @@ fn render_price_chart(frame: &mut Frame, app: &App, area: Rect, readout: bool) {
         }
         groups.extend(curve_groups(&curves));
         let mut lines = Vec::new();
+        if body.height >= 14 {
+            lines.push(candle_line(app, &grouped, size, live, width));
+        }
         if readout && lines_on {
             groups.extend(momentum_groups(&grouped));
             lines.extend(flow(groups, width, 1));
@@ -673,7 +735,12 @@ fn render_price_chart(frame: &mut Frame, app: &App, area: Rect, readout: bool) {
     let price = quote.and_then(|meta| {
         let price = meta.regular_market_price?;
         let up = meta.chart_previous_close.is_none_or(|close| price >= close);
-        Some((price, if up { UP } else { DOWN }))
+        let color = if up {
+            theme::CANDLE_UP
+        } else {
+            theme::CANDLE_DOWN
+        };
+        Some((price, color))
     });
     let live = (live_columns > 0).then(|| candles::Live {
         points: &app.yahoo_live_prices,
@@ -1368,7 +1435,7 @@ pub(super) mod tests {
         for dataset in &app.finnhub_datasets {
             assert!(market.contains(short_title(&dataset.title)));
         }
-        assert!(market.contains("AAPL PRICE  DAILY  1 MIN CANDLES") && market.contains("110.50"));
+        assert!(market.contains("AAPL PRICE  DAILY  1 MIN CANDLES") && market.contains("110.00"));
     }
 
     #[test]
@@ -1470,6 +1537,7 @@ pub(super) mod tests {
                     high: open.max(close) + 0.06,
                     low: open.min(close) - 0.06,
                     close,
+                    volume: Some(90_000.0 + (minute * 7_919 % 60_000) as f64),
                 }
             })
             .collect();
@@ -1718,6 +1786,7 @@ pub(super) mod tests {
                 high: *close,
                 low: *close,
                 close: *close,
+                volume: None,
             })
             .collect()
     }

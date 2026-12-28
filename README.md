@@ -10,7 +10,8 @@ summary written by an AI model that runs locally.
 
 - **Overview**: one screen with the price chart, the technicals beside it, Wall
   Street buy ratings, the AI summary, your watchlist, and 19 panels of news,
-  filings, earnings, insider and Congress trades, short interest and more. While
+  filings, earnings, insider and Congress trades, short interest and more. The
+  chart shows candles over volume bars, with a price scale on the right. While
   the market is open, the day chart ends in the live price of the last minute,
   and shows more of it during a big move.
 - **AI Summary**: a 12-month price forecast and a short read on the company and

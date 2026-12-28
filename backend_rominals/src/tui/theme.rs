@@ -15,6 +15,13 @@ pub(super) const CYAN: Color = Color::Rgb(80, 200, 255);
 pub(super) const MAGENTA: Color = Color::Rgb(225, 120, 255);
 pub(super) const MENU_BAR: Color = Color::Rgb(140, 14, 20);
 pub(super) const PANEL_BAR: Color = Color::Rgb(44, 44, 48);
+/// The price chart has its own softer green and red, and dark ones for the
+/// volume behind its candles.
+pub(super) const CANDLE_UP: Color = Color::Rgb(8, 153, 129);
+pub(super) const CANDLE_DOWN: Color = Color::Rgb(242, 54, 69);
+pub(super) const VOLUME_UP: Color = Color::Rgb(6, 78, 67);
+pub(super) const VOLUME_DOWN: Color = Color::Rgb(122, 30, 38);
+pub(super) const GRID: Color = Color::Rgb(56, 56, 62);
 
 pub(super) fn fg(color: Color) -> Style {
     Style::default().fg(color)
@@ -90,8 +97,10 @@ impl Theme {
         let rgb = Color::Rgb;
         match (self, color) {
             (Self::Dark | Self::NoColour, color) => color,
-            (Self::ColourBlind, UP) => rgb(90, 175, 255),
-            (Self::ColourBlind, DOWN) => rgb(255, 135, 0),
+            (Self::ColourBlind, UP | CANDLE_UP) => rgb(90, 175, 255),
+            (Self::ColourBlind, DOWN | CANDLE_DOWN) => rgb(255, 135, 0),
+            (Self::ColourBlind, VOLUME_UP) => rgb(35, 75, 115),
+            (Self::ColourBlind, VOLUME_DOWN) => rgb(115, 60, 0),
             // Labels move away from the orange of losses.
             (Self::ColourBlind, AMBER) => rgb(200, 190, 150),
             (Self::ColourBlind, CYAN) => rgb(120, 235, 215),
@@ -101,8 +110,11 @@ impl Theme {
             (Self::Light, AMBER) => rgb(140, 72, 0),
             (Self::Light, VALUE) => rgb(20, 20, 20),
             (Self::Light, DIM) => rgb(95, 95, 95),
-            (Self::Light, UP) => rgb(0, 105, 45),
-            (Self::Light, DOWN) => rgb(180, 20, 20),
+            (Self::Light, UP | CANDLE_UP) => rgb(0, 105, 45),
+            (Self::Light, DOWN | CANDLE_DOWN) => rgb(180, 20, 20),
+            (Self::Light, VOLUME_UP) => rgb(170, 220, 205),
+            (Self::Light, VOLUME_DOWN) => rgb(250, 195, 195),
+            (Self::Light, GRID) => rgb(200, 200, 206),
             (Self::Light, YELLOW) => rgb(110, 80, 0),
             (Self::Light, CYAN) => rgb(0, 85, 140),
             (Self::Light, MAGENTA) => rgb(125, 25, 145),
@@ -122,12 +134,19 @@ impl Theme {
                 cell.bg = self.color(cell.bg);
                 continue;
             }
-            // Rising candles are hatched and falling ones solid.
-            if cell.fg == UP && cell.symbol() == "█" {
+            // Rising candles are hatched and falling ones solid; volume is
+            // lighter than both. The grid would be as bright as the prices.
+            let volume = matches!(cell.bg, VOLUME_UP | VOLUME_DOWN);
+            if cell.fg == CANDLE_UP && cell.symbol() == "█" {
                 cell.set_symbol("▒");
+            } else if (volume && cell.symbol() == " ") || matches!(cell.fg, VOLUME_UP | VOLUME_DOWN)
+            {
+                cell.set_symbol("░");
+            } else if cell.fg == GRID {
+                cell.set_symbol(" ");
             }
             let bar = matches!(cell.bg, MENU_BAR | PANEL_BAR);
-            let block = !bar && !matches!(cell.bg, BACKGROUND | Color::Reset);
+            let block = !bar && !volume && !matches!(cell.bg, BACKGROUND | Color::Reset);
             if bar {
                 cell.modifier |= Modifier::UNDERLINED;
             }
@@ -168,7 +187,18 @@ mod tests {
     fn every_colour_can_be_read_on_its_background() {
         for theme in [Theme::Dark, Theme::ColourBlind, Theme::Light] {
             let on = |text, back| contrast(theme.color(text), theme.color(back));
-            for text in [AMBER, VALUE, DIM, UP, DOWN, YELLOW, CYAN, MAGENTA] {
+            for text in [
+                AMBER,
+                VALUE,
+                DIM,
+                UP,
+                DOWN,
+                YELLOW,
+                CYAN,
+                MAGENTA,
+                CANDLE_UP,
+                CANDLE_DOWN,
+            ] {
                 let found = on(text, BACKGROUND);
                 assert!(found >= 4.5, "{theme:?} {text:?} {found:.1}");
             }

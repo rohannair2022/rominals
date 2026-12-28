@@ -80,8 +80,8 @@ fn load(name: &str) -> Option<Stock> {
                 high,
                 low,
                 close,
+                volume: at("volume"),
             },
-            volume: at("volume"),
         });
         opens.push(open * total / close);
     }
@@ -707,8 +707,8 @@ fn a_trade_ends_at_its_stop_first_and_gaps_fill_at_the_open() {
             high,
             low,
             close,
+            volume: None,
         },
-        volume: None,
     };
     let quiet = bar(10.0, 10.5, 9.5, 10.2);
     assert_eq!(play(&[quiet, quiet], 9.0, 12.0), 10.2);
