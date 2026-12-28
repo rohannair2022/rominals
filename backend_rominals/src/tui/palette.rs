@@ -138,7 +138,10 @@ pub(crate) fn handle(app: &mut App, key: &KeyEvent) -> Outcome {
                     let chosen = entries.into_iter().nth((*selected).min(last));
                     // A row that only explains a problem can't be chosen.
                     let does = |entry: &Entry| {
-                        entry.ticker.is_some() || entry.command.is_some() || entry.change.is_some()
+                        entry.ticker.is_some()
+                            || entry.command.is_some()
+                            || entry.change.is_some()
+                            || entry.filter.is_some()
                     };
                     if let Some(entry) = chosen.filter(does) {
                         app.popup = Popup::None;

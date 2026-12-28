@@ -51,7 +51,7 @@ fn every_quit_key_quits_from_every_tab() {
     }
 }
 
-const TABS: [MainTab; 10] = [
+const TABS: [MainTab; 11] = [
     MainTab::Market,
     MainTab::Watchlist,
     MainTab::Technical,
@@ -61,6 +61,7 @@ const TABS: [MainTab; 10] = [
     MainTab::Journal,
     MainTab::Evidence,
     MainTab::Valuation,
+    MainTab::Screener,
     MainTab::Summary,
 ];
 
@@ -76,6 +77,7 @@ fn every_tab_key_opens_its_tab_from_the_overview_and_goes_back() {
         ('k', MainTab::Journal),
         ('x', MainTab::Evidence),
         ('u', MainTab::Valuation),
+        ('f', MainTab::Screener),
     ] {
         for key in [key, key.to_ascii_uppercase()] {
             let mut app = loaded();
@@ -242,6 +244,7 @@ fn every_tab_draws_its_own_screen_at_every_size() {
         MainTab::Journal => "JOURNAL",
         MainTab::Evidence => "NO EDGE",
         MainTab::Valuation => "VALUATION",
+        MainTab::Screener => "SCREENER",
         MainTab::Summary => "SUMMARY",
     };
     for loaded_ticker in [false, true] {
@@ -503,4 +506,48 @@ fn a_full_screen_draws_quickly() {
     times.sort();
     println!("middle of 15 frames: {:?}", times[7]);
     assert!(times[7].as_millis() < 500, "{:?}", times[7]);
+}
+
+#[test]
+fn a_filter_from_the_palette_narrows_the_screener() {
+    use super::keymap::entries;
+    let stock = |ticker: &str, rsi| crate::screener::Stock {
+        ticker: ticker.to_string(),
+        date: "2026-12-24".parse().unwrap(),
+        price: 50.0,
+        day: None,
+        week: None,
+        month: None,
+        quarter: None,
+        year: None,
+        rsi,
+        volume: None,
+        high: None,
+        averages: [None; 3],
+        saved: false,
+    };
+    let mut app = loaded();
+    app.screen = Some(crate::screener::Screen {
+        stocks: vec![
+            stock("LOW", Some(30.0)),
+            stock("TOP", Some(80.0)),
+            stock("NONE", None),
+        ],
+        ..Default::default()
+    });
+    app.active_tab = MainTab::Screener;
+    assert_eq!(app.screened().len(), 3);
+    app.screen_filter = entries(&app, "screen rsi < 40").remove(0).filter.unwrap();
+    assert_eq!(app.screened(), ["LOW"]);
+    let text = screen(&app, 100, 30);
+    assert!(text.contains("1 match, 1 fail, 1 lacked data"), "{text}");
+    assert_eq!(app.tables()[0].rows.len(), 1);
+    assert!(entries(&app, "screen nonsense > 1")[0].filter.is_none());
+    assert!(
+        entries(&app, "screen all")[0]
+            .filter
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
 }

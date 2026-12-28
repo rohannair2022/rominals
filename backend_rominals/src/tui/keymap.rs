@@ -7,6 +7,7 @@ use crate::api::yahoo::CandleRange;
 use crate::holdings::Change;
 use crate::journal;
 use crate::portfolio::parse_trade;
+use crate::screener::Filter;
 use chrono::Local;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -167,6 +168,14 @@ pub(crate) const BINDINGS: &[Binding] = &[
         None,
     ),
     bind(
+        Command::Tab(MainTab::Screener),
+        "CTRL+F",
+        ctrl('f'),
+        "Screener: filter the watchlist",
+        &["SCREEN", "SCREENER", "FILTER"],
+        None,
+    ),
+    bind(
         Command::Tab(MainTab::Evidence),
         "CTRL+X",
         ctrl('x'),
@@ -324,6 +333,10 @@ pub(crate) const OTHER_KEYS: &[(&str, &str)] = &[
         "In the palette: what a trade would do to your risk",
     ),
     (
+        "SCREEN RSI < 40",
+        "In the palette: filter the watchlist (SCREEN ALL clears)",
+    ),
+    (
         "THESIS AAPL ...",
         "In the palette: write down a view (then CLOSE AAPL)",
     ),
@@ -350,6 +363,8 @@ pub(crate) struct Entry {
     pub(crate) command: Option<Command>,
     /// Writes a trade or a thesis down.
     pub(crate) change: Option<Change>,
+    /// Shows the screener with this filter.
+    pub(crate) filter: Option<Filter>,
     pub(crate) label: String,
     pub(crate) key: &'static str,
 }
@@ -416,6 +431,7 @@ fn commands(query: &str, ticker: Option<&str>) -> Vec<(i32, Entry)> {
                     ticker: ticker.map(str::to_string),
                     command: Some(binding.command),
                     change: None,
+                    filter: None,
                     label,
                     key: if ticker.is_none() { binding.key } else { "" },
                 },
@@ -431,9 +447,35 @@ fn load(ticker: &str, detail: &str) -> Entry {
         ticker: Some(ticker.to_string()),
         command: None,
         change: None,
+        filter: None,
         label: format!("{ticker:<8} {detail}"),
         key: "",
     }
+}
+
+/// The row for `SCREEN RSI < 40 MONTH > 5`; `SCREEN ALL` drops the filter.
+fn screen_row(query: &str) -> Option<Entry> {
+    let line = query.strip_prefix("SCREEN ")?.trim();
+    let read = match line {
+        "ALL" => Ok(Filter::default()),
+        line => Filter::parse(line),
+    };
+    let (filter, label) = match read {
+        Ok(filter) if filter.is_empty() => (Some(filter), "Screen: show every stock".to_string()),
+        Ok(filter) => {
+            let label = format!("Screen the watchlist: {}", filter.text());
+            (Some(filter), label)
+        }
+        Err(problem) => (None, problem),
+    };
+    Some(Entry {
+        ticker: None,
+        command: None,
+        change: None,
+        filter,
+        label,
+        key: "",
+    })
 }
 
 /// The row for `BUY 10 AAPL 190.50`, or what is still wrong with it.
@@ -475,6 +517,7 @@ fn trade_row(query: &str) -> Option<Entry> {
         ticker: None,
         command: None,
         change,
+        filter: None,
         label,
         key: "",
     })
@@ -503,6 +546,7 @@ fn journal_row(typed: &str) -> Option<Entry> {
         ticker: None,
         command: None,
         change,
+        filter: None,
         label,
         key: "",
     })
@@ -511,7 +555,10 @@ fn journal_row(typed: &str) -> Option<Entry> {
 /// The palette's rows for what has been typed, best first.
 pub(crate) fn entries(app: &App, typed: &str) -> Vec<Entry> {
     let query = typed.trim().to_uppercase();
-    if let Some(row) = trade_row(&query).or_else(|| journal_row(typed)) {
+    if let Some(row) = trade_row(&query)
+        .or_else(|| screen_row(&query))
+        .or_else(|| journal_row(typed))
+    {
         return vec![row];
     }
     let known = |ticker: &str| {

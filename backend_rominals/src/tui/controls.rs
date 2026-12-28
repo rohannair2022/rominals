@@ -57,6 +57,12 @@ fn choose<F>(app: &mut App, entry: Entry, fetch_quote: F) -> bool
 where
     F: Fn(&mut App, &str, bool),
 {
+    if let Some(filter) = entry.filter {
+        app.active_tab = MainTab::Screener;
+        app.screen_filter = filter;
+        app.screen_selected = 0;
+        return true;
+    }
     if let Some(change) = entry.change {
         app.active_tab = match change {
             Change::Write(_) | Change::Close { .. } => MainTab::Journal,
@@ -165,6 +171,7 @@ where
             let selected = match app.active_tab {
                 _ if !app.input.is_empty() => None,
                 MainTab::Watchlist => app.watchlist.get(app.watch_selected).cloned(),
+                MainTab::Screener => app.screened().get(app.screen_selected).cloned(),
                 MainTab::Analysts => app
                     .analysts
                     .get(app.analyst_selected)
@@ -247,6 +254,10 @@ where
         (KeyCode::Home, _) if app.active_tab == MainTab::Portfolio => {
             app.trade_to_remove = None;
             app.trade_selected = 0;
+            true
+        }
+        (KeyCode::Home, _) if app.active_tab == MainTab::Screener => {
+            app.screen_selected = 0;
             true
         }
         (KeyCode::Home, _) if app.active_tab == MainTab::Watchlist => {

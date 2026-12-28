@@ -1065,6 +1065,7 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
         (MainTab::Portfolio, " PORTFOLIO ", " PORT "),
         (MainTab::Journal, " JOURNAL ", " JRNL "),
         (MainTab::Valuation, " VALUATION ", " VAL "),
+        (MainTab::Screener, " SCREENER ", " SCR "),
         (MainTab::Evidence, " EVIDENCE ", " EVID "),
         (MainTab::Summary, summary_title, " AI "),
     ];
@@ -1259,6 +1260,7 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
         MainTab::Journal => journal_tab::render_tab(frame, app, body),
         MainTab::Evidence => evidence_tab::render_tab(frame, app, body),
         MainTab::Valuation => valuation_tab::render_tab(frame, app, body),
+        MainTab::Screener => super::screener_tab::render_tab(frame, app, body),
         MainTab::Summary => render_summary_tab(frame, app, body),
     }
     frame.render_widget(Paragraph::new(status_line(app)), status);

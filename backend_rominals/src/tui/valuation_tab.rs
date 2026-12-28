@@ -293,24 +293,24 @@ fn lines(valued: &Valued, width: usize) -> Vec<Line<'static>> {
             Err(_) => "n/a".to_string(),
         };
         let note = line.value.as_ref().err().unwrap_or(&line.meaning);
-        let mut parts = wrap(note, width.saturating_sub(36)).into_iter();
+        let mut parts = wrap(note, width.saturating_sub(41)).into_iter();
         lines.push(Line::from(vec![
-            label(format!("{:<24}", line.name)),
-            value(format!("{shown:>10}")),
+            label(format!("{:<31}", line.name)),
+            value(format!("{shown:>8}")),
             dim(format!("  {}", parts.next().unwrap_or_default())),
         ]));
-        lines.extend(parts.map(|part| Line::from(dim(format!("{:36}{part}", "")))));
+        lines.extend(parts.map(|part| Line::from(dim(format!("{:41}{part}", "")))));
     }
     lines.push(Line::default());
     lines.push(heading("WHAT WAS ASSUMED"));
     for assumed in &report.assumptions {
-        let mut parts = wrap(&assumed.from, width.saturating_sub(36)).into_iter();
+        let mut parts = wrap(&assumed.from, width.saturating_sub(41)).into_iter();
         lines.push(Line::from(vec![
-            label(format!("{:<24}", assumed.name)),
-            value(format!("{:>10}", show(assumed.value, assumed.unit))),
+            label(format!("{:<31}", assumed.name)),
+            value(format!("{:>8}", show(assumed.value, assumed.unit))),
             dim(format!("  {}", parts.next().unwrap_or_default())),
         ]));
-        lines.extend(parts.map(|part| Line::from(dim(format!("{:36}{part}", "")))));
+        lines.extend(parts.map(|part| Line::from(dim(format!("{:41}{part}", "")))));
     }
     if !report.notes.is_empty() {
         lines.push(Line::default());

@@ -16,6 +16,7 @@ mod radar;
 #[cfg(test)]
 mod regression;
 mod risk_view;
+mod screener_tab;
 mod state;
 mod technical;
 mod theme;
@@ -49,6 +50,7 @@ use crate::forecast::{Forecast, Prospects};
 use crate::guard::Sheet;
 use crate::holdings::{self, Change, Report};
 use crate::quant::{self, Outlook};
+use crate::screener::{self, Screen};
 use crate::technical::{BENCHMARK, Earnings, Facts, Summary, analyze, summarize};
 use crate::watch::notes::{self, ChartNote, NotesRequest};
 use crate::watch::{self, WatchEvent};
@@ -132,6 +134,7 @@ enum AnalysisEvent {
     Analysts(analysts::Update),
     Radar(Box<ninjas::Panels>),
     Portfolio(Box<Result<Report, String>>),
+    Screen(Box<Screen>),
     Valuation {
         ticker: String,
         result: Box<Result<Valued, String>>,
@@ -874,6 +877,11 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
         AnalysisEvent::Watch(_) => {}
         AnalysisEvent::Analysts(update) => app.set_analysts(update),
         AnalysisEvent::Portfolio(result) => app.set_portfolio(*result),
+        AnalysisEvent::Screen(screen) => {
+            app.screen = Some(*screen);
+            let last = app.screened().len().saturating_sub(1);
+            app.screen_selected = app.screen_selected.min(last);
+        }
         AnalysisEvent::Valuation { ticker, result } => {
             if app.valuation_asked.as_ref() == Some(&ticker) {
                 app.valuation_asked = None;
@@ -1085,6 +1093,20 @@ fn start_chart_notes(tx: &Sender<AnalysisEvent>) -> Sender<NotesRequest> {
     ask
 }
 
+/// The screener's prices are daily ones, so this only catches a new day.
+const SCREEN_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+fn start_screener(tx: &Sender<AnalysisEvent>) -> Sender<Vec<String>> {
+    let (ask, asked) = mpsc::channel();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        screener::run(&asked, |screen| {
+            tx.send(AnalysisEvent::Screen(Box::new(screen))).is_ok()
+        });
+    });
+    ask
+}
+
 fn start_portfolio(tx: &Sender<AnalysisEvent>) -> Sender<Change> {
     let (ask, asked) = mpsc::channel();
     let tx = tx.clone();
@@ -1147,6 +1169,8 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let ask_for_notes = start_chart_notes(&analysis_tx);
         let book = start_portfolio(&analysis_tx);
         let mut portfolio_asked: Option<Instant> = None;
+        let screener = start_screener(&analysis_tx);
+        let mut screen_asked = None;
         let mut notes_asked: Option<(String, CandleRange, Instant)> = None;
         let feeds_tx = analysis_tx.clone();
         thread::spawn(move || {
@@ -1201,6 +1225,17 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
             }
             for change in app.book_changes.drain(..) {
                 let _ = book.send(change);
+            }
+            if app.active_tab != MainTab::Screener {
+                screen_asked = None;
+            } else if screen_asked
+                .as_ref()
+                .is_none_or(|(list, time): &(Vec<String>, Instant)| {
+                    *list != app.watchlist || time.elapsed() >= SCREEN_INTERVAL
+                })
+            {
+                screen_asked = Some((app.watchlist.clone(), Instant::now()));
+                let _ = screener.send(app.watchlist.clone());
             }
             if let Some((ticker, meta)) = valuation_tab::wanted(&app) {
                 app.valuation_asked = Some(ticker.clone());

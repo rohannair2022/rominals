@@ -453,6 +453,8 @@ answers are shown instead.
 | `Ctrl+O` | Open or close the Portfolio tab |
 | `Ctrl+K` | Open or close the Journal tab |
 | `Ctrl+X` | Open or close the Evidence tab |
+| `Ctrl+U` | Open or close the Valuation tab: what the price needs, three cases and what was assumed. Read from the SEC's `companyfacts`, kept a day in the state folder; US companies in the app's list only |
+| `Ctrl+F` | Open or close the Screener for the watchlist. `SCREEN RSI < 40 MONTH > 5` in the `Ctrl+P` line filters it, `SCREEN ALL` shows every stock |
 | `Ctrl+L` | Open or close the watchlist |
 | `+` | Add the typed ticker, or the stock on screen, to the watchlist |
 | `Delete` | Remove the selected stock, on the watchlist |

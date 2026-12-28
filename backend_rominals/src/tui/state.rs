@@ -17,6 +17,7 @@ use crate::exposure::WhatIf;
 use crate::forecast::Forecast;
 use crate::holdings::{Change, Report};
 use crate::quant::Outlook;
+use crate::screener::{Filter, Screen};
 use crate::technical::{Facts, Summary};
 use crate::watch::notes::ChartNote;
 use crate::watch::{MAX_TICKERS, StockMove, WatchEvent, WatchQuote};
@@ -60,6 +61,7 @@ pub(crate) enum MainTab {
     Journal,
     Evidence,
     Valuation,
+    Screener,
     Summary,
 }
 
@@ -160,6 +162,10 @@ pub(crate) struct App {
     pub(crate) journal_scroll: u16,
     pub(crate) evidence_scroll: u16,
     pub(crate) valuation_scroll: u16,
+    /// The watchlist's figures; `None` until they are worked out.
+    pub(crate) screen: Option<Screen>,
+    pub(crate) screen_filter: Filter,
+    pub(crate) screen_selected: usize,
     /// The last stock valued, or why it wasn't.
     pub(crate) valuation: Option<(String, Result<Valued, String>)>,
     /// The stock whose accounts are being read.
@@ -266,6 +272,9 @@ impl Default for App {
             journal_scroll: 0,
             evidence_scroll: 0,
             valuation_scroll: 0,
+            screen: None,
+            screen_filter: Filter::default(),
+            screen_selected: 0,
             valuation: None,
             valuation_asked: None,
             trade_to_remove: None,
@@ -520,6 +529,12 @@ impl App {
             let time = chrono::DateTime::from_timestamp(at, 0);
             json!(time.map(|time| time.to_rfc3339()))
         };
+        if self.active_tab == MainTab::Screener {
+            let Some(screen) = &self.screen else {
+                return Vec::new();
+            };
+            return vec![self.screen_filter.apply(&screen.stocks).table()];
+        }
         if matches!(self.active_tab, MainTab::Portfolio | MainTab::Journal) {
             let Some(Ok(report)) = &self.portfolio else {
                 return Vec::new();
@@ -687,6 +702,16 @@ impl App {
         };
     }
 
+    /// The stocks that match the filter, in the order shown.
+    pub(crate) fn screened(&self) -> Vec<String> {
+        let Some(screen) = &self.screen else {
+            return Vec::new();
+        };
+        let found = self.screen_filter.apply(&screen.stocks);
+        let passed = found.passed.iter();
+        passed.map(|stock| stock.ticker.clone()).collect()
+    }
+
     /// Scroll position of whichever panel the visible tab scrolls.
     pub(crate) fn active_scroll_mut(&mut self) -> Option<&mut u16> {
         match self.active_tab {
@@ -695,7 +720,11 @@ impl App {
             MainTab::Journal => Some(&mut self.journal_scroll),
             MainTab::Evidence => Some(&mut self.evidence_scroll),
             MainTab::Valuation => Some(&mut self.valuation_scroll),
-            MainTab::Watchlist | MainTab::Analysts | MainTab::Radar | MainTab::Portfolio => None,
+            MainTab::Watchlist
+            | MainTab::Analysts
+            | MainTab::Radar
+            | MainTab::Portfolio
+            | MainTab::Screener => None,
             MainTab::Market => self
                 .active_finnhub_dataset_mut()
                 .map(|dataset| &mut dataset.scroll),
@@ -710,6 +739,13 @@ impl App {
                 .watch_selected
                 .saturating_add_signed(rows.into())
                 .min(self.watchlist.len().saturating_sub(1));
+            return;
+        }
+        if self.active_tab == MainTab::Screener {
+            self.screen_selected = self
+                .screen_selected
+                .saturating_add_signed(rows.into())
+                .min(self.screened().len().saturating_sub(1));
             return;
         }
         if self.active_tab == MainTab::Analysts {

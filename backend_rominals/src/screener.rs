@@ -579,6 +579,7 @@ pub(crate) mod tests {
             }),
         });
         DailyHistory {
+            splits: None,
             bars: bars.collect(),
             today,
         }
