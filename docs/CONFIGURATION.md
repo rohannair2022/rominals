@@ -326,7 +326,10 @@ The AI Summary tab starts with where the price could be in 12 months. The AI
 gets the same numbers.
 
 - **ANALYSTS**: the average, lowest and highest price target from FMP. Its free
-  plan leaves out many stocks; those show only the ratings.
+  plan leaves out many stocks. Those use the newest target of each firm in the
+  [saved ratings](#analyst-ratings) of the last 90 days, marked `latest of 2
+  firms, 90 days`. That is a sample and not a consensus, so it isn't used for
+  AVERAGE and the AI may not count it for or against the stock.
 - **FUNDAMENTALS**: Rominals' own estimate. It is a formula, not a guess by the
   AI model. It starts from a usual year (+7%) and adds part of the growth in
   earnings and sales that analysts expect over the next four reports, and part
@@ -338,7 +341,8 @@ gets the same numbers.
   Companies that failed or were bought are missing from that check, and its
   years overlap, so it covers only about eight separate years.
   Without enough price history for a range there is no estimate.
-- **AVERAGE**: halfway between the two, when there are both.
+- **AVERAGE**: halfway between the two, when there are both and the first is a
+  consensus.
 
 **Our own estimate is not validated.** An earlier version of this page said it
 was typically 15% off after a year, against 17% for assuming no change. That
@@ -409,9 +413,10 @@ Limits of the free plan:
   panels say `API NINJAS`.
 - Its data may not be stored, so nothing is saved and a stock is asked for again
   each time it is opened. Only the number of calls is kept, in `news.db`.
-- It allows 3,000 calls a month and 100 an hour. Rominals stops at 95 in 24
-  hours; the status line shows how many are left. Opening a stock takes 5 and
-  the Radar 12, so that is about 16 stocks a day with one look at the Radar.
+- It allows 3,000 calls a month and 100 an hour. Rominals stops at 100 in
+  an hour. The month is only counted, from the 1st (UTC): the status line shows
+  how many are left, and past 3,000 API Ninjas refuses calls itself. Opening a
+  stock takes 5 and the Radar 12.
   The Radar loads when it is opened, and again after three hours on screen.
 - Congress trades appear 7 days after they were disclosed, and members have up
   to 45 days to disclose. The Senate isn't covered.

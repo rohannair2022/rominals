@@ -252,12 +252,16 @@ fn target(rows: &[Value]) -> Option<Target> {
         median: value("targetMedian")?,
         low: value("targetLow")?,
         high: value("targetHigh")?,
+        firms: None,
     })
 }
 
 pub fn target_text(target: &Target) -> String {
+    let firms = target
+        .firms_text()
+        .map_or(String::new(), |firms| format!(" ({firms}; no consensus)"));
     format!(
-        "{:.2} on average, {:.2} median, from {:.2} to {:.2}",
+        "{:.2} on average, {:.2} median, from {:.2} to {:.2}{firms}",
         target.average, target.median, target.low, target.high
     )
 }

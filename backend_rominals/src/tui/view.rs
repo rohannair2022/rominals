@@ -909,7 +909,9 @@ fn forecast_lines(forecast: &Forecast, now: Option<f64>, width: usize) -> Vec<Li
                 "ANALYSTS",
                 target.average,
                 Some((target.low, target.high)),
-                "lowest-highest",
+                &target
+                    .firms_text()
+                    .unwrap_or_else(|| "lowest-highest".to_string()),
             ),
             Err(reason) => missing("ANALYSTS", &format!("No price target: {reason}")),
         },
@@ -1197,9 +1199,9 @@ fn status_line(app: &App) -> Line<'static> {
     }
     if let Some(left) = app.ninjas_calls_left {
         spans.push(label("  NINJAS "));
-        let color = if left > 20 { UP } else { YELLOW };
+        let color = if left > 300 { UP } else { YELLOW };
         spans.push(Span::styled(
-            format!("{left}/{} calls left", ninjas::DAILY_CALLS),
+            format!("{left}/{} left this month", ninjas::MONTHLY_CALLS),
             theme::fg(color),
         ));
     }
@@ -1325,6 +1327,13 @@ pub(super) mod tests {
         let screen = screen_at(&app, 160, 45);
         assert!(screen.contains("AVERAGE") && screen.contains("steady"));
 
+        if let Ok(target) = &mut app.forecast.as_mut().unwrap().target {
+            target.firms = Some(2);
+        }
+        let screen = screen_at(&app, 160, 45);
+        assert!(screen.contains("90.00-160.00 latest of 2 firms, 90 days"));
+        assert!(!screen.contains("AVERAGE"));
+
         app.forecast.as_mut().unwrap().target = Err("not in the free FMP plan".to_string());
         let screen = screen_at(&app, 160, 45);
         assert!(screen.contains("No price target: not in the free FMP plan"));
@@ -1337,6 +1346,15 @@ pub(super) mod tests {
         assert!(!screen_at(&app, 160, 40).contains("calls left"));
         app.fmp_calls_left = Some(236);
         assert!(screen_at(&app, 160, 40).contains("FMP 236/250 calls left"));
+    }
+
+    #[test]
+    fn ninjas_calls_are_shown_for_the_month() {
+        let app = App {
+            ninjas_calls_left: Some(2905),
+            ..App::default()
+        };
+        assert!(screen_at(&app, 160, 40).contains("NINJAS 2905/3000 left this month"));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::api::news::{COMPANY_NEWS_TITLE, parse_news};
 use crate::api::ninjas;
 use crate::api::yahoo::{DailyHistory, Meta, percent_change};
 use crate::claims::{Claim, MARKET, Period, SHARES, Side, Unit, Way};
-use crate::forecast::Forecast;
+use crate::forecast::{Forecast, TARGET_DAYS, Target};
 use crate::guard::{Lean, Scope, Sheet};
 use crate::quant::{Outlook, RANGE_DAYS};
 use crate::technical::{BENCHMARK, Direction, Facts, Relative, Zone};
@@ -380,6 +380,27 @@ impl Builder<'_> {
             format!("{:.0}% {side} the price", gap.abs())
         };
         match &forecast.target {
+            // A few firms' targets are no consensus, so they don't count for
+            // or against the stock.
+            Ok(
+                target @ Target {
+                    firms: Some(firms), ..
+                },
+            ) => self.goal(
+                price,
+                Lean::Neutral,
+                "analysts",
+                format!(
+                    "No analyst consensus is available; the latest targets from {firms} {} in {TARGET_DAYS} days average {:.2}, {}, and go from {:.2} to {:.2}",
+                    if *firms == 1 { "firm" } else { "firms" },
+                    target.average,
+                    words(target.average),
+                    target.low,
+                    target.high
+                ),
+                &["target", "targets"],
+                target.average,
+            ),
             Ok(target) => self.goal(
                 price,
                 lean_of(gap(target.average), (-5.0, 10.0)),

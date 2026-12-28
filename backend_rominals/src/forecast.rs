@@ -38,6 +38,9 @@ const MIN_QUARTERS: usize = 8;
 /// they are far fewer than 5,951 independent ones.
 const RANGE_WIDTH: f64 = 1.28;
 
+/// Saved price targets older than this are not used.
+pub(crate) const TARGET_DAYS: i64 = 90;
+
 struct Weights {
     growth: f64,
     valuation: f64,
@@ -49,6 +52,18 @@ pub(crate) struct Target {
     pub(crate) median: f64,
     pub(crate) low: f64,
     pub(crate) high: f64,
+    /// How many firms' saved ratings it comes from when there is no consensus
+    /// of all analysts. `None` for a consensus.
+    pub(crate) firms: Option<usize>,
+}
+
+impl Target {
+    /// Where the figures come from, unless they are a consensus.
+    pub(crate) fn firms_text(&self) -> Option<String> {
+        let firms = self.firms?;
+        let word = if firms == 1 { "firm" } else { "firms" };
+        Some(format!("latest of {firms} {word}, {TARGET_DAYS} days"))
+    }
 }
 
 /// How many analysts say what.
@@ -271,9 +286,10 @@ impl Forecast {
         })
     }
 
-    /// Halfway between the analysts and our estimate, when there are both.
+    /// Halfway between the analysts and our estimate, when there are both. A
+    /// few firms' targets are no consensus, so they are not averaged in.
     pub(crate) fn combined(&self) -> Option<f64> {
-        let target = self.target.as_ref().ok()?;
+        let target = self.target.as_ref().ok().filter(|t| t.firms.is_none())?;
         Some((target.average + self.estimate.as_ref()?.price) / 2.0)
     }
 
@@ -367,6 +383,7 @@ pub(crate) mod tests {
             median: 128.0,
             low: 90.0,
             high: 160.0,
+            firms: None,
         });
         known.ratings = Some(Ratings {
             buy: 30,

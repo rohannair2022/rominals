@@ -2,6 +2,7 @@ use super::fmp;
 use super::net::{self, FINNHUB_CALLS, Purpose, SUPERSEDED, Shared};
 use super::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE, without_blocked};
 use super::ninjas;
+use crate::analysts;
 use crate::forecast::{Prospects, Ratings};
 use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use serde_json::Value;
@@ -252,11 +253,16 @@ impl FinnhubClient {
                 get("stock/metric", vec![symbol_param(), all])
             });
             let target = scope.spawn(|| {
-                if fmp::enabled() {
+                let consensus = if fmp::enabled() {
                     fmp::price_target(symbol)
                 } else {
                     Err("needs an FMP key".to_string())
-                }
+                };
+                // The free plan has no consensus for many stocks.
+                consensus.or_else(|reason| {
+                    let now = Utc::now().timestamp();
+                    analysts::recent_target(&analysts::saved(symbol), now).ok_or(reason)
+                })
             });
             let earnings = get(
                 "calendar/earnings",

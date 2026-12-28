@@ -165,7 +165,7 @@ pub(super) fn render(frame: &mut Frame, app: &App, area: Rect) {
     ));
     for (name, left) in [
         ("FMP calls left", app.fmp_calls_left),
-        ("API Ninjas calls left", app.ninjas_calls_left),
+        ("API Ninjas calls left this month", app.ninjas_calls_left),
     ] {
         let text = left.map_or("no key".to_string(), |left| left.to_string());
         lines.push(row(name, text, VALUE));

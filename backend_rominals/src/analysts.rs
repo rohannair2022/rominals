@@ -9,6 +9,7 @@ use crate::api::fmp;
 use crate::api::news_store::state_dir;
 use crate::api::openclaw::{OpenClawSender, SendOutcome};
 use crate::env::{env_value, parse_env_bool};
+use crate::forecast::{TARGET_DAYS, Target};
 use crate::watch::load_list;
 use chrono::{DateTime, Local, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -388,6 +389,36 @@ pub(crate) fn saved(symbol: &str) -> Vec<Rating> {
         .unwrap_or_default();
     ratings.retain(|rating| rating.symbol == symbol);
     ratings
+}
+
+/// The newest target of each firm, for stocks without a consensus. `ratings`
+/// are of one stock.
+pub(crate) fn recent_target(ratings: &[Rating], now: i64) -> Option<Target> {
+    let mut newest: HashMap<String, (i64, f64)> = HashMap::new();
+    for rating in ratings {
+        let (Some(firm), Some(target)) = (&rating.firm, rating.target) else {
+            continue;
+        };
+        if now - rating.at > TARGET_DAYS * DAY {
+            continue;
+        }
+        let kept = newest
+            .entry(firm.to_lowercase())
+            .or_insert((rating.at, target));
+        if rating.at > kept.0 {
+            *kept = (rating.at, target);
+        }
+    }
+    let mut targets: Vec<f64> = newest.into_values().map(|(_, target)| target).collect();
+    targets.sort_by(f64::total_cmp);
+    let count = targets.len();
+    Some(Target {
+        low: *targets.first()?,
+        high: *targets.last()?,
+        average: targets.iter().sum::<f64>() / count as f64,
+        median: (targets[(count - 1) / 2] + targets[count / 2]) / 2.0,
+        firms: Some(count),
+    })
 }
 
 struct RatingStore {
@@ -887,6 +918,27 @@ pub(crate) mod tests {
         assert_eq!(taken(&store), ["B"]);
         store.queue(&next, false, NOW).unwrap();
         assert!(taken(&store).is_empty());
+    }
+
+    #[test]
+    fn saved_targets_stand_in_for_a_consensus() {
+        let with = |firm: &str, days: i64, target: Option<f64>| Rating {
+            at: NOW - days * DAY,
+            target,
+            ..rating("NUAI", firm, "keep", "Buy")
+        };
+        let ratings = [
+            with("Roth Capital", 4, Some(21.0)),
+            with("Roth Capital", 30, Some(9.0)),
+            with("Alliance", 4, Some(16.0)),
+            with("Too Old", 91, Some(500.0)),
+            with("No Target", 1, None),
+        ];
+        let target = recent_target(&ratings, NOW).unwrap();
+        assert_eq!((target.low, target.high), (16.0, 21.0));
+        assert_eq!((target.average, target.median), (18.5, 18.5));
+        assert_eq!(target.firms_text().unwrap(), "latest of 2 firms, 90 days");
+        assert_eq!(recent_target(&ratings[3..], NOW), None);
     }
 
     #[test]
