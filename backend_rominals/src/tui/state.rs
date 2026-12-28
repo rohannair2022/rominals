@@ -3,6 +3,7 @@ use super::health::Health;
 use super::indicators::{self, EntrySetup, Overlay};
 use super::palette::Popup;
 use super::theme::Theme;
+use super::valuation_tab::Valued;
 use crate::analysts::{Rating, Update};
 use crate::api::finnhub::{FinnhubDatasetSnapshot, finnhub_dataset_titles};
 use crate::api::google_news::{Story, key_words, same_story};
@@ -58,6 +59,7 @@ pub(crate) enum MainTab {
     Portfolio,
     Journal,
     Evidence,
+    Valuation,
     Summary,
 }
 
@@ -157,6 +159,11 @@ pub(crate) struct App {
     pub(crate) trade_selected: usize,
     pub(crate) journal_scroll: u16,
     pub(crate) evidence_scroll: u16,
+    pub(crate) valuation_scroll: u16,
+    /// The last stock valued, or why it wasn't.
+    pub(crate) valuation: Option<(String, Result<Valued, String>)>,
+    /// The stock whose accounts are being read.
+    pub(crate) valuation_asked: Option<String>,
     /// Delete was pressed once on this trade.
     pub(crate) trade_to_remove: Option<i64>,
     /// Set by the keys; the main loop passes them to the book.
@@ -258,6 +265,9 @@ impl Default for App {
             trade_selected: 0,
             journal_scroll: 0,
             evidence_scroll: 0,
+            valuation_scroll: 0,
+            valuation: None,
+            valuation_asked: None,
             trade_to_remove: None,
             book_changes: Vec::new(),
             theme: Theme::Dark,
@@ -684,6 +694,7 @@ impl App {
             MainTab::Technical => Some(&mut self.technical_scroll),
             MainTab::Journal => Some(&mut self.journal_scroll),
             MainTab::Evidence => Some(&mut self.evidence_scroll),
+            MainTab::Valuation => Some(&mut self.valuation_scroll),
             MainTab::Watchlist | MainTab::Analysts | MainTab::Radar | MainTab::Portfolio => None,
             MainTab::Market => self
                 .active_finnhub_dataset_mut()

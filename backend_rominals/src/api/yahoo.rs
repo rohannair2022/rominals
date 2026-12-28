@@ -1,6 +1,8 @@
 use super::net::{self, Gate, LastGood, Purpose, Refusal, Shared, Turn};
+use crate::valuation_report::Split;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::error::Error;
 use std::io;
 use std::sync::LazyLock;
@@ -44,6 +46,19 @@ struct ChartResult {
     meta: Meta,
     timestamp: Option<Vec<i64>>,
     indicators: Option<Indicators>,
+    events: Option<Events>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Events {
+    splits: Option<HashMap<String, SplitEvent>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SplitEvent {
+    date: i64,
+    numerator: f64,
+    denominator: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +89,8 @@ pub struct Meta {
     pub full_exchange_name: Option<String>,
     pub long_name: Option<String>,
     pub short_name: Option<String>,
+    /// EQUITY, ETF, INDEX, CURRENCY and so on.
+    pub instrument_type: Option<String>,
     pub regular_market_price: Option<f64>,
     /// When that price was traded.
     pub regular_market_time: Option<i64>,
@@ -116,6 +133,8 @@ pub struct DailyHistory {
     pub bars: Vec<DailyBar>,
     /// Today at the exchange.
     pub today: NaiveDate,
+    /// Splits among these days, oldest first; `None` when one can't be read.
+    pub splits: Option<Vec<Split>>,
 }
 
 impl DailyHistory {
@@ -288,7 +307,27 @@ fn daily_history(result: &ChartResult, now: i64) -> Option<DailyHistory> {
     }) {
         bars.pop();
     }
-    Some(DailyHistory { bars, today })
+    let events = result.events.as_ref().and_then(|e| e.splits.as_ref());
+    let splits: Option<Vec<Split>> = events
+        .into_iter()
+        .flat_map(|splits| splits.values())
+        .map(|split| {
+            let ratio = split.numerator / split.denominator;
+            Some(Split {
+                date: date(split.date)?,
+                ratio: (ratio.is_finite() && ratio > 0.0).then_some(ratio)?,
+            })
+        })
+        .collect();
+    let splits = splits.map(|mut splits| {
+        splits.sort_by_key(|split| split.date);
+        splits
+    });
+    Some(DailyHistory {
+        bars,
+        today,
+        splits,
+    })
 }
 
 struct Reply {
@@ -324,7 +363,13 @@ fn send(site: &str, ticker: &str, range: &str, interval: &str) -> Result<Reply, 
         .get(format!("{site}/v8/finance/chart/{ticker}"))
         .header(reqwest::header::USER_AGENT, USER_AGENT)
         .timeout(TIMEOUT)
+        // Splits come with the same answer, and only the daily history asks for them.
         .query(&[("range", range), ("interval", interval)])
+        .query(if range == "5y" {
+            &[("events", "split")][..]
+        } else {
+            &[]
+        })
         .send()
         .map_err(|err| err.to_string())?;
     let retry_after = resp
@@ -586,6 +631,31 @@ mod tests {
         }
     }
 
+    /// The shape Yahoo sends with `events=split`: Apple's four for one.
+    #[test]
+    fn splits_are_read_by_exchange_date() {
+        let body = |denominator: &str| {
+            format!(
+                r#"{{"meta":{{"symbol":"AAPL","instrumentType":"EQUITY","gmtoffset":-14400}},
+                "timestamp":[1598880600],"indicators":{{"quote":[{{"open":[1.0],"high":[1.0],
+                "low":[1.0],"close":[1.0],"volume":[1]}}]}},"events":{{"splits":{{"1598880600":
+                {{"date":1598880600,"numerator":4.0,"denominator":{denominator},
+                "splitRatio":"4:1"}}}}}}}}"#
+            )
+        };
+        let read = |text: String| {
+            let result: ChartResult = serde_json::from_str(&text).unwrap();
+            assert_eq!(result.meta.instrument_type.as_deref(), Some("EQUITY"));
+            daily_history(&result, 1_700_000_000).unwrap().splits
+        };
+        let splits = read(body("1.0")).unwrap();
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].date.to_string(), "2020-08-31");
+        assert_eq!(splits[0].ratio, 4.0);
+        // Unreadable is not the same as none.
+        assert_eq!(read(body("0.0")), None);
+    }
+
     #[test]
     fn meta_default_sets_empty_symbol_and_none_optionals() {
         let meta = Meta::default();
@@ -599,6 +669,7 @@ mod tests {
         let body = ChartResponse {
             chart: Chart {
                 result: Some(vec![ChartResult {
+                    events: None,
                     meta: sample_meta("AAPL"),
                     timestamp: None,
                     indicators: None,
@@ -638,6 +709,7 @@ mod tests {
                 result: Some(vec![ChartResult {
                     meta: sample_meta("AAPL"),
                     timestamp: Some(vec![1, 2, 3]),
+                    events: None,
                     indicators: Some(Indicators {
                         quote: Some(vec![QuoteSeries {
                             open: Some(vec![Some(10.0), Some(12.0), None]),
@@ -677,6 +749,7 @@ mod tests {
                 ..Default::default()
             },
             timestamp: Some(vec![first, first + DAY]),
+            events: None,
             indicators: Some(Indicators {
                 quote: Some(vec![QuoteSeries {
                     open: Some(vec![Some(1.0); 2]),

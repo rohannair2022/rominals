@@ -5,7 +5,6 @@
 //! - What can't be worked out has a reason in its place, never a zero.
 //! - What was assumed is in [`Report::assumptions`], with where it is from.
 //! - History uses what was filed by then and the first close after it.
-#![allow(dead_code)] // Until the valuation screen uses it.
 
 use crate::fundamentals::{CompanyFacts, Concept, Fact, Gap};
 use crate::valuation::{
@@ -160,14 +159,6 @@ impl Line {
                 .as_ref()
                 .map_or(String::new(), |known| meaning(known.value)),
             value: found.map(|known| known.value),
-        }
-    }
-
-    /// The value, or why there is none.
-    pub(crate) fn text(&self) -> String {
-        match &self.value {
-            Ok(value) => show(*value, self.unit),
-            Err(reason) => reason.clone(),
         }
     }
 }
@@ -874,6 +865,9 @@ fn quality(
                 let income = books.trailing(Concept::NetIncome, "net income")?;
                 let cash = books.trailing(Concept::OperatingCashFlow, "operating cash flow")?;
                 let assets = books.balance(Concept::Assets, "assets")?;
+                if assets.value <= 0.0 {
+                    return Err("assets are not above zero".to_string());
+                }
                 Ok(income
                     .with(cash, 0.0)
                     .with(assets, (income.value - cash.value) / assets.value))
@@ -1020,7 +1014,11 @@ fn model(books: &Books, market: &Market, shares: &Found) -> Result<Model, String
 
     let (rate, from) = given(market.risk_free, RISK_FREE, "ten-year government yield");
     let risk_free = assume("Risk-free rate", rate, Unit::Percent, from);
-    let (beta, from) = given(market.beta, BETA, "from the price source");
+    let (beta, from) = given(
+        market.beta,
+        BETA,
+        "two years against SPY, a third of the way back to 1",
+    );
     let beta = assume("Beta", beta, Unit::Score, from);
     let premium = assume(
         "Extra return for shares",

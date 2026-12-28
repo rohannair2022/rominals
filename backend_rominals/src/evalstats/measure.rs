@@ -141,6 +141,7 @@ struct Row {
 
 fn rows(spy: &Stock, stocks: &[Stock]) -> Vec<Row> {
     let market = DailyHistory {
+        splits: None,
         bars: spy.bars.clone(),
         today: spy.bars.last().unwrap().date,
     };
@@ -160,6 +161,7 @@ fn rows(spy: &Stock, stocks: &[Stock]) -> Vec<Row> {
                 continue;
             };
             let history = DailyHistory {
+                splits: None,
                 bars: known.to_vec(),
                 today: bar.date,
             };

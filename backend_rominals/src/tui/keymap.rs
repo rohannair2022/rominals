@@ -159,6 +159,14 @@ pub(crate) const BINDINGS: &[Binding] = &[
         None,
     ),
     bind(
+        Command::Tab(MainTab::Valuation),
+        "CTRL+U",
+        ctrl('u'),
+        "Valuation: what the price needs, and three cases",
+        &["VAL", "VALUATION", "DCF", "WORTH"],
+        None,
+    ),
+    bind(
         Command::Tab(MainTab::Evidence),
         "CTRL+X",
         ctrl('x'),
@@ -383,8 +391,12 @@ fn commands(query: &str, ticker: Option<&str>) -> Vec<(i32, Entry)> {
             ticker.is_none()
                 || matches!(
                     binding.command,
-                    Command::Tab(MainTab::Market | MainTab::Summary | MainTab::Technical)
-                        | Command::Range(_)
+                    Command::Tab(
+                        MainTab::Market
+                            | MainTab::Summary
+                            | MainTab::Technical
+                            | MainTab::Valuation
+                    ) | Command::Range(_)
                         | Command::Watch
                 )
         })

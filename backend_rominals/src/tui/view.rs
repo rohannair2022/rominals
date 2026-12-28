@@ -10,6 +10,7 @@ use super::radar;
 use super::state::{App, MARKET_MOVERS_TITLE, MainTab, SummaryStatus};
 use super::technical;
 use super::theme::{self, AMBER, DIM, DOWN, UP, VALUE, YELLOW};
+use super::valuation_tab;
 use super::watchlist;
 use crate::api::fmp::DAILY_CALLS;
 use crate::api::google_news;
@@ -1063,6 +1064,7 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
         (MainTab::Radar, " RADAR ", " RADAR "),
         (MainTab::Portfolio, " PORTFOLIO ", " PORT "),
         (MainTab::Journal, " JOURNAL ", " JRNL "),
+        (MainTab::Valuation, " VALUATION ", " VAL "),
         (MainTab::Evidence, " EVIDENCE ", " EVID "),
         (MainTab::Summary, summary_title, " AI "),
     ];
@@ -1256,6 +1258,7 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
         MainTab::Portfolio => portfolio_tab::render_tab(frame, app, body),
         MainTab::Journal => journal_tab::render_tab(frame, app, body),
         MainTab::Evidence => evidence_tab::render_tab(frame, app, body),
+        MainTab::Valuation => valuation_tab::render_tab(frame, app, body),
         MainTab::Summary => render_summary_tab(frame, app, body),
     }
     frame.render_widget(Paragraph::new(status_line(app)), status);

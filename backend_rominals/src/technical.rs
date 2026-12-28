@@ -918,6 +918,7 @@ pub(crate) mod tests {
 
     fn history(bars: Vec<DailyBar>, today: &str) -> DailyHistory {
         DailyHistory {
+            splits: None,
             bars,
             today: day(today),
         }

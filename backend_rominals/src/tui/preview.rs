@@ -90,6 +90,10 @@ fn preview_screens() {
     app.set_portfolio(Ok(crate::holdings::tests::sample()));
     app.toggle(super::state::MainTab::Journal);
     save(&app, "journal");
+    let sample = super::valuation_tab::tests::sample();
+    app.valuation = Some(("AAPL".to_string(), Ok(sample)));
+    app.toggle(super::state::MainTab::Valuation);
+    save(&app, "valuation");
     app.toggle(super::state::MainTab::Evidence);
     save(&app, "evidence");
     app.toggle(super::state::MainTab::Market);

@@ -84,7 +84,7 @@ impl FeedConfig {
 }
 
 /// Says who is asking, with a contact address when one is set.
-fn user_agent() -> String {
+pub(super) fn user_agent() -> String {
     let name = concat!("Rominals/", env!("CARGO_PKG_VERSION"));
     env_value("ROMINALS_USER_AGENT").unwrap_or_else(|| match env_value("ROMINALS_CONTACT_EMAIL") {
         Some(email) => format!("{name} ({email})"),

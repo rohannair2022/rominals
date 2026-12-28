@@ -19,6 +19,7 @@ mod risk_view;
 mod state;
 mod technical;
 mod theme;
+mod valuation_tab;
 mod view;
 mod watchlist;
 
@@ -66,6 +67,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 use theme::Theme;
+use valuation_tab::Valued;
 use view::draw_ui;
 
 const YAHOO_STREAM_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -130,6 +132,10 @@ enum AnalysisEvent {
     Analysts(analysts::Update),
     Radar(Box<ninjas::Panels>),
     Portfolio(Box<Result<Report, String>>),
+    Valuation {
+        ticker: String,
+        result: Box<Result<Valued, String>>,
+    },
     /// News behind the moves on a chart.
     ChartNotes {
         ticker: String,
@@ -868,6 +874,13 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
         AnalysisEvent::Watch(_) => {}
         AnalysisEvent::Analysts(update) => app.set_analysts(update),
         AnalysisEvent::Portfolio(result) => app.set_portfolio(*result),
+        AnalysisEvent::Valuation { ticker, result } => {
+            if app.valuation_asked.as_ref() == Some(&ticker) {
+                app.valuation_asked = None;
+                app.valuation_scroll = 0;
+                app.valuation = Some((ticker, *result));
+            }
+        }
         AnalysisEvent::Radar(panels) => {
             app.radar = Some(*panels);
             app.ninjas_calls_left = ninjas::calls_left();
@@ -1188,6 +1201,19 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
             }
             for change in app.book_changes.drain(..) {
                 let _ = book.send(change);
+            }
+            if let Some((ticker, meta)) = valuation_tab::wanted(&app) {
+                app.valuation_asked = Some(ticker.clone());
+                let tx = analysis_tx.clone();
+                thread::spawn(move || {
+                    // Without an answer the tab would say it is reading for ever.
+                    let result = std::panic::catch_unwind(|| valuation_tab::load(&ticker, &meta))
+                        .unwrap_or_else(|_| Err("The valuation stopped unexpectedly".to_string()));
+                    let _ = tx.send(AnalysisEvent::Valuation {
+                        ticker,
+                        result: Box::new(result),
+                    });
+                });
             }
             if !matches!(app.active_tab, MainTab::Portfolio | MainTab::Journal) {
                 portfolio_asked = None;

@@ -6,7 +6,6 @@ use super::net::http;
 use super::news::NewsItem;
 use super::news_store::state_dir;
 use crate::alerts::significance::ai_company;
-use crate::env::env_value;
 use crate::fundamentals::CompanyFacts;
 use chrono::DateTime;
 use reqwest::{StatusCode, Url};
@@ -222,7 +221,6 @@ fn subject(items: &str) -> Option<String> {
 }
 
 /// The SEC's number for a ticker, for the companies the app knows.
-#[allow(dead_code)] // Until the valuation screen uses it.
 pub fn company_number(ticker: &str) -> Option<u32> {
     COMPANIES
         .iter()
@@ -232,7 +230,6 @@ pub fn company_number(ticker: &str) -> Option<u32> {
 }
 
 /// A company's accounts and how old the saved copy is.
-#[allow(dead_code)] // Until the valuation screen uses it.
 #[derive(Clone, Debug)]
 pub struct SavedFacts {
     pub(crate) facts: CompanyFacts,
@@ -244,7 +241,6 @@ pub struct SavedFacts {
 /// A company's accounts from the SEC, at most once a day for each; a copy is
 /// kept in the state folder. Blocks for some seconds the first time, so never
 /// call it from the thread that draws.
-#[allow(dead_code)] // Until the valuation screen uses it.
 pub fn company_facts(ticker: &str) -> Result<SavedFacts, String> {
     static REFUSED_AT: AtomicI64 = AtomicI64::new(0);
     let cik = company_number(ticker)
@@ -256,7 +252,7 @@ pub fn company_facts(ticker: &str) -> Result<SavedFacts, String> {
         }
         let response = http()
             .get(url)
-            .header(reqwest::header::USER_AGENT, user_agent())
+            .header(reqwest::header::USER_AGENT, super::feeds::user_agent())
             .timeout(Duration::from_secs(60))
             .send()
             .map_err(|err| format!("the SEC can't be reached: {}", err.without_url()))?;
@@ -273,15 +269,6 @@ pub fn company_facts(ticker: &str) -> Result<SavedFacts, String> {
                 Err(format!("the SEC answered {}", status.as_u16()))
             }
         }
-    })
-}
-
-/// As for the feeds: who is asking, with a contact address when one is set.
-fn user_agent() -> String {
-    let name = concat!("Rominals/", env!("CARGO_PKG_VERSION"));
-    env_value("ROMINALS_USER_AGENT").unwrap_or_else(|| match env_value("ROMINALS_CONTACT_EMAIL") {
-        Some(email) => format!("{name} ({email})"),
-        None => name.to_string(),
     })
 }
 

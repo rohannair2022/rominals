@@ -465,6 +465,7 @@ pub(crate) mod tests {
             })
             .collect();
         DailyHistory {
+            splits: None,
             bars,
             today: day("2026-12-24"),
         }
