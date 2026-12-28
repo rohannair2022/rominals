@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 
 #[cfg(test)]
-mod measure;
+pub(crate) mod measure;
 
 use std::f64::consts::{E, EULER_GAMMA, PI};
 
@@ -366,6 +366,10 @@ pub(crate) enum Signal {
     WeekLow,
     /// The five-day price range.
     Range,
+    /// The usual size of a day's move.
+    UsualMove,
+    /// VOLATILE or CALM.
+    Regime,
     /// The verdict or the entry badge on candles shorter than a day.
     Intraday,
 }
@@ -415,6 +419,29 @@ missing; 95 trials",
             note: "right on average but not in bad years: about 85% in 2018, 2020 and 2022, and \
 84% to 93% for single stocks; in the crash of February 2020, 53 of 58 fell out below; only \
 stocks that still trade today",
+        },
+        // Both from `eval_volatility`, for December 2016 to December 2026.
+        Signal::UsualMove => Evidence {
+            grade: Grade::Weak,
+            sample: 152_446,
+            effect: 1.077,
+            error: 0.026,
+            unit: "times the expected squared move, 1 is right",
+            horizon: 1,
+            note: "a little too small on average; 75% of days stayed within one usual move and 95% \
+within two; better than a fixed five-year figure (t 2.8, and 3 was asked); only stocks that still \
+trade today",
+        },
+        Signal::Regime => Evidence {
+            grade: Grade::Weak,
+            sample: 30_487,
+            effect: 0.477,
+            error: 0.163,
+            unit: "of a five-year standard move, VOLATILE days over CALM ones",
+            horizon: 1,
+            note: "the next day's move was larger after VOLATILE (t 2.9, and 3 was asked), but no \
+larger than the usual move already said (t 0.8); it says nothing about direction; only stocks that \
+still trade today",
         },
         Signal::Intraday => Evidence {
             grade: Grade::Untested,
@@ -470,6 +497,12 @@ mod tests {
         // A less certain figure must not pass more easily.
         assert!((range.effect - 90.0).abs() + 1.645 * range.error < 2.0);
         assert_eq!(evidence_for(Intraday).grade.label(), "UNTESTED");
+        let regime = evidence_for(Regime);
+        let t = regime.effect / regime.error;
+        assert!(regime.grade == Grade::Weak && (2.0..3.0).contains(&t));
+        // t against the fixed figure is 2.81, under the 3 that was asked.
+        let usual = evidence_for(UsualMove);
+        assert!(usual.grade == Grade::Weak && (0.9..1.1).contains(&usual.effect));
     }
 
     /// SplitMix64, so every run sees the same cases.

@@ -44,9 +44,9 @@ const NAMES: [&str; 15] = [
     "bias with RSI",
 ];
 
-struct Stock {
-    name: String,
-    bars: Vec<DailyBar>,
+pub(crate) struct Stock {
+    pub(crate) name: String,
+    pub(crate) bars: Vec<DailyBar>,
     /// Opening prices with dividends put back in.
     opens: Vec<f64>,
 }
@@ -93,7 +93,7 @@ fn load(name: &str) -> Option<Stock> {
 }
 
 /// The benchmark, then every usable stock.
-fn load_all() -> (Stock, Vec<Stock>) {
+pub(crate) fn load_all() -> (Stock, Vec<Stock>) {
     let folder = std::env::var("EVAL_DATA").expect("set EVAL_DATA");
     let mut names: Vec<String> = std::fs::read_dir(folder)
         .unwrap()
@@ -109,7 +109,10 @@ fn load_all() -> (Stock, Vec<Stock>) {
 }
 
 /// Runs `work` on every stock on a few threads and joins what it returns.
-fn in_parallel<T: Send>(stocks: &[Stock], work: impl Fn(usize, &Stock) -> Vec<T> + Sync) -> Vec<T> {
+pub(crate) fn in_parallel<T: Send>(
+    stocks: &[Stock],
+    work: impl Fn(usize, &Stock) -> Vec<T> + Sync,
+) -> Vec<T> {
     let (next, found) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|scope| {
         for _ in 0..THREADS {
@@ -809,5 +812,157 @@ fn eval_week_low() {
     show(
         "second half",
         &trades.iter().filter(|t| t.day > half).collect::<Vec<_>>(),
+    );
+}
+
+/// 12-1 momentum and the sign of the past year, 20 days ahead first.
+#[test]
+#[ignore = "needs EVAL_DATA"]
+fn eval_momentum() {
+    const YEAR: usize = 252;
+    const MONTH: usize = 21;
+    let (spy, stocks) = load_all();
+    // Signals: 12-1 return, top third, bottom third, sign of the year.
+    let mut rows = in_parallel(&stocks, |index, stock| {
+        // Closes with dividends put back in.
+        let totals: Vec<f64> = (stock.bars.iter().zip(&stock.opens))
+            .map(|(bar, open)| open * bar.candle.close / bar.candle.open)
+            .collect();
+        let mut rows = Vec::new();
+        for last in WARM_UP..totals.len() - 2 {
+            let date = stock.bars[last].date;
+            let Ok(day) = spy.bars.binary_search_by_key(&date, |bar| bar.date) else {
+                continue;
+            };
+            let mut signals = [0.0; NAMES.len()];
+            signals[0] = totals[last - MONTH] / totals[last - YEAR] - 1.0;
+            signals[3] = (totals[last] / totals[last - YEAR] - 1.0).signum();
+            let recent: Vec<f64> = totals[last - 60..=last]
+                .windows(2)
+                .map(|pair| (pair[1] / pair[0]).ln())
+                .collect();
+            let usual = mean(&recent);
+            let variance = mean(
+                &recent
+                    .iter()
+                    .map(|r| (r - usual).powi(2))
+                    .collect::<Vec<_>>(),
+            );
+            signals[4] = 1.0 / variance.sqrt().max(1e-3);
+            let buy = stock.opens[last + 1];
+            rows.push(Row {
+                stock: index,
+                day,
+                signals,
+                ahead: HORIZONS
+                    .map(|days| Some((stock.opens.get(last + 1 + days)? / buy - 1.0) * 100.0)),
+            });
+        }
+        rows
+    });
+    let mut days: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        days.entry(row.day).or_default().push(index);
+    }
+    for mut list in days.values().cloned() {
+        list.sort_by(|a, b| rows[*a].signals[0].total_cmp(&rows[*b].signals[0]));
+        let third = list.len() / 3;
+        for index in &list[..third] {
+            rows[*index].signals[2] = 1.0;
+        }
+        for index in &list[list.len() - third..] {
+            rows[*index].signals[1] = 1.0;
+        }
+    }
+    let half = (days.keys().next().unwrap() + days.keys().last().unwrap()) / 2;
+    println!(
+        "{} stock-days; 12-1 rank IC: days ahead, IC, error, t, halves",
+        rows.len()
+    );
+    for (horizon, ahead) in HORIZONS.iter().enumerate() {
+        let ics = daily_ics(&rows, 0, horizon);
+        let part = |test: &dyn Fn(usize) -> bool| -> Vec<f64> {
+            ics.iter()
+                .filter(|(day, _)| test(*day))
+                .map(|ic| ic.1)
+                .collect()
+        };
+        let all = part(&|_| true);
+        let error = newey_west_error(&all, (*ahead).max(5));
+        println!(
+            "{ahead:>3} {:+.4} {error:.4} t {:+.2} | {:+.4} {:+.4}",
+            mean(&all),
+            mean(&all) / error,
+            mean(&part(&|day| day <= half)),
+            mean(&part(&|day| day > half))
+        );
+    }
+    for (label, signal, side) in [
+        ("12-1 top third", 1, 1.0),
+        ("12-1 bottom third", 2, 1.0),
+        ("past year up", 3, 1.0),
+        ("past year down", 3, -1.0),
+    ] {
+        for (horizon, ahead) in HORIZONS.iter().enumerate() {
+            let list = |test: &dyn Fn(usize) -> bool| -> Vec<(usize, f64, bool)> {
+                rows.iter()
+                    .filter(|row| test(row.day))
+                    .filter_map(|row| {
+                        Some((
+                            row.day,
+                            row.ahead[horizon]?,
+                            row.signals[signal] * side > 0.0,
+                        ))
+                    })
+                    .collect()
+            };
+            let all = Effect::new(&list(&|_| true), *ahead).unwrap();
+            let part =
+                |test: &dyn Fn(usize) -> bool| Effect::new(&list(test), *ahead).unwrap().gap();
+            println!(
+                "{label:<18}{ahead:>3} {:>6} gap {:+.3} {:.3} t {:+.2} | {:+.3} {:+.3}",
+                all.count,
+                all.gap(),
+                all.error,
+                all.t(),
+                part(&|day| day <= half),
+                part(&|day| day > half)
+            );
+        }
+    }
+    // Each stock held in proportion to 1 / volatility, short after a bad
+    // year, against holding the same sizes always long. After costs.
+    let mut before = [vec![0.0; stocks.len()], vec![0.0; stocks.len()]];
+    let excess: Vec<f64> = days
+        .values()
+        .filter(|list| rows[list[0]].ahead[0].is_some())
+        .map(|list| {
+            let total: f64 = list.iter().map(|i| rows[*i].signals[4]).sum();
+            let mut gains = [0.0; 2];
+            for (way, gain) in gains.iter_mut().enumerate() {
+                let mut now = vec![0.0; stocks.len()];
+                for row in list.iter().map(|i| &rows[*i]) {
+                    let sign = if way == 0 { row.signals[3] } else { 1.0 };
+                    now[row.stock] = sign * row.signals[4] / total;
+                    *gain += now[row.stock] * row.ahead[0].unwrap_or(0.0);
+                }
+                let moved: f64 = now
+                    .iter()
+                    .zip(&before[way])
+                    .map(|(a, b)| (a - b).abs())
+                    .sum();
+                *gain -= moved * SIDE_COST;
+                before[way] = now;
+            }
+            gains[0] - gains[1]
+        })
+        .collect();
+    let found = moments(&excess).unwrap();
+    println!(
+        "volatility-scaled time-series momentum less always long: {:+.4}% a day, Sharpe {:+.2} a year, t {:+.2}, {} days",
+        mean(&excess),
+        found.sharpe * 252.0_f64.sqrt(),
+        mean(&excess) / newey_west_error(&excess, 5),
+        excess.len()
     );
 }
