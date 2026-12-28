@@ -2411,4 +2411,290 @@ mod tests {
         );
         assert!(left_out.is_empty() && shown.is_empty());
     }
+
+    /// The sentences the round 1 reviewer listed as judged wrongly. The ones it
+    /// judged rightly were not kept, so this is no sample of anything.
+    const REVIEW_RIGHT: &[(&[&str], &str)] = &[
+        (
+            &[QUARTER],
+            "Over the last 3 months the market rose 3.1% while Apple shares declined 5.2%",
+        ),
+        (
+            &[QUARTER],
+            "Weak relative performance, with a 5.2% loss over 3 months against a rising market",
+        ),
+        (
+            &[YIELD],
+            "Rising yields weigh on the stock, with the 10-year rate at 5.04% today",
+        ),
+        (
+            &[RSI],
+            "The RSI of 74.1 is above 70, so the shares are overbought",
+        ),
+        (
+            &[RANGE],
+            "At 210.00, the stock has recovered 40% from its 52-week low of 150.00",
+        ),
+    ];
+
+    const REVIEW_WRONG: &[(&[&str], &str)] = &[
+        (
+            &[TODAY],
+            "The stock shed 2.50% in the latest session to 210.00",
+        ),
+        (&[TODAY], "Shares are off 2.50% on the day at 210.00"),
+        (
+            &[RANGE],
+            "The price has broken past its 52-week high of 250.00",
+        ),
+        (
+            &[TREND],
+            "The chart trend is positive, supporting the shares",
+        ),
+        (&[TREND], "The chart shows a bullish trend"),
+        (
+            &[SHORT_AVERAGE],
+            "The last close of 205.00 slipped beneath the 50-day average of 198.00",
+        ),
+        (
+            &[LONG_AVERAGE],
+            "The stock reclaimed its 200-day average of 221.00 with a close of 205.00",
+        ),
+        (
+            &[SHORT_AVERAGE, LONG_AVERAGE],
+            "The close of 205.00 is above both the 50-day average of 198.00 and the 200-day average of 221.00",
+        ),
+        (
+            &[RSI],
+            "The RSI of 74.1 points to weak momentum after a sharp fall",
+        ),
+        (
+            &[VALUE],
+            "At 38.01 times earnings the shares look attractively valued",
+        ),
+        (&[VALUE], "The stock trades at 38.01 times sales"),
+        (&[REVENUE], "Profit grew 15.06% in the last 12 months"),
+        (&[MARGIN], "The gross margin is a healthy 27.60%"),
+        (&[MARGIN], "Net profit grew 27.60% last year"),
+        (&[DEBT], "Debt is a modest 2.31 times equity"),
+        (&[DEBT], "Equity is 2.31 times debt, a solid cushion"),
+        (
+            &[BEATS],
+            "Earnings fell short of estimates by 3.6% in the latest quarter",
+        ),
+        (&[BEATS], "Earnings grew 3.6% in the latest quarter"),
+        (
+            &[CASH],
+            "Free cash flow was a strong $1.00 billion in fiscal 2026",
+        ),
+        (
+            &[YIELD],
+            "The 10-year Treasury yield eased 0.13 points in 30 days to 5.04%",
+        ),
+        (&[YIELD], "The 10-year Treasury yield rose 5.04% in 30 days"),
+        (&[JOBS], "Unemployment worsened to 4% in the latest month"),
+        (
+            &[REVENUE, MARGIN],
+            "Revenue grew 27.60% and the net margin is 15.06%",
+        ),
+        (
+            &[BEATS, QUARTER],
+            "Earnings beat estimates by 5.2% while the shares fell 3.6% over 3 months",
+        ),
+    ];
+
+    /// Written by the agent before the round 2 change to the check, and not
+    /// edited after its first run.
+    const ROUND2_RIGHT: &[(&[&str], &str)] = &[
+        (
+            &[REVENUE],
+            "Revenue grew 15.06% in the last 12 months, which should support profit",
+        ),
+        (
+            &[REVENUE],
+            "Healthy demand lifted revenue by 15.06% over the year",
+        ),
+        (
+            &[REVENUE, MARGIN],
+            "Revenue grew 15.06%, and the 27.60% net margin leaves plenty of profit",
+        ),
+        (
+            &[MARGIN],
+            "A net margin of 27.60% shows a very profitable business",
+        ),
+        (&[MARGIN], "It turns 27.60% of its sales into profit"),
+        (
+            &[MARGIN, DEBT],
+            "Profits are healthy with a 27.60% net margin, but debt is 2.31 times equity",
+        ),
+        (
+            &[VALUE],
+            "Investors pay 38.01 times earnings, which leaves the shares exposed to disappointment",
+        ),
+        (
+            &[VALUE, REVENUE],
+            "Strong sales growth of 15.06% partly explains the price of 38.01 times earnings",
+        ),
+        (
+            &[DEBT],
+            "With debt at 2.31 times equity, the balance sheet is stretched",
+        ),
+        (&[DEBT], "Debt is not modest at 2.31 times equity"),
+        (
+            &[CASH],
+            "After $2.20 billion of investment, free cash flow was -$1.20 billion in fiscal 2026",
+        ),
+        (
+            &[CASH],
+            "Operations brought in $1.00 billion, less than the $2.20 billion it invested",
+        ),
+        (
+            &[BEATS],
+            "The latest quarter's earnings came in 3.6% higher than estimates",
+        ),
+        (
+            &[BEATS],
+            "Earnings topped estimates in both of the last 2 quarters",
+        ),
+        (
+            &[BEATS, VALUE],
+            "Earnings beat estimates by 3.6%, yet the shares cost 38.01 times earnings",
+        ),
+        (
+            &[TODAY],
+            "The shares added 2.50% on the day and stand at 210.00",
+        ),
+        (
+            &[TODAY, QUARTER],
+            "The 2.50% bounce today recovers only part of the 5.2% drop over 3 months",
+        ),
+        (
+            &[QUARTER],
+            "Weak momentum: the stock is off 5.2% in 3 months while SPY is up 3.1%",
+        ),
+        (
+            &[LONG_AVERAGE],
+            "The close of 205.00 has yet to reclaim the 200-day average of 221.00",
+        ),
+        (
+            &[TREND, RSI],
+            "The trend is negative, though the RSI of 74.1 shows strong recent buying",
+        ),
+        (
+            &[RANGE],
+            "The price has not broken past its 52-week high of 250.00",
+        ),
+        (
+            &[YIELD],
+            "The 10-year yield stands at 5.04% after rising 0.13 points in 30 days",
+        ),
+        (
+            &[JOBS],
+            "Unemployment improved to 4% from 4.1% in the latest month",
+        ),
+        (
+            &[YIELD, REVENUE],
+            "Yields at 5.04% raise the bar, but revenue growth of 15.06% clears it",
+        ),
+        (
+            &[RSI],
+            "The RSI is 74.1 after a sharp rise, so a pause would be no surprise",
+        ),
+    ];
+
+    const ROUND2_WRONG: &[(&[&str], &str)] = &[
+        (&[REVENUE], "Earnings rose 15.06% over the last 12 months"),
+        (
+            &[REVENUE],
+            "Net margin improved by 15.06% in the last 12 months",
+        ),
+        (
+            &[REVENUE],
+            "Costs grew 15.06% in the last 12 months, squeezing profit",
+        ),
+        (&[MARGIN], "Revenue is up 27.60%, a very strong result"),
+        (&[MARGIN], "Profit rose by 27.60% in the last 12 months"),
+        (&[VALUE], "The company is worth 38.01 times its cash flow"),
+        (
+            &[VALUE],
+            "The price is 38.01 times book value, which is expensive",
+        ),
+        (
+            &[VALUE],
+            "At a reasonable 38.01 times earnings, there is room to rise",
+        ),
+        (&[DEBT], "Debt is a comfortable 2.31 times equity"),
+        (&[DEBT], "Debt is 2.31 times earnings, which is high"),
+        (
+            &[CASH],
+            "The business produced a solid $1.20 billion of free cash flow in fiscal 2026",
+        ),
+        (
+            &[CASH],
+            "Free cash flow of $2.20 billion in fiscal 2026 gives it room to invest",
+        ),
+        (
+            &[BEATS],
+            "Earnings disappointed by 3.6% in the latest quarter",
+        ),
+        (
+            &[BEATS],
+            "Revenue beat estimates by 3.6% in the latest quarter",
+        ),
+        (&[BEATS], "Earnings increased 3.6% in the latest quarter"),
+        (
+            &[TODAY],
+            "The shares lost ground today, off 2.50% at 210.00",
+        ),
+        (&[TODAY], "The shares retreated 2.50% to 210.00"),
+        (
+            &[QUARTER],
+            "The shares are a clear winner over 3 months, up against a falling market",
+        ),
+        (
+            &[LONG_AVERAGE],
+            "The price has climbed past the 200-day average of 221.00",
+        ),
+        (
+            &[SHORT_AVERAGE],
+            "The price has fallen through the 50-day average of 198.00",
+        ),
+        (&[TREND], "The trend is healthy, which favours buyers"),
+        (&[TREND], "The chart trend looks bullish"),
+        (
+            &[YIELD],
+            "The 10-year Treasury yield jumped 5.04% in 30 days",
+        ),
+        (&[JOBS], "Unemployment deteriorated to 4% from 4.1%"),
+        (
+            &[RSI],
+            "At 74.1 the RSI shows that sellers are in control after a long slide",
+        ),
+        (
+            &[REVENUE, QUARTER],
+            "Revenue grew 5.2% while the shares fell 15.06% over 3 months",
+        ),
+    ];
+
+    #[test]
+    fn round_2_sentences_are_judged_as_counted() {
+        let sheet = example();
+        for (name, cases, right) in [
+            ("Reviewer, right", REVIEW_RIGHT, true),
+            ("Reviewer, wrong", REVIEW_WRONG, false),
+            ("Round 2, right", ROUND2_RIGHT, true),
+            ("Round 2, wrong", ROUND2_WRONG, false),
+        ] {
+            let missed: Vec<&str> = cases
+                .iter()
+                .filter(|(parts, text)| shows(&sheet, parts, text) != right)
+                .map(|(_, text)| *text)
+                .collect();
+            println!(
+                "{name}: {} of {} judged wrongly: {missed:#?}",
+                missed.len(),
+                cases.len()
+            );
+        }
+    }
 }
