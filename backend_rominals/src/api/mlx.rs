@@ -12,7 +12,9 @@
 //! - `openai`: any OpenAI-compatible server that is already running, such as
 //!   LM Studio.
 
+use super::net::{Purpose, SUPERSEDED};
 use crate::env::parse_env_bool;
+use crate::guard::{Checked, Checker, Cite, Heading, Layout, RULES, Scope, Sheet};
 use serde_json::{Value, json};
 use std::error::Error;
 use std::io::{self, Read};
@@ -46,19 +48,85 @@ const SUMMARY_MAX_TOKENS_FLOOR: u32 = 700;
 // ROMINALS_LLM_MAX_CONCURRENT can lower it further.
 const MAX_MLX_PARALLEL_WORKERS: usize = 4;
 const DEFAULT_MLX_SERVER_PORT: u16 = 8712;
-const MLX_SERVER_READY_RETRIES: u32 = 120;
-const MLX_SERVER_READY_POLL_MS: u64 = 500;
+const MLX_SERVER_READY_RETRIES: u32 = 600;
+const MLX_SERVER_READY_POLL_MS: u64 = 100;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-const SECTION_DEFS: [(&str, &str); 2] = [
-    (
-        "Macro Outlook",
-        "Industry-standard top-down regime analysis: growth/inflation/rates/liquidity backdrop, policy + geopolitical transmission channels, and base/bull/bear path for the next 3-6 months.",
-    ),
-    (
-        "Micro Outlook",
-        "Industry-standard bottom-up equity analysis: business quality, margins/FCF durability, valuation vs peers (P/S, EV, EV/EBITDA where available), catalysts, and downside risks.",
-    ),
+/// One of the two views of a stock, each written by a worker of its own.
+struct Section {
+    title: &'static str,
+    scope: Scope,
+    /// What to look for, so that the model weighs the facts and doesn't just
+    /// repeat them.
+    guide: &'static str,
+}
+
+const SECTIONS: [Section; 2] = [
+    Section {
+        title: "Macro Outlook",
+        scope: Scope::Macro,
+        guide: "\
+1. Rates: do yields and the Fed help or hurt what investors pay for this stock?
+2. Economy: do inflation and jobs help or hurt its customers?
+3. Sector and market: is money moving into or out of its sector?
+4. Market headlines: which one reaches this company's sales, costs or rules?",
+    },
+    Section {
+        title: "Micro Outlook",
+        scope: Scope::Micro,
+        guide: "\
+1. Business: are sales, margins, cash flow and earnings against estimates strong or weak?
+2. Price paid: is the valuation backed by that growth, or is it stretched?
+3. Balance sheet: could debt become a problem?
+4. What others do: analysts, insiders and short sellers.
+5. Shares and news: the chart trend, and the company headlines that matter most.",
+    },
+];
+
+const SECTION_HEADINGS: [Heading; 3] = [
+    Heading {
+        name: "WHAT'S GOOD",
+        cite: Cite::Good,
+        most: 3,
+    },
+    Heading {
+        name: "WHAT'S WRONG",
+        cite: Cite::Bad,
+        most: 3,
+    },
+    Heading {
+        name: "WATCH",
+        cite: Cite::Any,
+        most: 1,
+    },
+];
+
+const SUMMARY_HEADINGS: [Heading; 5] = [
+    Heading {
+        name: "BOTTOM LINE",
+        cite: Cite::BothLeans,
+        most: 1,
+    },
+    Heading {
+        name: "WHAT'S GOOD",
+        cite: Cite::Good,
+        most: 2,
+    },
+    Heading {
+        name: "WHAT'S WRONG",
+        cite: Cite::Bad,
+        most: 2,
+    },
+    Heading {
+        name: "HOW THEY CONNECT",
+        cite: Cite::BothScopes,
+        most: 1,
+    },
+    Heading {
+        name: "WATCH",
+        cite: Cite::Any,
+        most: 1,
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,18 +181,22 @@ struct MlxConfig {
     llama_instances: usize,
     /// Which server this config talks to, counted from 0.
     instance: usize,
+    purpose: Purpose,
     model: String,
     max_tokens: u32,
     temperature: f32,
     parallel_workers: usize,
     max_concurrent: usize,
     enable_thinking: bool,
+    /// The only text the answer may have, as a llama.cpp grammar. Other
+    /// servers don't get it, so every answer is checked as well.
+    grammar: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 struct WorkerResult {
     index: usize,
-    output: Result<String, String>,
+    output: Result<Checked, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -178,47 +250,68 @@ struct MlxServerHandle {
 }
 
 /// One slot per server instance. Only llama.cpp uses more than the first.
-static MLX_SERVERS: [Mutex<Option<MlxServerHandle>>; SECTION_DEFS.len()] =
-    [const { Mutex::new(None) }; SECTION_DEFS.len()];
+static MLX_SERVERS: [Mutex<Option<MlxServerHandle>>; SECTIONS.len()] =
+    [const { Mutex::new(None) }; SECTIONS.len()];
 static MLX_SERVER_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Caps generation requests in flight across all threads at
 /// ROMINALS_LLM_MAX_CONCURRENT.
-static ACTIVE_REQUESTS: Mutex<usize> = Mutex::new(0);
+static REQUESTS: Mutex<Requests> = Mutex::new(Requests {
+    active: 0,
+    waiting: 0,
+});
 static REQUEST_SLOT_FREED: Condvar = Condvar::new();
+
+struct Requests {
+    active: usize,
+    /// Those someone is looking at. Background requests let them go first.
+    waiting: usize,
+}
 
 struct RequestPermit;
 
 impl RequestPermit {
-    fn acquire(limit: usize) -> Self {
+    /// Waits for a turn. `None` when the answer is no longer wanted.
+    fn acquire(limit: usize, purpose: Purpose) -> Option<Self> {
+        /// How soon a waiting request notices that it is no longer wanted.
+        const LOOK_AGAIN: Duration = Duration::from_millis(100);
         let limit = limit.max(1);
-        let mut active = ACTIVE_REQUESTS
+        let background = purpose == Purpose::Background;
+        let mut requests = REQUESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active >= limit {
-            active = REQUEST_SLOT_FREED
-                .wait(active)
+        requests.waiting += usize::from(!background);
+        while purpose.is_wanted()
+            && (requests.active >= limit || (background && requests.waiting > 0))
+        {
+            (requests, _) = REQUEST_SLOT_FREED
+                .wait_timeout(requests, LOOK_AGAIN)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        *active += 1;
-        RequestPermit
+        requests.waiting -= usize::from(!background);
+        if !purpose.is_wanted() {
+            return None;
+        }
+        requests.active += 1;
+        Some(RequestPermit)
     }
 }
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
-        let mut active = ACTIVE_REQUESTS
+        let mut requests = REQUESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *active = active.saturating_sub(1);
-        REQUEST_SLOT_FREED.notify_one();
+        requests.active = requests.active.saturating_sub(1);
+        // All, as the one woken might have to let another go first.
+        REQUEST_SLOT_FREED.notify_all();
     }
 }
 
 pub fn worker_section_titles() -> Vec<String> {
-    SECTION_DEFS
+    SECTIONS
         .iter()
-        .map(|(title, _)| (*title).to_string())
+        .map(|section| section.title.to_string())
         .collect()
 }
 
@@ -228,18 +321,18 @@ pub fn llm_backend_label() -> &'static str {
 }
 
 /// Runs the macro and micro workers in parallel, then has whichever finished
-/// first condense both outputs into one summary.
+/// first condense both outputs into one summary. `subject` names the stock.
 pub fn analyze_company_workers<FUpdate>(
-    ticker: &str,
-    comparison_ticker: Option<&str>,
-    macro_context: Option<&str>,
-    micro_context: Option<&str>,
+    purpose: Purpose,
+    subject: &str,
+    sheet: Sheet,
     on_update: FUpdate,
 ) -> Result<(), Box<dyn Error>>
 where
     FUpdate: FnMut(AnalysisUpdate),
 {
     let mut config = mlx_config_from_env();
+    config.purpose = purpose;
 
     // Make sure the server is up before fanning out workers, so the first
     // request doesn't race the model load.
@@ -247,10 +340,8 @@ where
 
     run_parallel_workers(
         &config,
-        ticker,
-        comparison_ticker,
-        macro_context,
-        micro_context,
+        subject,
+        sheet,
         |config, prompt, on_chunk| {
             run_mlx_generation(config, prompt, on_chunk).map_err(|err| err.to_string())
         },
@@ -356,6 +447,7 @@ where
 /// Streams a reply to a multi-turn conversation. `on_chunk` also receives
 /// the trailing token/speed summary; the returned text has it removed.
 pub fn chat_stream<FChunk>(
+    purpose: Purpose,
     messages: &[ChatMessage],
     max_tokens: u32,
     on_chunk: FChunk,
@@ -365,6 +457,7 @@ where
 {
     let mut config = mlx_config_from_env();
     config.max_tokens = max_tokens;
+    config.purpose = purpose;
     let messages = Value::Array(
         messages
             .iter()
@@ -377,12 +470,38 @@ where
 }
 
 /// One non-streamed answer to a single prompt, with thinking off.
-pub fn complete_once(prompt: &str, max_tokens: u32) -> Result<String, Box<dyn Error>> {
+pub fn complete_once(
+    purpose: Purpose,
+    prompt: &str,
+    max_tokens: u32,
+) -> Result<String, Box<dyn Error>> {
+    complete(purpose, prompt, max_tokens, None)
+}
+
+/// The same, in the form of a llama.cpp grammar. Other servers ignore the
+/// grammar, so the prompt has to describe the form too.
+pub fn complete_in_form(
+    purpose: Purpose,
+    prompt: &str,
+    max_tokens: u32,
+    grammar: &str,
+) -> Result<String, Box<dyn Error>> {
+    complete(purpose, prompt, max_tokens, Some(grammar))
+}
+
+fn complete(
+    purpose: Purpose,
+    prompt: &str,
+    max_tokens: u32,
+    grammar: Option<&str>,
+) -> Result<String, Box<dyn Error>> {
     let mut config = mlx_config_from_env();
     config.max_tokens = max_tokens;
+    config.purpose = purpose;
     config.enable_thinking = false;
     // These calls judge news, so the same input should get the same answer.
     config.temperature = 0.0;
+    config.grammar = grammar.map(str::to_string);
     let text = run_mlx_generation(&config, prompt, |_| {})?;
     Ok(strip_generation_footer(&text))
 }
@@ -512,12 +631,14 @@ fn mlx_config_from_env() -> MlxConfig {
         llama_server_args,
         llama_instances,
         instance: 0,
+        purpose: Purpose::User,
         model,
         max_tokens,
         temperature,
         parallel_workers,
         max_concurrent,
         enable_thinking,
+        grammar: None,
     }
 }
 
@@ -963,10 +1084,8 @@ fn ollama_tags_include(tags: &Value, model: &str) -> bool {
 /// `generate` runs one prompt; tests swap in a fake model.
 fn run_parallel_workers<FGenerate, FUpdate>(
     config: &MlxConfig,
-    ticker: &str,
-    comparison_ticker: Option<&str>,
-    macro_context: Option<&str>,
-    micro_context: Option<&str>,
+    subject: &str,
+    sheet: Sheet,
     generate: FGenerate,
     mut on_update: FUpdate,
 ) where
@@ -984,8 +1103,7 @@ fn run_parallel_workers<FGenerate, FUpdate>(
     let generate = Arc::new(generate);
     let parallel_workers = effective_parallel_workers(config.parallel_workers);
     let next_index = Arc::new(AtomicUsize::new(0));
-    let macro_context = macro_context.map(|value| value.to_string());
-    let micro_context = micro_context.map(|value| value.to_string());
+    let sheet = Arc::new(sheet);
 
     for _ in 0..parallel_workers {
         let tx = tx.clone();
@@ -993,43 +1111,26 @@ fn run_parallel_workers<FGenerate, FUpdate>(
         let summary_role = Arc::clone(&summary_role);
         let generate = Arc::clone(&generate);
         let config = config.clone();
-        let ticker = ticker.to_string();
-        let comparison_ticker = comparison_ticker.map(|value| value.to_string());
-        let macro_context = macro_context.clone();
-        let micro_context = micro_context.clone();
+        let subject = subject.to_string();
+        let sheet = Arc::clone(&sheet);
         let next_index = Arc::clone(&next_index);
 
         thread::spawn(move || {
             let mut condenser = None;
             loop {
                 let index = next_index.fetch_add(1, Ordering::Relaxed);
-                if index >= SECTION_DEFS.len() {
+                if index >= SECTIONS.len() {
                     break;
                 }
 
-                let (title, objective) = SECTION_DEFS[index];
+                let section = &SECTIONS[index];
                 // Each section has its own model instance when there are enough.
                 let config = config.for_instance(index % config.llama_instances);
-                let section_context = if index == 0 {
-                    macro_context.as_deref()
-                } else {
-                    micro_context.as_deref()
-                };
-                let worker_prompt = build_section_prompt(
-                    &ticker,
-                    comparison_ticker.as_deref(),
-                    section_context,
-                    title,
-                    objective,
-                );
-                // No subprocess spawn here anymore -- this is now a plain
-                // HTTP request against the shared, already-running server.
-                let output = generate(&config, &worker_prompt, &mut |chunk| {
-                    let _ = tx.send(WorkerEvent::StreamChunk {
-                        index,
-                        chunk: chunk.to_string(),
+                // Another HTTP request to the server that is already running.
+                let output =
+                    write_section(&config, &subject, &sheet, section, &*generate, |text| {
+                        let _ = tx.send(WorkerEvent::StreamChunk { index, chunk: text });
                     });
-                });
                 let result = WorkerResult { index, output };
 
                 if let Some(sections) = summary_role
@@ -1037,7 +1138,7 @@ fn run_parallel_workers<FGenerate, FUpdate>(
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take()
                 {
-                    condenser = Some((title, sections, config.clone()));
+                    condenser = Some((section.title, sections, config.clone()));
                 }
                 let _ = section_tx.send(result.clone());
                 let _ = tx.send(WorkerEvent::Complete(result));
@@ -1051,14 +1152,12 @@ fn run_parallel_workers<FGenerate, FUpdate>(
                 let _ = tx.send(WorkerEvent::Summary(SummaryUpdate::Started {
                     worker_title: worker_title.to_string(),
                 }));
-                let summary = condense_sections(&ticker, &sections, |prompt| {
+                let summary = condense_sections(&subject, &sheet, &sections, |prompt, layout| {
                     let mut config = config.clone();
                     config.enable_thinking = false;
                     config.max_tokens = config.max_tokens.max(SUMMARY_MAX_TOKENS_FLOOR);
-                    generate(&config, prompt, &mut |chunk| {
-                        let _ = tx.send(WorkerEvent::Summary(SummaryUpdate::Chunk(
-                            chunk.to_string(),
-                        )));
+                    generate_checked(&config, prompt, layout, None, &*generate, |text| {
+                        let _ = tx.send(WorkerEvent::Summary(SummaryUpdate::Chunk(text)));
                     })
                 });
                 let _ = tx.send(WorkerEvent::Summary(SummaryUpdate::Complete(summary)));
@@ -1073,15 +1172,18 @@ fn run_parallel_workers<FGenerate, FUpdate>(
             WorkerEvent::StreamChunk { index, chunk } => {
                 on_update(AnalysisUpdate::Chunk(WorkerSectionChunk {
                     index,
-                    title: SECTION_DEFS[index].0.to_string(),
+                    title: SECTIONS[index].title.to_string(),
                     chunk,
                 }));
             }
             WorkerEvent::Complete(WorkerResult { index, output }) => {
                 on_update(AnalysisUpdate::Section(WorkerSectionOutput {
                     index,
-                    title: SECTION_DEFS[index].0.to_string(),
-                    content: output.unwrap_or_else(|err| format!("Section failed: {err}")),
+                    title: SECTIONS[index].title.to_string(),
+                    content: output.map_or_else(
+                        |err| format!("Section failed: {err}"),
+                        |checked| checked.text,
+                    ),
                 }));
             }
             WorkerEvent::Summary(update) => on_update(AnalysisUpdate::Summary(update)),
@@ -1089,35 +1191,114 @@ fn run_parallel_workers<FGenerate, FUpdate>(
     }
 }
 
+/// How `run_parallel_workers` asks the model.
+type Generate<'a> = dyn Fn(&MlxConfig, &str, &mut dyn FnMut(&str)) -> Result<String, String> + 'a;
+
+/// Asks for an answer in the layout and checks it while it comes in, so that
+/// `on_text` only gets lines that match the facts. Asks once more when no
+/// line did.
+fn generate_checked(
+    config: &MlxConfig,
+    prompt: &str,
+    layout: Layout,
+    scope: Option<Scope>,
+    generate: &Generate,
+    mut on_text: impl FnMut(String),
+) -> Result<Checked, String> {
+    const TRIES: usize = 2;
+    let mut config = config.clone();
+    config.grammar = Some(layout.grammar());
+    let mut prompt = prompt.to_string();
+    for _ in 0..TRIES {
+        let mut checker = Checker::new(layout);
+        let answer = generate(&config, &prompt, &mut |chunk| {
+            // Thinking can't be told from the answer until it is over.
+            if config.enable_thinking || is_generation_footer(chunk) {
+                return;
+            }
+            let text = checker.push(chunk);
+            if !text.is_empty() {
+                on_text(text);
+            }
+        })?;
+        if config.enable_thinking {
+            checker.push(&final_answer(&answer));
+        }
+        let checked = checker.finish(scope);
+        if checked.points > 0 {
+            return Ok(checked);
+        }
+        prompt.push_str(
+            "\n\nNo line of your last answer could be used. Keep to the layout, copy numbers \
+exactly, and end every point with the numbers of its facts in square brackets.",
+        );
+    }
+    Err("no point of the model's answer matched the data".to_string())
+}
+
+fn write_section(
+    config: &MlxConfig,
+    subject: &str,
+    sheet: &Sheet,
+    section: &Section,
+    generate: &Generate,
+    on_text: impl FnMut(String),
+) -> Result<Checked, String> {
+    let ids = sheet.ids(section.scope);
+    if ids.is_empty() {
+        return Err("no data could be loaded for it".to_string());
+    }
+    let layout = Layout {
+        sheet,
+        headings: &SECTION_HEADINGS,
+        ids: &ids,
+        subject,
+    };
+    let prompt = build_section_prompt(section, layout);
+    generate_checked(
+        config,
+        &prompt,
+        layout,
+        Some(section.scope),
+        generate,
+        on_text,
+    )
+}
+
 /// Condenses the sections that succeeded. If only some did, the summary says
 /// which one is missing; if none did, there is nothing to condense.
 fn condense_sections(
-    ticker: &str,
+    subject: &str,
+    sheet: &Sheet,
     sections: &[WorkerResult],
-    generate: impl FnOnce(&str) -> Result<String, String>,
+    generate: impl FnOnce(&str, Layout) -> Result<Checked, String>,
 ) -> Result<String, String> {
     let mut analyses = Vec::new();
     let mut failures = Vec::new();
-    for (index, (title, _)) in SECTION_DEFS.iter().enumerate() {
-        let output = sections
-            .iter()
-            .find(|section| section.index == index)
-            .map(|section| section.output.clone())
-            .unwrap_or_else(|| Err("no output".to_string()));
-        match output.map(|text| final_answer(&text)) {
-            Ok(text) if !text.is_empty() => analyses.push((*title, text)),
-            Ok(_) => failures.push(format!("{title} (empty answer)")),
-            Err(err) => failures.push(format!("{title} ({err})")),
+    for (index, Section { title, .. }) in SECTIONS.iter().enumerate() {
+        let output = sections.iter().find(|section| section.index == index);
+        match output.map(|section| &section.output) {
+            Some(Ok(checked)) => analyses.push((*title, checked)),
+            Some(Err(err)) => failures.push(format!("{title} ({err})")),
+            None => failures.push(format!("{title} (no output)")),
         }
     }
 
     if analyses.is_empty() {
         return Err(format!("no analysis to condense: {}", failures.join("; ")));
     }
-    let summary = final_answer(&generate(&build_summary_prompt(ticker, &analyses))?);
-    if summary.is_empty() {
-        return Err("the model returned an empty summary".to_string());
-    }
+    let mut ids: Vec<usize> = analyses
+        .iter()
+        .flat_map(|(_, checked)| checked.ids.iter().copied())
+        .collect();
+    ids.sort_unstable();
+    let layout = Layout {
+        sheet,
+        headings: &SUMMARY_HEADINGS,
+        ids: &ids,
+        subject,
+    };
+    let summary = generate(&build_summary_prompt(&analyses, layout), layout)?.text;
     if failures.is_empty() {
         Ok(summary)
     } else {
@@ -1140,78 +1321,86 @@ fn final_answer(text: &str) -> String {
 }
 
 fn effective_parallel_workers(requested_workers: usize) -> usize {
-    let max_allowed = MAX_MLX_PARALLEL_WORKERS.min(SECTION_DEFS.len().max(1));
+    let max_allowed = MAX_MLX_PARALLEL_WORKERS.min(SECTIONS.len());
     requested_workers.clamp(1, max_allowed)
 }
 
-fn build_section_prompt(
-    ticker: &str,
-    comparison_ticker: Option<&str>,
-    section_context: Option<&str>,
-    section_title: &str,
-    objective: &str,
-) -> String {
-    let comparison_text = comparison_ticker
-        .map(|comp| {
-            format!(
-                "Comparison anchor: {comp}. Compare relative strength and valuation where possible."
-            )
-        })
-        .unwrap_or_default();
-    let data_context = section_context.unwrap_or(
-        "Section-scoped context unavailable for this run. Use available context and avoid fabricating metrics.",
-    );
-
+/// The facts come before the task: a small model follows best what it read
+/// last.
+fn build_section_prompt(section: &Section, layout: Layout) -> String {
     format!(
-        "You are one worker in a parallel investment research pipeline.\n\
-Target ticker: {ticker}\n\
-{comparison_text}\n\
-Worker scope: {section_title}\n\
-Objective: {objective}\n\
-Execution rules:\n\
-- Start from the provided section context first; do not restate it verbatim.\n\
-- Apply institutional top-down/bottom-up thinking based on the worker scope.\n\
-- Translate the context into implications, tradeoffs, and risk-adjusted conclusions.\n\
-- If a metric is missing (for example P/S, EV, EV/EBITDA), explicitly mark it as unknown.\n\
-- Use concise plain text only, no markdown, no filler.\n\
+        "You are a careful stock analyst. Say what is good and what is wrong about {subject}, \
+looking only at the {view}.\n\
 \n\
-Heuristic playbook (soft assumptions, apply only if supporting data exists):\n\
-- Low P/S + high EV or high EV/EBITDA can mean the equity looks optically cheap while enterprise burden/risk remains high; treat as mixed until margin/FCF quality confirms.\n\
-- Large move on high volume implies stronger conviction than the same move on light volume.\n\
+{facts}\n\
 \n\
-Use the context below first and clearly mark uncertainty instead of inventing data.\n\
+WHAT TO LOOK FOR\n{guide}\n\
 \n\
-Context:\n{data_context}\n\
+RULES\n{RULES}\n\
+- Every point is one plain sentence under 25 words: the fact, then what it means for the company or \
+its shares.\n\
+- Choose the facts that matter most, the strongest first. Use each fact once.\n\
+- End every point with the numbers of the facts it uses in square brackets, such as [{example}].\n\
+- WATCH is what comes next and could change the picture: a date, an unclear headline or a price level \
+in the facts.\n\
+- If there are no facts for a heading, write \"- none\" under it.\n\
 \n\
-Return only this section, with 5-7 bullet-like lines in plain text, max 170 words total."
+ANSWER IN EXACTLY THIS LAYOUT\n{form}",
+        subject = layout.subject,
+        view = match section.scope {
+            Scope::Macro => "economy, its sector and the market",
+            Scope::Micro => "company and its shares",
+        },
+        facts = layout.sheet.listed(layout.ids),
+        guide = section.guide,
+        example = layout.ids.first().unwrap_or(&1),
+        form = layout.described(),
     )
 }
 
-fn build_summary_prompt(ticker: &str, analyses: &[(&str, String)]) -> String {
-    let analyses = analyses
+fn build_summary_prompt(analyses: &[(&str, &Checked)], layout: Layout) -> String {
+    let points = analyses
         .iter()
-        .map(|(title, text)| format!("{title}:\n{text}"))
+        .map(|(title, checked)| format!("{title}:\n{}", checked.cited.trim_end()))
         .collect::<Vec<_>>()
         .join("\n\n");
-
+    let facts_of = |scope| {
+        let ids: Vec<usize> = layout
+            .sheet
+            .ids(scope)
+            .into_iter()
+            .filter(|id| layout.ids.contains(id))
+            .collect();
+        layout.sheet.listed(&ids)
+    };
     format!(
-        "You are condensing parallel research on {ticker} into one summary for an investor.\n\
+        "You are condensing checked research on {subject} into one summary for an investor.\n\
 \n\
-Rules:\n\
-- Use only the analyses below. Never add facts or numbers that are not in them.\n\
-- Connect the macro and micro views instead of repeating them one after the other.\n\
-- If they disagree, or something important is unknown, say so.\n\
-- Plain text only, no markdown. Max 200 words total.\n\
+MACRO FACTS\n{macro_facts}\n\
 \n\
-Return exactly these labels, each on its own line and followed by its text:\n\
-BOTTOM LINE: 1-2 sentences with the overall view.\n\
-MACRO: the 1-2 macro forces that matter most for {ticker}.\n\
-MICRO: the 1-2 company facts that matter most.\n\
-HOW THEY CONNECT: 1-2 sentences.\n\
-RISKS AND WATCH ITEMS: up to 3 short items.\n\
+COMPANY FACTS\n{micro_facts}\n\
 \n\
-Analyses:\n\n{analyses}"
+CHECKED POINTS\n{points}\n\
+\n\
+RULES\n{RULES}\n\
+- Every point is one plain sentence under 30 words, and ends with the numbers of the facts it uses \
+in square brackets.\n\
+- BOTTOM LINE names the strongest good fact, then \"but\", then the strongest bad fact.\n\
+- HOW THEY CONNECT names one macro fact and one company fact, and says how the first helps or \
+hurts the second.\n\
+- WATCH is what comes next and could change the picture.\n\
+\n\
+ANSWER IN EXACTLY THIS LAYOUT\n{form}",
+        subject = layout.subject,
+        macro_facts = facts_of(Scope::Macro),
+        micro_facts = facts_of(Scope::Micro),
+        form = layout.described(),
     )
+}
+
+/// The token count that ends every answer.
+pub(crate) fn is_generation_footer(chunk: &str) -> bool {
+    chunk.starts_with("\n\n[") && chunk.contains("tokens generated in")
 }
 
 fn strip_generation_footer(text: &str) -> String {
@@ -1309,6 +1498,13 @@ fn build_chat_body(config: &MlxConfig, messages: Value) -> Value {
     if config.backend != LlmBackend::Mlx {
         body["model"] = json!(config.model);
     }
+    // It would also forbid the thinking that comes before the answer.
+    if let Some(grammar) = &config.grammar
+        && config.backend == LlmBackend::LlamaCpp
+        && !config.enable_thinking
+    {
+        body["grammar"] = json!(grammar);
+    }
     body
 }
 
@@ -1339,7 +1535,8 @@ where
     FChunk: FnMut(&str),
 {
     let base_url = ensure_server_started(config)?;
-    let _permit = RequestPermit::acquire(config.max_concurrent);
+    let _permit = RequestPermit::acquire(config.max_concurrent, config.purpose)
+        .ok_or_else(|| io::Error::other(SUPERSEDED))?;
 
     let request = ureq::post(&format!("{base_url}/v1/chat/completions"))
         .set("Content-Type", "application/json");
@@ -1381,6 +1578,10 @@ where
         let read_count = reader.read(&mut byte_buffer)?;
         if read_count == 0 {
             break;
+        }
+        // Closes the connection, which makes the server stop writing.
+        if !config.purpose.is_wanted() {
+            return Err(io::Error::other(SUPERSEDED).into());
         }
 
         pending_line.push_str(&String::from_utf8_lossy(&byte_buffer[..read_count]));
@@ -1462,24 +1663,105 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::Lean;
+
+    /// Facts 1 and 2 are macro, 3 and 4 about the company.
+    fn sheet() -> Sheet {
+        let mut sheet = Sheet::default();
+        for (scope, lean, text) in [
+            (Scope::Macro, Lean::Good, "Yields fell to 4.10%"),
+            (Scope::Macro, Lean::Bad, "Its sector fell 1.20%"),
+            (Scope::Micro, Lean::Good, "Revenue grew 15.06%"),
+            (Scope::Micro, Lean::Bad, "The price is 38.01 times earnings"),
+        ] {
+            sheet.add(scope, lean, "data", text.to_string());
+        }
+        sheet.miss(Scope::Micro, "short interest");
+        sheet
+    }
 
     #[test]
-    fn section_prompt_includes_ticker() {
-        let prompt = build_section_prompt("AAPL", Some("MSFT"), None, "Macro Outlook", "Objective");
-        assert!(prompt.contains("Target ticker: AAPL"));
-        assert!(prompt.contains("Comparison anchor: MSFT"));
+    fn a_section_prompt_has_its_own_facts_the_rules_and_the_layout() {
+        let sheet = sheet();
+        let ids = sheet.ids(Scope::Micro);
+        let prompt = build_section_prompt(
+            &SECTIONS[1],
+            Layout {
+                sheet: &sheet,
+                headings: &SECTION_HEADINGS,
+                ids: &ids,
+                subject: "AAPL (Apple Inc.)",
+            },
+        );
+        assert!(prompt.contains("about AAPL (Apple Inc.)"));
+        assert!(prompt.contains("GOOD FACTS\n[3] Revenue grew 15.06%"));
+        assert!(prompt.contains("BAD FACTS\n[4] The price is 38.01 times earnings"));
+        assert!(!prompt.contains("Yields fell") && prompt.contains(RULES));
+        assert!(prompt.contains("WHAT'S WRONG:\n- up to 3 points, citing BAD FACTS only"));
+    }
+
+    #[test]
+    fn only_llama_cpp_gets_the_grammar() {
+        for (backend, thinking, sent) in [
+            (LlmBackend::LlamaCpp, false, true),
+            (LlmBackend::LlamaCpp, true, false),
+            (LlmBackend::Ollama, false, false),
+            (LlmBackend::OpenAiCompatible, false, false),
+        ] {
+            let mut config = test_config(backend);
+            config.grammar = Some("root ::= \"x\"".to_string());
+            config.enable_thinking = thinking;
+            let body = build_generation_body(&config, "hi");
+            assert_eq!(body.get("grammar").is_some(), sent, "{backend:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_without_a_usable_point_is_asked_for_once_more() {
+        let run = |answers: [&'static str; 2]| {
+            let mut config = test_config(LlmBackend::LlamaCpp);
+            config.parallel_workers = 1;
+            let asked = std::cell::RefCell::new(Vec::new());
+            let sheet = sheet();
+            let mut shown = String::new();
+            let result = write_section(
+                &config,
+                "AAPL",
+                &sheet,
+                &SECTIONS[1],
+                &|_, prompt, on_chunk| {
+                    let answer = answers[asked.borrow().len()];
+                    asked.borrow_mut().push(prompt.to_string());
+                    on_chunk(answer);
+                    on_chunk("\n\n[9 tokens generated in 1.00s -- 9.0 tokens/sec]");
+                    Ok(answer.to_string())
+                },
+                |text| shown.push_str(&text),
+            );
+            (result, asked.into_inner(), shown)
+        };
+        let made_up = "WHAT'S GOOD:\n- Revenue grew 99% [3]\n";
+        let (result, asked, shown) = run([made_up, "WHAT'S GOOD:\n- Revenue grew 15.06% [3]\n"]);
+        let checked = result.unwrap();
+        assert_eq!((checked.points, checked.dropped), (1, 0));
+        assert!(checked.text.ends_with("NOT KNOWN: short interest"));
+        assert!(asked[1].contains("No line of your last answer could be used"));
+        assert!(!shown.contains("99%") && shown.contains("15.06%"));
+        let (result, asked, _) = run([made_up, made_up]);
+        assert!(result.unwrap_err().contains("matched the data"));
+        assert_eq!(asked.len(), 2);
     }
 
     #[test]
     fn worker_titles_match_worker_count() {
-        assert_eq!(worker_section_titles().len(), SECTION_DEFS.len());
+        assert_eq!(worker_section_titles().len(), SECTIONS.len());
     }
 
     #[test]
     fn effective_parallel_workers_clamps_to_max() {
         assert_eq!(
             effective_parallel_workers(10),
-            MAX_MLX_PARALLEL_WORKERS.min(SECTION_DEFS.len())
+            MAX_MLX_PARALLEL_WORKERS.min(SECTIONS.len())
         );
         assert_eq!(effective_parallel_workers(0), 1);
         assert_eq!(effective_parallel_workers(2), 2);
@@ -1573,9 +1855,7 @@ mod tests {
         run_parallel_workers(
             &config,
             "AAPL",
-            None,
-            None,
-            None,
+            sheet(),
             move |_, prompt, on_chunk| {
                 seen.lock().unwrap().push(prompt.to_string());
                 let text = fake(prompt)?;
@@ -1592,16 +1872,29 @@ mod tests {
         (prompts, summary)
     }
 
+    /// How to tell the prompts apart.
+    const MACRO: &str = "looking only at the economy";
+    const MICRO: &str = "looking only at the company";
+    const UNKNOWN: &str = "NOT KNOWN: short interest";
+
     fn fake_section(prompt: &str, slow: &str) -> Result<String, String> {
-        for title in ["Macro Outlook", "Micro Outlook"] {
-            if prompt.contains(&format!("Worker scope: {title}")) {
+        for (title, view, text) in [
+            ("Macro Outlook", MACRO, "WHAT'S GOOD:\n- Yields fell [1]"),
+            ("Micro Outlook", MICRO, "WHAT'S GOOD:\n- Revenue grew [3]"),
+        ] {
+            if prompt.contains(view) {
                 if title == slow {
                     thread::sleep(Duration::from_millis(150));
                 }
-                return Ok(format!("{title} text"));
+                return Ok(text.to_string());
             }
         }
-        Ok("condensed".to_string())
+        let (cited, word) = if prompt.contains("[3]") {
+            (3, "Revenue")
+        } else {
+            (1, "Yields")
+        };
+        Ok(format!("BOTTOM LINE:\n- {word} looks sound [{cited}]\n"))
     }
 
     #[test]
@@ -1613,16 +1906,19 @@ mod tests {
             let (prompts, summary) =
                 run_with_fake_model(2, move |prompt| fake_section(prompt, slow));
             assert_eq!(prompts.len(), 3);
-            assert!(prompts[2].contains("Macro Outlook text"));
-            assert!(prompts[2].contains("Micro Outlook text"));
+            assert!(prompts[2].contains("Macro Outlook:\nWHAT'S GOOD: Yields fell [1]"));
+            assert!(prompts[2].contains("Micro Outlook:\nWHAT'S GOOD: Revenue grew [3]"));
+            // Only what the sections used.
+            assert!(!prompts[2].contains("38.01"));
+            let shown = "BOTTOM LINE:\n- Revenue looks sound (data)\n";
             assert_eq!(
                 summary,
                 vec![
                     SummaryUpdate::Started {
                         worker_title: first.to_string()
                     },
-                    SummaryUpdate::Chunk("condensed".to_string()),
-                    SummaryUpdate::Complete(Ok("condensed".to_string())),
+                    SummaryUpdate::Chunk(shown.to_string()),
+                    SummaryUpdate::Complete(Ok(format!("{shown}{UNKNOWN}"))),
                 ]
             );
         }
@@ -1639,19 +1935,19 @@ mod tests {
             run_parallel_workers(
                 &config,
                 "AAPL",
-                None,
-                None,
-                None,
-                move |config, prompt, _| {
-                    let order = if prompt.contains("Worker scope: Macro Outlook") {
+                sheet(),
+                move |config, prompt, on_chunk| {
+                    let order = if prompt.contains(MACRO) {
                         0
-                    } else if prompt.contains("Worker scope: Micro Outlook") {
+                    } else if prompt.contains(MICRO) {
                         1
                     } else {
                         2
                     };
                     seen.lock().unwrap().push((order, config.instance));
-                    fake_section(prompt, "Macro Outlook")
+                    let text = fake_section(prompt, "Macro Outlook")?;
+                    on_chunk(&text);
+                    Ok(text)
                 },
                 |_| {},
             );
@@ -1696,17 +1992,17 @@ mod tests {
     fn single_worker_still_condenses_both_sections() {
         let (prompts, summary) = run_with_fake_model(1, |prompt| fake_section(prompt, ""));
         assert_eq!(prompts.len(), 3);
-        assert!(prompts[2].contains("Micro Outlook text"));
-        assert_eq!(
+        assert!(prompts[2].contains("Revenue grew [3]"));
+        assert!(matches!(
             summary.last(),
-            Some(&SummaryUpdate::Complete(Ok("condensed".to_string())))
-        );
+            Some(SummaryUpdate::Complete(Ok(text))) if text.contains("looks sound")
+        ));
     }
 
     #[test]
     fn summary_names_a_failed_section() {
         let (_, summary) = run_with_fake_model(2, |prompt| {
-            if prompt.contains("Worker scope: Macro Outlook") {
+            if prompt.contains(MACRO) {
                 Err("timeout".to_string())
             } else {
                 fake_section(prompt, "")
@@ -1716,7 +2012,7 @@ mod tests {
             panic!("expected a partial summary");
         };
         assert!(text.contains("Missing: Macro Outlook (timeout)"));
-        assert!(text.ends_with("condensed"));
+        assert!(text.contains("looks sound"));
     }
 
     #[test]
@@ -1732,7 +2028,7 @@ mod tests {
     #[test]
     fn summary_finishes_when_a_worker_panics() {
         let (_, summary) = run_with_fake_model(2, |prompt| {
-            assert!(!prompt.contains("Worker scope: Macro Outlook"));
+            assert!(!prompt.contains(MACRO));
             fake_section(prompt, "")
         });
         let Some(SummaryUpdate::Complete(Ok(text))) = summary.last() else {
@@ -1819,12 +2115,14 @@ mod tests {
             llama_server_args: Vec::new(),
             llama_instances: 1,
             instance: 0,
+            purpose: Purpose::User,
             model: "test-model".to_string(),
             max_tokens: 10,
             temperature: 0.2,
             parallel_workers: 1,
             max_concurrent: 4,
             enable_thinking: false,
+            grammar: None,
         }
     }
 
@@ -1856,7 +2154,7 @@ mod tests {
         let handles: Vec<_> = (0..12)
             .map(|_| {
                 thread::spawn(|| {
-                    let _permit = RequestPermit::acquire(4);
+                    let _permit = RequestPermit::acquire(4, Purpose::User);
                     let now = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
                     PEAK.fetch_max(now, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(20));
@@ -1868,6 +2166,41 @@ mod tests {
             handle.join().unwrap();
         }
         assert!(PEAK.load(Ordering::SeqCst) <= 4);
+    }
+
+    #[test]
+    fn background_requests_let_the_ticker_on_screen_go_first() {
+        // Every slot is taken, so both have to wait.
+        let taken: Vec<_> = (0..4)
+            .map(|_| RequestPermit::acquire(4, Purpose::User).unwrap())
+            .collect();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let ask = |purpose: Purpose| {
+            let order = Arc::clone(&order);
+            thread::spawn(move || {
+                let _permit = RequestPermit::acquire(1, purpose).unwrap();
+                order.lock().unwrap().push(purpose);
+                thread::sleep(Duration::from_millis(20));
+            })
+        };
+        let alert = ask(Purpose::Background);
+        thread::sleep(Duration::from_millis(30));
+        let summary = ask(Purpose::User);
+        thread::sleep(Duration::from_millis(30));
+        drop(taken);
+        alert.join().unwrap();
+        summary.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), [Purpose::User, Purpose::Background]);
+    }
+
+    #[test]
+    fn requests_for_a_replaced_ticker_give_up() {
+        use crate::api::net::Load;
+        let old = Purpose::Load(Load::start(1));
+        assert!(RequestPermit::acquire(4, old).is_some());
+        let new = Purpose::Load(Load::start(2));
+        assert!(RequestPermit::acquire(4, old).is_none());
+        assert!(RequestPermit::acquire(4, new).is_some());
     }
 
     #[test]
@@ -1884,49 +2217,29 @@ mod tests {
         assert_eq!(strip_generation_footer(body), "Summary body");
     }
 
-    /// Prints what the analysis says about a stock's 52-week range, which the
-    /// model once made up: `cargo test live_range -- --ignored --nocapture`.
+    /// Prints the facts about each stock and what the model makes of them:
+    /// `cargo test --release live_analysis -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs the network and the local model"]
-    fn live_range() {
-        use crate::api::finnhub::fetch_finnhub_snapshot;
-        use crate::api::yahoo::{CandleRange, build_analysis_context, fetch_quote_snapshot};
-        let ticker = std::env::var("ROMINALS_TEST_TICKERS").unwrap_or_else(|_| "GOOGL".into());
-        let quote = fetch_quote_snapshot(&ticker, CandleRange::Day).unwrap();
-        let finnhub = fetch_finnhub_snapshot(&ticker).unwrap();
-        let micro = build_analysis_context(&quote.meta) + "\n\n" + &finnhub.micro_context;
-        println!("{}", build_analysis_context(&quote.meta));
-        for run in 1..=4 {
-            let print = |title: &str, text: &str| {
-                for line in text.lines().filter(|line| line.contains("52")) {
-                    println!("run {run} {title}: {line}");
+    fn live_analysis() {
+        let tickers = std::env::var("ROMINALS_TEST_TICKERS").unwrap_or_else(|_| "GOOGL".into());
+        ensure_llm_ready(|_| {}).unwrap();
+        for ticker in tickers.split(',') {
+            let (subject, sheet) = crate::ask::load_sheet(ticker, true).unwrap();
+            let ids: Vec<usize> = (1..=sheet.facts.len()).collect();
+            println!("===== {subject}\n{}\n", sheet.listed(&ids));
+            let started = Instant::now();
+            analyze_company_workers(Purpose::User, &subject, sheet, |update| match update {
+                AnalysisUpdate::Section(section) => {
+                    println!("--- {}\n{}\n", section.title, section.content);
                 }
-            };
-            let summary = Mutex::new(String::new());
-            let sections = Mutex::new(Vec::new());
-            analyze_company_workers(
-                &ticker,
-                None,
-                Some(&finnhub.macro_context),
-                Some(&micro),
-                |update| match update {
-                    AnalysisUpdate::Section(section) => {
-                        sections
-                            .lock()
-                            .unwrap()
-                            .push((section.title, section.content));
-                    }
-                    AnalysisUpdate::Summary(SummaryUpdate::Complete(Ok(text))) => {
-                        *summary.lock().unwrap() = text;
-                    }
-                    _ => {}
-                },
-            )
+                AnalysisUpdate::Summary(SummaryUpdate::Complete(result)) => {
+                    println!("--- SUMMARY\n{}\n", result.unwrap_or_else(|err| err));
+                }
+                _ => {}
+            })
             .unwrap();
-            for (title, text) in sections.lock().unwrap().iter() {
-                print(title, text);
-            }
-            print("SUMMARY", &summary.lock().unwrap());
+            println!("{:.1}s", started.elapsed().as_secs_f64());
         }
     }
 }

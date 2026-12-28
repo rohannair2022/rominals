@@ -12,7 +12,9 @@
 
 use super::funds::Fund;
 use crate::alerts::significance::ai_company;
-use crate::api::mlx::{answer_field, answer_score, complete_once};
+use crate::api::mlx::{answer_field, complete_in_form};
+use crate::api::net::{self, Purpose};
+use crate::guard::made_up;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -37,7 +39,7 @@ const MAX_CANDIDATES: usize = 72;
 /// Strongest stories given to the AI summary; the panel shows every pick.
 const MAX_PICKS: usize = 12;
 const SCREEN_MAX_TOKENS: u32 = 80;
-/// Out of 10; see the scale in `screen_prompt`.
+/// Out of 10; see `parse_judgement`.
 const MIN_SCORE: u8 = 6;
 /// For stories found by searching for the company itself.
 const MIN_SCORE_COMPANY: u8 = 5;
@@ -50,7 +52,8 @@ const TOPICS_PER_CHECK: usize = 5;
 const NEW_STORY_SECONDS: i64 = 2 * 60 * 60;
 /// Google stories added to the Market News panel at a time.
 const MAX_HEADLINES: usize = 60;
-const COMPANY_TOPIC: &str = "COMPANY";
+/// The topic of stories found by searching for the company.
+pub const COMPANY_TOPIC: &str = "COMPANY";
 
 struct Topic {
     name: &'static str,
@@ -327,6 +330,9 @@ pub fn enabled() -> bool {
 /// Stories for every market topic. Fails only when every search failed. Once
 /// Google refuses one, only saved results are used for the rest.
 pub fn fetch_topic_stories() -> Result<Vec<Story>, String> {
+    /// A ticker loaded while the searches run at startup waits for those.
+    static SEARCHING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = SEARCHING.lock();
     let refused = AtomicBool::new(false);
     let results = run_parallel(PARALLEL_SEARCHES, TOPICS.len(), |index| {
         let topic = &TOPICS[index];
@@ -552,10 +558,9 @@ fn download(query: &str) -> Result<String, Box<dyn Error>> {
             ("ceid", "US:en"),
         ],
     )?;
-    let response = reqwest::blocking::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()?
+    let response = net::http()
         .get(url)
+        .timeout(REQUEST_TIMEOUT)
         .send()
         .map_err(|err| err.without_url())?;
     if !response.status().is_success() {
@@ -742,29 +747,36 @@ pub fn select_candidates(
     kept
 }
 
-/// Has the local model score every story for its effect on the stock, and
+/// Has the local model judge every story for its effect on the stock, and
 /// keeps the strongest. Each headline is judged on its own: in a shared list
 /// a small model's scores swing with whatever else is on it. `on_pick` gets
 /// each story that makes it as soon as it is judged.
 pub fn screen(
+    purpose: Purpose,
     ticker: &str,
     company: Option<&str>,
     candidates: &[Story],
     on_pick: impl Fn(&Story) + Sync,
 ) -> Result<Vec<Story>, String> {
+    let subject = subject(ticker, company);
     let scored = run_parallel(PARALLEL_JUDGES, candidates.len(), |index| {
         let story = &candidates[index];
-        complete_once(&screen_prompt(ticker, company, story), SCREEN_MAX_TOKENS)
-            .map_err(|err| err.to_string())
-            .map(|answer| {
-                let scored = parse_score(&answer, story);
-                if let Some((score, story)) = &scored
-                    && is_major(*score, story)
-                {
-                    on_pick(story);
-                }
-                scored
-            })
+        complete_in_form(
+            purpose,
+            &screen_prompt(ticker, company, story),
+            SCREEN_MAX_TOKENS,
+            SCREEN_GRAMMAR,
+        )
+        .map_err(|err| err.to_string())
+        .map(|answer| {
+            let scored = parse_judgement(&answer, story, &subject);
+            if let Some((score, story)) = &scored
+                && is_major(*score, story)
+            {
+                on_pick(story);
+            }
+            scored
+        })
     });
     let scored: Vec<Option<(u8, Story)>> = scored.into_iter().collect::<Result<_, _>>()?;
     let scored: Vec<(u8, Story)> = scored.into_iter().flatten().collect();
@@ -822,30 +834,40 @@ fn strongest(mut scored: Vec<(u8, Story)>) -> Vec<Story> {
     scored.into_iter().map(|(_, story)| story).collect()
 }
 
+/// The form of a judgement. A headline that isn't about an event ends after
+/// its first line, so nothing can be read into it.
+const SCREEN_GRAMMAR: &str = r#"root ::= "KIND: " ("OPINION" | "PRICE RECAP" | "UNRELATED" | event)
+event ::= "EVENT\nWHO: " who "\nMEANS: " text "\nEFFECT: " ("GOOD" | "BAD" | "UNCLEAR") "\nSIZE: " ("BIG" | "CLEAR" | "SMALL")
+who ::= "ITSELF" | "CUSTOMER" | "SUPPLIER" | "RIVAL" | "REGULATOR" | "MARKET PRICES" | "WORLD"
+text ::= [^\n<>{}]{8,110}
+"#;
+
+/// Asks small questions with fixed answers, each building on the one before.
+/// Asked straight for a score, a small model calls most news mixed.
 fn screen_prompt(ticker: &str, company: Option<&str>, story: &Story) -> String {
-    // The reason comes before the direction so that the two agree, and the
-    // headline comes last so the server can reuse the rest from its cache.
+    // The headline comes last so the server can reuse the rest from its cache.
     format!(
-        "You score news for a trader who holds {subject}. How much could the \
-headline move {ticker}'s share price in the next few days?\n\
+        "You check one headline for a trader who owns {subject}.\n\
+Use only the headline. Never add names, numbers or events that are not in it.\n\
 \n\
-9-10: major news about {ticker} itself{holdings}\n\
-6-8: clear effect on {ticker}'s sales, costs, sector or valuation, such as new rules, \
-customer spending, a rival's or supplier's results, or interest rates; or a major \
-event that moves the whole stock market\n\
-3-5: weak or indirect link\n\
-0-2: no link, opinion, advice, or a minor deal between other companies\n\
-\n\
-Reply with exactly three lines:\n\
-SCORE: a number from 0 to 10\n\
-REASON: under 12 words, using only what the headline says\n\
-EFFECT: UP, DOWN or MIXED, what that reason means for {ticker}'s share price. \
-MIXED when unsure\n\
+Answer in this order, one line each:\n\
+KIND: EVENT if something happened, was decided or was reported. OPINION if it is advice, a \
+prediction by an analyst or investor, a question or a list. PRICE RECAP if it only says how \
+{ticker}'s shares moved. UNRELATED if it has no clear link to {ticker}'s business. For anything \
+but EVENT, stop here.\n\
+WHO: who acts: ITSELF{holdings}, CUSTOMER, SUPPLIER, RIVAL, REGULATOR, MARKET PRICES (prices of \
+what the industry sells or uses) or WORLD (war, disaster, economy)\n\
+MEANS: under 14 words, what this does to {ticker}'s sales, costs or freedom to operate\n\
+EFFECT: GOOD, BAD or UNCLEAR for {ticker}, matching MEANS\n\
+War, attacks and halted production are BAD unless {ticker} sells what becomes scarce. When what \
+{ticker} itself sells is sold out, scarce or dearer, that is GOOD, also when a rival says so.\n\
+SIZE: BIG if it can move the shares several percent, CLEAR if it plainly matters, SMALL if it \
+hardly matters\n\
 \n\
 Headline: {headline} ({source})",
         subject = subject(ticker, company),
         holdings = if Fund::find(ticker).is_some() {
-            ", or about a company it mainly holds"
+            " (or a company it mainly holds)"
         } else {
             ""
         },
@@ -854,24 +876,99 @@ Headline: {headline} ({source})",
     )
 }
 
-fn parse_score(answer: &str, story: &Story) -> Option<(u8, Story)> {
-    let score = answer_score(answer)?;
-    let impact = match answer_field(answer, "EFFECT")?
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "UP" => Impact::Up,
-        "DOWN" => Impact::Down,
-        _ => Impact::Mixed,
+/// Words that show a reason is a guess, which is no ground for good or bad.
+const GUESSES: [&str; 6] = [
+    "could",
+    "may",
+    "might",
+    "possibly",
+    "potential",
+    "potentially",
+];
+
+/// The model can talk itself into a good side of these ("more demand for US
+/// chips"). They are never counted as good news.
+const DISASTERS: [&str; 16] = [
+    "attack",
+    "attacks",
+    "blockade",
+    "bomb",
+    "bombing",
+    "conflict",
+    "earthquake",
+    "explosion",
+    "invade",
+    "invades",
+    "invasion",
+    "missile",
+    "missiles",
+    "terror",
+    "war",
+    "wars",
+];
+
+fn has_word(text: &str, words: &[&str]) -> bool {
+    text.to_lowercase()
+        .split(|letter: char| !letter.is_alphanumeric())
+        .any(|word| words.contains(&word))
+}
+
+/// Reads a judgement strictly. `None` when a line is missing or has a value
+/// that isn't allowed; score 0 for what isn't news about the stock.
+fn parse_judgement(answer: &str, story: &Story, subject: &str) -> Option<(u8, Story)> {
+    let field = |name| answer_field(answer, name).map(str::to_ascii_uppercase);
+    match field("KIND")?.as_str() {
+        "EVENT" => {}
+        "OPINION" | "PRICE RECAP" | "UNRELATED" => return Some((0, story.clone())),
+        _ => return None,
+    }
+    let (itself, who) = match field("WHO")?.as_str() {
+        "ITSELF" => (true, "news from the company itself"),
+        "CUSTOMER" => (false, "news about a customer"),
+        "SUPPLIER" => (false, "news about a supplier"),
+        "RIVAL" => (false, "news about a rival"),
+        "REGULATOR" => (false, "a decision by an authority"),
+        "MARKET PRICES" => (false, "prices in its industry"),
+        "WORLD" => (false, "world events"),
+        _ => return None,
     };
+    let impact = match field("EFFECT")?.as_str() {
+        "GOOD" => Impact::Up,
+        "BAD" => Impact::Down,
+        "UNCLEAR" => Impact::Mixed,
+        _ => return None,
+    };
+    let score = match field("SIZE")?.as_str() {
+        "BIG" => 9,
+        "CLEAR" => 7,
+        "SMALL" => 3,
+        _ => return None,
+    };
+    let reason = answer_field(answer, "MEANS")?;
+    let known = format!("{} {} {subject}", story.headline, story.source);
+    let invented = made_up(reason, &known);
+    // The model sometimes repeats the form instead of filling it in.
+    let echo = ["GOOD", "BAD", "UNCLEAR", "N/A", "under 14"]
+        .iter()
+        .any(|word| reason.starts_with(word));
+    let guess = has_word(reason, &GUESSES);
+    let disaster = impact == Impact::Up && has_word(&story.headline, &DISASTERS);
     let story = Story {
-        impact,
-        reason: answer_field(answer, "REASON")
-            .unwrap_or_default()
-            .to_string(),
+        impact: if invented || guess || disaster {
+            Impact::Mixed
+        } else {
+            impact
+        },
+        // Who acted is all that is left of a reason that can't be used.
+        reason: if invented || echo || reason.is_empty() {
+            who
+        } else {
+            reason
+        }
+        .to_string(),
         ..story.clone()
     };
-    Some((score, story))
+    Some((score + u8::from(itself), story))
 }
 
 /// Keeps looking for stories published after a ticker was loaded.
@@ -898,7 +995,11 @@ impl Watch {
     /// Searches for the company and the next few topics, and passes on new
     /// stories that could move the stock. Returns the new headlines for the
     /// Market News panel. After a failed check the same story can come again.
-    pub fn check(&mut self, on_pick: impl Fn(&Story) + Sync) -> Result<Vec<Story>, String> {
+    pub fn check(
+        &mut self,
+        purpose: Purpose,
+        on_pick: impl Fn(&Story) + Sync,
+    ) -> Result<Vec<Story>, String> {
         let company = self.company.as_deref();
         // A fund has several; one at a time keeps the number of searches down.
         let queries = company_queries(&self.ticker, company);
@@ -913,7 +1014,7 @@ impl Watch {
 
         let now = Utc::now().timestamp();
         let new = self.unseen(&found, now);
-        screen(&self.ticker, company, &new, on_pick)?;
+        screen(purpose, &self.ticker, company, &new, on_pick)?;
         let mut headlines = latest_headlines(&found, now);
         headlines.retain(|story| !self.seen.contains(&story.headline));
         // Only now, so that a failed check looks at them again.
@@ -947,30 +1048,6 @@ fn is_refusal<T>(result: &Result<T, String>) -> bool {
     result
         .as_ref()
         .is_err_and(|err| ["429", "403", "503"].iter().any(|code| err.contains(code)))
-}
-
-/// The stories as context for an analysis worker, or `None` without any.
-/// Company stories go to the micro worker and the rest to the macro worker.
-pub fn context_block(stories: &[Story], company: bool) -> Option<String> {
-    let lines: Vec<String> = stories
-        .iter()
-        .filter(|story| (story.topic == COMPANY_TOPIC) == company)
-        .map(|story| {
-            let day = DateTime::<Utc>::from_timestamp(story.datetime, 0)
-                .map(|time| time.format("%b %d").to_string())
-                .unwrap_or_default();
-            format!(
-                "- [{}] {} ({}, {day})",
-                story.topic, story.headline, story.source
-            )
-        })
-        .collect();
-    (!lines.is_empty()).then(|| {
-        format!(
-            "Market-moving headlines from the last 48 hours (Google News, headlines only):\n{}",
-            lines.join("\n")
-        )
-    })
 }
 
 #[cfg(test)]
@@ -1117,31 +1194,84 @@ mod tests {
     }
 
     #[test]
-    fn scores_are_read_and_rank_the_stories() {
+    fn judgements_are_read_strictly_and_rank_the_stories() {
         let rates = story("FED", "Fed raises rates", "Reuters", 1);
-        let orders = story("AI CHIPS", "Nvidia cuts orders", "Reuters", 1);
-        let tools = story("MEMORY", "Samsung buys tools", "Reuters", 1);
-        assert!(parse_score("SCORE: high\nEFFECT: UP", &rates).is_none());
-        assert!(parse_score("hello", &rates).is_none());
-
+        let orders = story("COMPANY", "Nvidia cuts orders by 10%", "Reuters", 1);
+        let judge = |story: &Story, who: &str, means: &str, effect: &str, size: &str| {
+            let answer =
+                format!("KIND: EVENT\nWHO: {who}\nMEANS: {means}\nEFFECT: {effect}\nSIZE: {size}");
+            parse_judgement(&answer, story, "NVDA (NVIDIA Corporation)")
+        };
         let picks = strongest(vec![
-            parse_score("SCORE: 6\nREASON: Higher rates\nEFFECT: mixed", &rates).unwrap(),
-            parse_score(
-                "**Score:** 9\n**Reason:** Weaker optics demand.\n**Effect:** Down",
-                &orders,
-            )
-            .unwrap(),
-            parse_score("SCORE: 2\nREASON: -\nEFFECT: NONE", &tools).unwrap(),
+            judge(&rates, "WORLD", "borrowing costs more", "UNCLEAR", "CLEAR").unwrap(),
+            judge(&orders, "**Itself**", "it sells 10% less.", "Bad", "BIG").unwrap(),
+            judge(&rates, "WORLD", "hardly anything", "BAD", "SMALL").unwrap(),
+            parse_judgement("KIND: OPINION", &orders, "NVDA").unwrap(),
         ]);
         assert_eq!(picks.len(), 2);
-        assert_eq!(picks[0].headline, "Nvidia cuts orders");
+        assert_eq!(picks[0].headline, "Nvidia cuts orders by 10%");
         assert_eq!(picks[0].impact, Impact::Down);
-        assert_eq!(picks[0].reason, "Weaker optics demand");
+        assert_eq!(picks[0].reason, "it sells 10% less");
         assert_eq!(picks[1].impact, Impact::Mixed);
 
-        let band = parse_score("SCORE: 6-8\nREASON: x\nEFFECT: DOWN", &rates).unwrap();
-        assert_eq!(band.0, 6);
+        // Anything outside the form is no judgement at all.
+        assert!(judge(&rates, "SOMEONE", "x", "GOOD", "BIG").is_none());
+        assert!(judge(&rates, "WORLD", "x", "GREAT", "BIG").is_none());
+        assert!(judge(&rates, "WORLD", "x", "GOOD", "9").is_none());
+        assert!(parse_judgement("KIND: EVENT\nEFFECT: GOOD", &rates, "").is_none());
+        assert!(parse_judgement("hello", &rates, "").is_none());
+    }
 
+    #[test]
+    fn a_judgement_with_a_made_up_reason_takes_no_side() {
+        let ban = story("CURBS", "US bans chip sales to China", "Reuters", 1);
+        let reason = |means: &str| {
+            let answer =
+                format!("KIND: EVENT\nWHO: REGULATOR\nMEANS: {means}\nEFFECT: BAD\nSIZE: BIG");
+            let (_, story) = parse_judgement(&answer, &ban, "NVDA (NVIDIA Corporation)").unwrap();
+            (story.impact, story.reason)
+        };
+        let sound = "NVIDIA loses sales in China";
+        assert_eq!(reason(sound), (Impact::Down, sound.to_string()));
+        let replaced = (Impact::Mixed, "a decision by an authority".to_string());
+        assert_eq!(reason("it loses 20% of sales"), replaced);
+        assert_eq!(reason("it loses sales to Huawei"), replaced);
+    }
+
+    #[test]
+    fn disasters_are_never_good_news_and_guesses_take_no_side() {
+        let judge = |headline: &str, means: &str, effect: &str| {
+            let story = story("COMPANY", headline, "WSJ", 1);
+            let answer =
+                format!("KIND: EVENT\nWHO: WORLD\nMEANS: {means}\nEFFECT: {effect}\nSIZE: BIG");
+            parse_judgement(&answer, &story, "AAPL (Apple Inc.)")
+                .unwrap()
+                .1
+                .impact
+        };
+        let taiwan = "Trump warns Chinese invasion of Taiwan \u{2018}inevitable\u{2019}";
+        assert_eq!(
+            judge(taiwan, "more demand for its chips", "GOOD"),
+            Impact::Mixed
+        );
+        assert_eq!(judge(taiwan, "its suppliers stop", "BAD"), Impact::Down);
+        assert_eq!(
+            judge("Fed cuts rates", "it could sell more", "GOOD"),
+            Impact::Mixed
+        );
+        assert_eq!(
+            judge("Fed cuts rates", "it borrows for less", "GOOD"),
+            Impact::Up
+        );
+        // Whole words only.
+        assert_eq!(
+            judge("Warner orders phones", "it sells more", "GOOD"),
+            Impact::Up
+        );
+    }
+
+    #[test]
+    fn a_weaker_story_is_enough_when_it_is_about_the_company() {
         let weak = |topic| vec![(MIN_SCORE_COMPANY, story(topic, "x", "Reuters", 1))];
         assert_eq!(strongest(weak(COMPANY_TOPIC)).len(), 1);
         assert!(strongest(weak("OPTICS")).is_empty());
@@ -1195,18 +1325,6 @@ mod tests {
     }
 
     #[test]
-    fn context_splits_company_news_from_the_rest() {
-        let stories = [
-            story("COMPANY", "AAOI wins order", "Reuters", 1_797_981_189),
-            story("FED", "Fed raises rates", "CNBC", 1_797_981_189),
-        ];
-        let company = context_block(&stories, true).unwrap();
-        assert!(company.contains("AAOI wins order (Reuters, Dec 22)") && !company.contains("Fed"));
-        assert!(context_block(&stories, false).unwrap().contains("[FED]"));
-        assert!(context_block(&[], false).is_none());
-    }
-
-    #[test]
     fn a_funds_stories_are_about_its_holdings() {
         assert_eq!(company_queries("NVDA", None).len(), 1);
         assert_eq!(company_queries("DRAM", None).len(), 3);
@@ -1227,6 +1345,145 @@ mod tests {
         assert_ne!(first("NVDA").headline, hynix);
     }
 
+    fn labelled(text: &str) -> Vec<Vec<&str>> {
+        text.lines()
+            .skip(1)
+            .map(|line| line.split('\t').collect())
+            .collect()
+    }
+
+    /// The prompts were tuned on these, so a score on them flatters.
+    const TUNING: &str = include_str!("../../tests/fixtures/headlines.tsv");
+    /// Never look at the misses here to change a prompt. The headlines are
+    /// invented, and an agent chose their labels: no person has checked them.
+    const HELD_OUT: &str = include_str!("../../tests/fixtures/headlines_heldout.tsv");
+
+    /// Wilson's score interval for `right` of `all`, at 95%.
+    fn wilson(right: usize, all: usize) -> (f64, f64) {
+        const Z: f64 = 1.959_964;
+        if all == 0 {
+            return (0.0, 1.0);
+        }
+        let (n, share) = (all as f64, right as f64 / all as f64);
+        let scale = 1.0 + Z * Z / n;
+        let middle = (share + Z * Z / (2.0 * n)) / scale;
+        let half = Z / scale * (share * (1.0 - share) / n + Z * Z / (4.0 * n * n)).sqrt();
+        ((middle - half).max(0.0), (middle + half).min(1.0))
+    }
+
+    #[test]
+    fn the_interval_matches_known_values() {
+        let close = |(low, high): (f64, f64), wanted: (f64, f64)| {
+            assert!((low - wanted.0).abs() < 5e-4 && (high - wanted.1).abs() < 5e-4);
+        };
+        // Worked out by hand from the formula.
+        close(wilson(51, 60), (0.7389, 0.9190));
+        // With none right the upper end is z^2 / (n + z^2).
+        close(wilson(0, 10), (0.0, 0.2775));
+        close(wilson(10, 10), (0.7225, 1.0));
+        assert_eq!(wilson(0, 0), (0.0, 1.0));
+    }
+
+    #[test]
+    fn the_held_out_headlines_are_new_and_marked_as_unreviewed() {
+        let (tuning, held_out) = (labelled(TUNING), labelled(HELD_OUT));
+        assert!(held_out.len() >= 100);
+        for case in &held_out {
+            assert_eq!(case.len(), 6, "{case:?}");
+            assert!(["good", "bad", "unclear", "none"].contains(&case[0]));
+            assert_eq!(case[5], "agent-made, unreviewed");
+            assert!(
+                tuning
+                    .iter()
+                    .all(|old| old[3] != case[3] && old[1] != case[1])
+            );
+        }
+    }
+
+    /// Counts how often the model gets labelled made-up headlines right:
+    /// `cargo test --release live_sentiment -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the local model"]
+    fn live_sentiment() {
+        crate::api::mlx::ensure_llm_ready(|_| {}).unwrap();
+        let (right, all, opposite) = score_headlines("Tuning set", &labelled(TUNING), true);
+        assert!(right * 10 >= all * 8 && opposite <= 3);
+    }
+
+    /// The score on headlines the prompts were not tuned on, one at a time so
+    /// that a dashboard sharing the server hardly notices:
+    /// `cargo test live_held_out -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the local model"]
+    fn live_held_out() {
+        crate::api::mlx::ensure_llm_ready(|_| {}).unwrap();
+        score_headlines(
+            "Held-out set, labels unreviewed",
+            &labelled(HELD_OUT),
+            false,
+        );
+    }
+
+    /// How many were right, of how many, and how many the wrong way round.
+    fn score_headlines(name: &str, cases: &[Vec<&str>], show_misses: bool) -> (usize, usize, u32) {
+        // Only the held-out run hides its misses, and it can wait.
+        let (judges, purpose) = if show_misses {
+            (PARALLEL_JUDGES, Purpose::User)
+        } else {
+            (1, Purpose::Background)
+        };
+        let answers = run_parallel(judges, cases.len(), |index| {
+            let case = &cases[index];
+            let story = story("COMPANY", case[3], case[4], 1);
+            let prompt = screen_prompt(case[1], Some(case[2]), &story);
+            let answer =
+                complete_in_form(purpose, &prompt, SCREEN_MAX_TOKENS, SCREEN_GRAMMAR).unwrap();
+            let (score, story) =
+                parse_judgement(&answer, &story, &subject(case[1], Some(case[2]))).unwrap();
+            (
+                if score < MIN_SCORE {
+                    Impact::Unrated
+                } else {
+                    story.impact
+                },
+                answer,
+            )
+        });
+        let (mut right, mut opposite) = (0, 0);
+        for (case, (impact, answer)) in cases.iter().zip(&answers) {
+            let wanted = match case[0] {
+                "good" => Impact::Up,
+                "bad" => Impact::Down,
+                "unclear" => Impact::Mixed,
+                _ => Impact::Unrated,
+            };
+            if *impact == wanted {
+                right += 1;
+                continue;
+            }
+            opposite += u32::from(matches!(
+                (wanted, impact),
+                (Impact::Up, Impact::Down) | (Impact::Down, Impact::Up)
+            ));
+            if !show_misses {
+                continue;
+            }
+            let answer = answer.replace('\n', " / ");
+            println!(
+                "{} not {impact:?}: {} {}\n    {answer}",
+                case[0], case[1], case[3]
+            );
+        }
+        println!(
+            "{name}: {right} of {} right (95% interval {:.0}% to {:.0}%), {opposite} the wrong \
+             way round",
+            cases.len(),
+            wilson(right, cases.len()).0 * 100.0,
+            wilson(right, cases.len()).1 * 100.0,
+        );
+        (right, cases.len(), opposite)
+    }
+
     /// Prints what Market Movers shows for a stock:
     /// `cargo test live_movers -- --ignored --nocapture`.
     #[test]
@@ -1238,7 +1495,7 @@ mod tests {
         stories.extend(fetch_topic_stories().unwrap());
         let candidates = select_candidates(&ticker, None, stories, Utc::now().timestamp());
         println!("== {ticker}: {} judged", candidates.len());
-        for story in screen(&ticker, None, &candidates, |_| {}).unwrap() {
+        for story in screen(Purpose::User, &ticker, None, &candidates, |_| {}).unwrap() {
             println!(
                 "{:?} [{}] {} ({})\n     {}",
                 story.impact, story.topic, story.headline, story.source, story.reason

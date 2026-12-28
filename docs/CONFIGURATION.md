@@ -15,7 +15,8 @@ the [README](../README.md).
 | `ROMINALS_FMP_API_KEY` (or `FMP_API_KEY`) | Optional [Financial Modeling Prep](https://financialmodelingprep.com) key, for [rates, sectors and price targets](#outlook-and-macro-data) and [analyst ratings](#analyst-ratings) |
 | `ROMINALS_NINJAS_API_KEY` | Optional [API Ninjas](https://api-ninjas.com) key, for the Radar tab and [four panels per stock](#api-ninjas-data) |
 | `ROMINALS_GOOGLE_NEWS` | `off` turns off the Google News searches behind Market Movers |
-| `ROMINALS_COMP_TICKER` | Optional comparison ticker for extra context |
+| `ROMINALS_THEME` | Colours: `dark` (default), `colour-blind` (blue and orange), `light` or `none`. `NO_COLOR` also gives `none`. `THEME` in the `Ctrl+P` line switches while running |
+| `ROMINALS_COMP_TICKER` | Optional ticker whose 3-month change the AI summary compares each stock with |
 | `ROMINALS_LLM_BACKEND` | `ollama`, `mlx`, `llamacpp` or `openai` (see [AI backends](#ai-backends)) |
 | `ROMINALS_LLM_MODEL` | Model name. Defaults: `qwen2.5:3b` (Ollama), `mlx-community/Qwen3.5-4B-MLX-4bit` (MLX) |
 | `ROMINALS_LLM_BASE_URL` | Server URL. Defaults: `OLLAMA_HOST` or `http://127.0.0.1:11434` (Ollama), `http://127.0.0.1:8712` (MLX), `http://127.0.0.1:8080` (llamacpp), `http://127.0.0.1:1234` (openai) |
@@ -29,8 +30,6 @@ the [README](../README.md).
 | `ROMINALS_LLM_TEMPERATURE` | Default `0.2` |
 | `ROMINALS_LLM_ENABLE_THINKING` | Let the model reason before answering, default `false` |
 | `ROMINALS_MLX_PYTHON_BIN`, `ROMINALS_MLX_SERVER_PORT` | MLX backend: Python to use, and server port (default `8712`) |
-| `ROMINALS_LINK_CONTEXT_ENABLED` | Read linked pages for extra context, default `true` |
-| `ROMINALS_LINK_CONTEXT_MAX_URLS`, `ROMINALS_LINK_CONTEXT_MAX_CHARS_PER_URL`, `ROMINALS_LINK_CONTEXT_MAX_TOTAL_CHARS`, `ROMINALS_LINK_CONTEXT_MAX_FETCH_BYTES` | Limits on that reading, defaults `2`, `700`, `1400` and `90000` |
 
 The older `ROMINALS_MLX_*` names still work. `ROMINALS_MLX_MODEL` applies only
 to the MLX backend, because other backends can't load MLX-format models.
@@ -94,6 +93,8 @@ news without sending anything:
 `cargo test --release live_scores -- --ignored --nocapture`.
 
 - Opinion, stock tips and price recaps are never sent, whatever they score.
+- Nor is a story whose reason names a company, place or number that the story
+  doesn't: a score that rests on something made up doesn't count.
 - A story that was already sent is skipped when another publisher runs it.
 - The first run records the existing stories without sending, so only news
   that arrives afterwards can alert. Handled story ids are kept in
@@ -119,7 +120,7 @@ news without sending anything:
 | `ROMINALS_ALERTS_INTERVAL_MINUTES` | Poll interval, default `5` |
 | `ROMINALS_ALERTS_MAX_AGE_HOURS` | Skip stories older than this, default `6` |
 | `ROMINALS_STATE_DIR` | Folder for `news.db`, `alerts-seen.json` and the logs |
-| `ROMINALS_ALERTS_DRY_RUN` | `1` to run OpenClaw with `--dry-run` (nothing is sent) |
+| `ROMINALS_ALERTS_DRY_RUN` | `1` to run OpenClaw with `--dry-run` (nothing is sent). A value that can't be read, such as `ture`, also holds messages back |
 
 Alerts need `ROMINALS_FINNHUB_API_KEY`, the OpenClaw gateway running with
 WhatsApp linked, and the linked account to be a member of the group.
@@ -157,7 +158,8 @@ dropped. The `alerts` command watches the same list.
 
 **The reason** comes from Finnhub, Google News and the saved feeds, from the
 last close up to now. The model scores each story by itself, and one is only
-used if it scores high and points the same way as the price. It is a likely
+used if it reports something new, scores high, points the same way as the price
+and gives a reason that is in the story. It is a likely
 reason, not a proven one. Without a good match it says so, and looks again
 every 10 minutes for two hours. The S&P 500 and Nasdaq are shown too, since
 they are often the reason.
@@ -240,9 +242,9 @@ Each ticker load also searches Google News (RSS) for the company and 30 topics,
 mostly on the AI trade: chips, spending, export curbs, optics, memory, servers,
 cloud, power, AI labs and more, plus the Fed, tariffs, oil, credit, earnings,
 deals, big tech, Washington, jobs, China and banks. Stories must come from a listed publisher in the last 48 hours; stock tips and repeats
-are dropped. The local model then scores each one, and the major ones appear
-in the Market Movers section one by one as they are judged. The strongest 12 lead
-the context for the AI summary.
+are dropped. The local model then [judges each one](#how-the-ai-is-kept-to-the-data),
+and the major ones appear in the Market Movers section one by one as they are
+judged. The strongest 12 go into the AI summary with their judgement.
 
 For SOXL, TQQQ, DRAM and CHPX the main holdings are searched too, and the model is
 told what the fund holds. In every topic, stories that name the stock on screen,
@@ -264,6 +266,50 @@ Google's `robots.txt` disallows automated access to this feed, and Google may
 block it. Searches when loading a ticker are cached for 15 minutes.
 Rominals works without them: set `ROMINALS_GOOGLE_NEWS=off` to turn them off.
 
+## How the AI is kept to the data
+
+The model is small and makes things up when it can, so code decides what it may
+say, and checks what it said.
+
+**Facts.** `facts.rs` turns everything loaded about a stock into about 45 short,
+numbered facts: price, chart, targets, ratings, valuation, growth, margins, debt,
+earnings, cash flow, insiders, short interest, Congress trades, holders, layoffs,
+filings, rates, prices, jobs, sectors and headlines. Each is marked good, bad or
+neutral by fixed rules, such as a price of 35 times earnings or more being bad.
+They are rules of thumb, not advice.
+
+**Answers.** The model may only pick from these facts, under fixed headings such
+as `WHAT'S GOOD` and `WHAT'S WRONG`, and has to cite the facts behind each point.
+`guard.rs` leaves out a point when
+
+- it cites no fact, or one it doesn't use;
+- it has a number that isn't in the facts it cites, or a name in none of them;
+- it puts a bad fact under `WHAT'S GOOD`, or the other way round.
+
+`LEFT OUT` counts those points. The words in brackets are the source of each
+point, and `NOT KNOWN` lists the data that could not be loaded.
+
+**Headlines.** The model fills in a form with fixed choices: whether it is an
+event, who acts, what it means for the stock, good, bad or unclear, and how big.
+An answer outside the form is not used. Code then makes the effect unclear when
+the reason has a name or number that isn't in the headline, when it is a guess
+("could", "potentially"), or when an attack, war or disaster is called good news.
+
+With llama.cpp the form is enforced while the model writes (a grammar). Other
+backends only get it in the prompt, so more of their points are left out.
+
+These checks can't tell whether a conclusion makes sense, only that it rests on
+the data. On 60 made-up headlines in `tests/fixtures/headlines.tsv` the 4B model
+gets 51 right and 1 the wrong way round. To try it, or to see all facts and
+answers for a stock:
+
+```
+cargo test --release live_sentiment -- --ignored --nocapture
+cargo test --release live_analysis -- --ignored --nocapture
+```
+
+`ROMINALS_TEST_TICKERS=AAPL,COIN` picks the stocks.
+
 ## Outlook and macro data
 
 Two panels are also given to the AI:
@@ -280,18 +326,31 @@ The AI Summary tab starts with where the price could be in 12 months. The AI
 gets the same numbers.
 
 - **ANALYSTS**: the average, lowest and highest price target from FMP. Its free
-  plan leaves out many stocks; those show only the ratings.
+  plan leaves out many stocks. Those use the newest target of each firm in the
+  [saved ratings](#analyst-ratings) of the last 90 days, marked `latest of 2
+  firms, 90 days`. That is a sample and not a consensus, so it isn't used for
+  AVERAGE and the AI may not count it for or against the stock.
 - **FUNDAMENTALS**: Rominals' own estimate. It is a formula, not a guess by the
   AI model. It starts from a usual year (+7%) and adds part of the growth in
   earnings and sales that analysts expect over the next four reports, and part
   of the way back to the stock's usual P/E and P/S of the last three years. The
-  range follows from how much the stock moved in the last year.
-- **AVERAGE**: halfway between the two, when there are both.
+  range is the estimate give or take 1.28 times the stock's volatility over the
+  last year. Around a plain 7% a year, a range that wide held 79% of the
+  12-month outcomes of 63 large US stocks since 2018, but only 49% of those that
+  started in the worst month. It was not measured around the estimate itself.
+  Companies that failed or were bought are missing from that check, and its
+  years overlap, so it covers only about eight separate years.
+  Without enough price history for a range there is no estimate.
+- **AVERAGE**: halfway between the two, when there are both and the first is a
+  consensus.
 
-Tested on about 50 large US stocks since 2018, the estimate was typically 15%
-off after a year; assuming no change at all was 17% off. The test used the
-growth that really followed, so with analysts' estimates it will do worse, and
-it left out companies that have since disappeared. Treat it as a rough guide.
+**Our own estimate is not validated.** An earlier version of this page said it
+was typically 15% off after a year, against 17% for assuming no change. That
+test does not count: the formula was fitted on 2010-2025 and tested on
+2018-2025, inside the same years; it was given the growth that really followed,
+which nobody knew at the time; and it left out companies that have since
+disappeared. Until it beats a plain 7% a year on data it has not seen, treat it
+as an illustration, not a prediction.
 Funds have no forecast.
 
 ### Analyst ratings
@@ -354,9 +413,10 @@ Limits of the free plan:
   panels say `API NINJAS`.
 - Its data may not be stored, so nothing is saved and a stock is asked for again
   each time it is opened. Only the number of calls is kept, in `news.db`.
-- It allows 3,000 calls a month and 100 an hour. Rominals stops at 95 in 24
-  hours; the status line shows how many are left. Opening a stock takes 5 and
-  the Radar 12, so that is about 16 stocks a day with one look at the Radar.
+- It allows 3,000 calls a month and 100 an hour. Rominals stops at 100 in
+  an hour. The month is only counted, from the 1st (UTC): the status line shows
+  how many are left, and past 3,000 API Ninjas refuses calls itself. Opening a
+  stock takes 5 and the Radar 12.
   The Radar loads when it is opened, and again after three hours on screen.
 - Congress trades appear 7 days after they were disclosed, and members have up
   to 45 days to disclose. The Senate isn't covered.
@@ -390,6 +450,16 @@ answers are shown instead.
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
 | `Ctrl+E` | Chart indicators: EMA 9 and 21, Bollinger Bands (20, 2), a Kalman line, or off. RSI (14) and MACD (12, 26, 9) are shown with all of them. The Kalman line is about as quick as EMA 9, but gives less weight to candles with long wicks. All are worked out from the candles on screen |
 | `Ctrl+N` | Open new Market Movers stories |
+| `Ctrl+P` | Find a command, a stock or both: `AAPL TA`. Also where trades and theses are written down |
+| `Space` after a ticker | The same, with the ticker filled in |
+| `?` | Every key, from the same table the program uses |
+| `=` | What each number on the tab is: how it is worked out, its source, its age and how far to trust it |
+| `<` / `>` | The stock before or after this one |
+| `Ctrl+O` | Open or close the Portfolio tab |
+| `Ctrl+K` | Open or close the Journal tab |
+| `Ctrl+X` | Open or close the Evidence tab |
+| `Ctrl+U` | Open or close the Valuation tab: what the price needs, three cases and what was assumed. Read from the SEC's `companyfacts`, kept a day in the state folder; US companies in the app's list only |
+| `Ctrl+F` | Open or close the Screener for the watchlist. `SCREEN RSI < 40 MONTH > 5` in the `Ctrl+P` line filters it, `SCREEN ALL` shows every stock |
 | `Ctrl+L` | Open or close the watchlist |
 | `+` | Add the typed ticker, or the stock on screen, to the watchlist |
 | `Delete` | Remove the selected stock, on the watchlist |
@@ -410,6 +480,23 @@ the live part takes a third of the chart and a `BIG MOVE` label appears. The
 price is checked every two seconds. Coloured dashed lines mark the previous
 close and the nearest levels from the technical analysis, if they are in view.
 
+### Portfolio and Journal
+
+Both are written in the `Ctrl+P` line and kept in `news.db` on this computer.
+Rominals can't place orders: it only records what you type.
+
+- `BUY 10 AAPL 190.50` or `SELL 5 RY.TO 151 FEE 9.99 2026-12-01`. The currency is
+  CAD for Canadian tickers and USD otherwise, unless one is given (`SHOP 100 CAD`).
+- `THESIS AAPL services keep growing | BY earnings 2027-01-28 | WRONG services under 5%`.
+  The `WRONG` part is required. `CLOSE AAPL what happened` ends it; it can't be edited.
+
+Cost is the average cost, fees included. Totals are in CAD and USD, with each
+trade at its own day's exchange rate. The time-weighted return ignores when money
+was added and is compared with SPY over the same days; the money-weighted return
+includes it. Neither includes dividends. A missing price leaves a total empty.
+If a price doesn't fit that day's prices on Yahoo, for example after a split, the
+tab says so.
+
 ### Technical analysis
 
 Loading a ticker also fills the Technical tab (`Ctrl+S`), for long trades held
@@ -424,9 +511,11 @@ data is stale or has impossible prices, it says so and shows nothing else.
   resistance above: a zone, the prior week's high or the 52-week high. Under
   2:1 reward to risk it is rejected. It ends when the stop or target is hit.
   The tab then reads `TECHNICAL (SETUP)`. `NONE` is the usual result.
-- **BIAS**: adds up the trend, swings, strength against SPY, MACD, RSI, volume
-  and nearby levels, with the three strongest reasons and the best argument
-  against it. `WRONG AT` is the price that proves it wrong.
+- **CHART**: `STRONG`, `MIXED` or `WEAK`. It adds up the trend, swings, strength
+  against SPY, MACD, volume and nearby levels, with the three strongest reasons
+  and the best argument against it. It describes the chart; it did not predict
+  the next 5 days (see [Evidence](#evidence)). `CHANGES AT` is the price at
+  which the description no longer holds.
 - **TREND**: `UP` when the close is above the 50-day average and that is above
   the 200-day; `DOWN` when both are the other way round.
 - **SUPPORT** and **RESISTANCE**: prices where at least two swing highs or lows
@@ -442,12 +531,28 @@ data is stale or has impossible prices, it says so and shows nothing else.
 On terminals at least 110 columns wide, a chart of the last 60 days shows up to
 six labelled levels.
 
-Replayed over about four years for 30 large US stocks and funds, the setup came
-up 174 times; most reclaims were rejected for too little reward. 49% made money,
-with an average gain of 0.29 times the risk (standard error 0.13), or 0.77% a
-trade against 0.45% for any five days. That is weak evidence: the trades
-overlap, costs are left out, and the stocks were picked today, knowing they did
-well. To repeat it: `cargo test --release setup_backtest -- --ignored --nocapture`.
+Replayed over 63 large US stocks from 2015 to 2026, bought at the next open and
+with 0.1% costs, the setup came up 958 times. 43% made money, and the average
+gain was 0.045 times the risk above random entries of the same shape (standard
+error 0.055): no edge. An earlier test on 30 stocks had found 0.29 times the
+risk; that did not repeat.
+
+### Evidence
+
+`Ctrl+X` lists every signal with its grade, how large its effect was, the error
+and the number of cases. The grade also stands beside the signal wherever it is
+shown.
+
+- `SUPPORTED`: at least 3 standard errors in the promised direction, in both
+  halves of the years and after costs. No signal has this grade.
+- `WEAK`: at least 2 standard errors; or, for the price range, right on average
+  but not in every year.
+- `NO EDGE`: the difference from any other day was too small to tell from luck.
+- `UNTESTED`: not measured. Signals on 2-minute candles are in this group.
+
+The stocks were picked in 2026 and all still trade, so failed companies are
+missing. To repeat it, save Yahoo's daily prices as `<TICKER>.json` in a folder:
+`EVAL_DATA=<folder> cargo test --release eval_ -- --ignored --nocapture`.
 
 ### TA verdict
 
@@ -470,17 +575,17 @@ candles, whatever range is on screen. The AI gets all but the last item too.
 |---|---|---|
 | `±1.8% usual` | Size of a usual move for the next day | GARCH(1,1) |
 | `CALM 92% sure` | Whether the stock is in its calm or its volatile regime | Two-state hidden Markov model |
-| `5D 181.00-205.50 9 in 10` | Where 9 of 10 simulated prices end, 5 trading days after the last close | Monte Carlo, 5,000 paths |
+| `5D 181.00-205.50 about 9 in 10` | Where 9 of 10 simulated prices end, 5 trading days after the last close | Monte Carlo, 5,000 paths |
 | `AFTER GOOD up 53% (any day 52%, no edge)` | How often the day after the current daily verdict closed higher | Bayes, starting from the rate for any day |
 
-They describe the size of moves, not their direction. Replayed over 250 days
-for 13 tickers, the 5-day range held 89% of the time, and no current verdict
-had a clear edge. News such as earnings can break any of them. To repeat it:
+They describe the size of moves, not their direction. Replayed over 63 stocks
+since 2015, the 5-day range held 89% of the time, but only about 85% in 2018,
+2020 and 2022. News such as earnings can break any of them. To repeat it:
 `cargo test --release quant_backtest -- --ignored --nocapture`.
 
 ### Entry setups
 
-A flashing `TA ENTRY SETUP` badge and one beep mean that MACD has just crossed
+A `TA ENTRY SETUP` note in the menu bar and one beep mean that MACD has just crossed
 above its signal line while EMA 9 is above EMA 21, the price is above EMA 9 and
 RSI is from 40 to 70. It uses finished 2-minute candles on the day chart (from
 about 70 minutes after the open) and daily candles on the year chart; the other

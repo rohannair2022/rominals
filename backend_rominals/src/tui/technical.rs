@@ -3,6 +3,7 @@
 
 use super::candles;
 use super::datasets::{prose_lines, wrap};
+use super::evidence_tab;
 use super::indicators::Curve;
 use super::state::App;
 use super::theme::{self, AMBER, CYAN, DIM, DOWN, MAGENTA, UP, VALUE, YELLOW};
@@ -11,6 +12,7 @@ use super::view::{
     value, verdict,
 };
 use crate::api::yahoo::CandleRange;
+use crate::evalstats::Signal;
 use crate::technical::{BENCHMARK, Direction, Facts, Relative, Zone};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -73,9 +75,10 @@ fn setup_lines(facts: &Facts, width: usize) -> Vec<Line<'static>> {
     };
     let mut lines = vec![Line::from(vec![
         name("SETUP"),
-        Span::styled(" LONG ", theme::block(UP)),
+        Span::styled("LONG", theme::bold(UP)),
+        evidence_tab::tag(Signal::WeekLow),
         value(format!(
-            " reclaimed {:.2} on {}",
+            "  reclaimed {:.2} on {}",
             setup.level,
             setup.date.format("%d %b")
         )),
@@ -132,6 +135,14 @@ fn zone_lines(title: &str, zones: &[Zone]) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// A mixed chart is the lack of both signals, and was no better than either.
+fn bias_signal(bias: Direction) -> Signal {
+    match bias {
+        Direction::Down => Signal::BiasWeak,
+        _ => Signal::BiasStrong,
+    }
+}
+
 fn fact_lines(facts: &Facts, width: usize) -> Vec<Line<'static>> {
     let price =
         |price: Option<f64>| price.map_or_else(|| dim("n/a"), |price| value(format!("{price:.2}")));
@@ -139,17 +150,18 @@ fn fact_lines(facts: &Facts, width: usize) -> Vec<Line<'static>> {
     lines.push(Line::default());
 
     lines.push(Line::from(vec![
-        name("BIAS"),
+        name("CHART"),
         Span::styled(
-            format!(" {} ", facts.bias.bias()),
-            theme::block(color(facts.bias)),
+            facts.bias.bias().trim_start_matches("CHART "),
+            theme::bold(color(facts.bias)),
         ),
+        evidence_tab::tag(bias_signal(facts.bias)),
     ]));
     for reason in &facts.reasons {
         lines.extend(entry("", &format!("- {reason}"), VALUE, width));
     }
     lines.extend(entry("AGAINST IT", &facts.counter, YELLOW, width));
-    lines.push(Line::from(vec![name("WRONG AT"), price(facts.wrong)]));
+    lines.push(Line::from(vec![name("CHANGES AT"), price(facts.wrong)]));
     lines.push(Line::default());
 
     let structure = match facts.structure() {
@@ -378,11 +390,10 @@ fn side_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     }
     match verdict(app) {
         Some((verdict, reasons, size)) => {
-            lines.push(Line::from(vec![
-                name("RIGHT NOW"),
-                verdict,
-                dim(format!(" {size}")),
-            ]));
+            let mut spans = vec![name("RIGHT NOW")];
+            spans.extend(verdict);
+            spans.push(dim(format!("  {size}")));
+            lines.push(Line::from(spans));
             lines.extend(entry("", &reasons, VALUE, width));
         }
         None => lines.push(Line::from(vec![
@@ -407,18 +418,21 @@ fn side_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     };
     let trend = facts.trend;
     lines.push(Line::from(vec![
-        name("DAILY BIAS"),
+        name("DAILY CHART"),
         Span::styled(
-            format!(" {} ", facts.bias.bias()),
-            theme::block(color(facts.bias)),
+            facts.bias.bias().trim_start_matches("CHART "),
+            theme::bold(color(facts.bias)),
         ),
-        dim("  trend "),
-        Span::styled(trend.trend(), theme::bold(color(trend))),
+        evidence_tab::tag(bias_signal(facts.bias)),
     ]));
     for reason in &facts.reasons {
         lines.extend(entry("", &format!("- {reason}"), VALUE, width));
     }
     lines.extend(entry("AGAINST IT", &facts.counter, YELLOW, width));
+    lines.push(Line::from(vec![
+        name("TREND"),
+        Span::styled(trend.trend(), theme::bold(color(trend))),
+    ]));
     lines.push(Line::default());
     lines.extend(setup_lines(facts, width));
     lines.push(Line::default());

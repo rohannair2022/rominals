@@ -73,6 +73,12 @@ fn hide_window(command: &mut Command) {
     let _ = command;
 }
 
+/// Whoever sets it wants no messages, so a value that can't be read, such as
+/// `ture`, holds them back too.
+fn means_dry_run(raw: &str) -> bool {
+    crate::env::parse_env_bool(raw).unwrap_or(true)
+}
+
 impl OpenClawSender {
     pub fn from_env() -> Result<Self, Box<dyn Error>> {
         let target = env_value("ROMINALS_WHATSAPP_GROUP_JID").ok_or_else(|| {
@@ -96,14 +102,7 @@ impl OpenClawSender {
                 "openclaw".to_string()
             }
         });
-        let dry_run = env_value("ROMINALS_ALERTS_DRY_RUN")
-            .map(|raw| {
-                matches!(
-                    raw.to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-            .unwrap_or(false);
+        let dry_run = env_value("ROMINALS_ALERTS_DRY_RUN").is_some_and(|raw| means_dry_run(&raw));
         Ok(Self {
             bin,
             container,
@@ -278,6 +277,16 @@ mod tests {
             container: container.map(str::to_string),
             target: "120363000000000000@g.us".to_string(),
             dry_run,
+        }
+    }
+
+    #[test]
+    fn a_dry_run_that_is_misspelled_still_sends_nothing() {
+        for raw in ["1", "true", "YES", "on", "ture", "enabled"] {
+            assert!(means_dry_run(raw), "{raw}");
+        }
+        for raw in ["0", "false", "No", "off"] {
+            assert!(!means_dry_run(raw), "{raw}");
         }
     }
 

@@ -1,13 +1,17 @@
-//! Statistics on a stock's daily prices: how big a normal move is (GARCH),
-//! whether the market in it is calm or volatile (hidden Markov model), where
-//! the price could be in a week (Monte Carlo) and how often a chart verdict
-//! was followed by a rise (Bayes). The fifth one, the Kalman line, is drawn on
-//! the chart and lives in `tui::indicators`.
+//! Statistics on a stock's daily prices: how big a normal move is (GARCH and
+//! daily ranges), whether the market in it is calm or volatile (hidden Markov
+//! model), where the price could be in a week (Monte Carlo) and how often a
+//! chart verdict was followed by a rise (Bayes). The fifth one, the Kalman
+//! line, is drawn on the chart and lives in `tui::indicators`.
 //!
 //! None of these say which way the price will go. No network and no clock here.
 
 use crate::api::yahoo::Candle;
+use crate::risk::garman_klass;
 use crate::tui::indicators::{Verdict, verdict};
+
+#[cfg(test)]
+mod compare;
 
 /// Fewer daily changes than this are too few to fit anything to.
 const MIN_RETURNS: usize = 120;
@@ -35,42 +39,113 @@ impl Outlook {
         let returns = returns(candles);
         let garch = Garch::fit(&returns)?;
         Some(Self {
-            usual_move: garch.next_move(),
+            usual_move: next_move(&garch, candles),
             regime: Regime::detect(&returns),
             range: garch.range(candles.last()?.close),
             odds: Odds::after_latest(candles),
         })
     }
+}
 
-    /// For the model, in words: it misreads bare numbers.
-    pub(crate) fn context(&self) -> String {
-        let mut lines = vec![
-            "Statistics from daily prices (sizes of moves, not their direction):".to_string(),
-            format!(
-                "- Usual daily move now: about {:.1}% up or down",
-                self.usual_move
-            ),
-        ];
-        if let Some(regime) = self.regime {
-            lines.push(format!(
-                "- Volatility regime: {} ({:.0}% sure), {:.0}% chance of switching on a given day",
-                regime.name().to_lowercase(),
-                regime.sure() * 100.0,
-                regime.switch * 100.0
-            ));
-        }
-        lines.push(format!(
-            "- Simulated range {RANGE_DAYS} trading days after the last close: \
-{:.2} to {:.2} in 9 of 10 cases",
-            self.range.0, self.range.1
-        ));
-        lines.join("\n")
-    }
+/// Only the price range of `Outlook`, for measuring how often it holds.
+#[cfg(test)]
+pub(crate) fn price_range(candles: &[Candle]) -> Option<(f64, f64)> {
+    Some(Garch::fit(&returns(candles))?.range(candles.last()?.close))
 }
 
 /// The usual size of a day's change in percent, from finished daily candles.
 pub(crate) fn usual_move(candles: &[Candle]) -> Option<f64> {
-    Garch::fit(&returns(candles)).map(|garch| garch.next_move())
+    Garch::fit(&returns(candles)).map(|garch| next_move(&garch, candles))
+}
+
+/// Days of prices `from_ranges` needs: two years. It was measured on five.
+const RANGE_HISTORY: usize = 504;
+
+/// The average of GARCH's variance and the one from daily ranges, as a move.
+/// Together they were closer than either alone on 63 stocks over ten years
+/// (`eval_volatility`). Just GARCH for a short history.
+fn next_move(garch: &Garch, candles: &[Candle]) -> f64 {
+    let shown = garch.next_variance;
+    match from_ranges(candles, 1) {
+        Some(ranges) if candles.len() >= RANGE_HISTORY => ((shown + ranges) / 2.0).sqrt(),
+        _ => shown.sqrt(),
+    }
+}
+
+/// Changes less their mean, and their variance.
+fn centred(returns: &[f64]) -> (Vec<f64>, f64) {
+    let average = mean(returns);
+    let changes: Vec<f64> = returns.iter().map(|r| r - average).collect();
+    let squares: Vec<f64> = changes.iter().map(|c| c * c).collect();
+    let long_run = mean(&squares);
+    (changes, long_run)
+}
+
+/// Corsi's HAR: the variance of the next `ahead` days together, from the last
+/// day's, week's and month's. A day's variance is its high-low range (Garman
+/// and Klass) and its overnight move, which say more than its close alone.
+fn from_ranges(candles: &[Candle], ahead: usize) -> Option<f64> {
+    if candles.len() < MIN_RETURNS || candles.iter().any(|c| c.close <= 0.0 || c.open <= 0.0) {
+        return None;
+    }
+    let days: Vec<f64> = candles
+        .windows(2)
+        .map(|pair| {
+            let night = (pair[1].open / pair[0].close).ln();
+            // A high under the close can't be used, but the close can.
+            let session = garman_klass(&pair[1..])
+                .unwrap_or_else(|| (pair[1].close / pair[1].open).ln().powi(2));
+            (session + night * night) * 1e4
+        })
+        .collect();
+    let mut sums = vec![0.0];
+    for day in &days {
+        sums.push(sums[sums.len() - 1] + day);
+    }
+    let average = |end: usize, count: usize| (sums[end] - sums[end - count]) / count as f64;
+    let look = |end: usize| [1.0, average(end, 1), average(end, 5), average(end, 22)];
+    let rows: Vec<_> = (22..=days.len() - ahead)
+        .map(|end| (look(end), sums[end + ahead] - sums[end]))
+        .collect();
+    let line = least_squares(&rows)?;
+    let guess: f64 = line.iter().zip(look(days.len())).map(|(a, b)| a * b).sum();
+    // Ranges come out smaller than changes from close to close.
+    let (_, long_run) = centred(&returns(candles));
+    let scaled = guess * long_run / mean(&days);
+    scaled
+        .is_finite()
+        .then(|| scaled.max(0.1 * long_run * ahead as f64))
+}
+
+/// Least squares with a constant, by elimination. `None` when it can't tell.
+fn least_squares(rows: &[([f64; 4], f64)]) -> Option<[f64; 4]> {
+    let mut table = [[0.0; 5]; 4];
+    for (x, y) in rows {
+        for (a, line) in table.iter_mut().enumerate() {
+            for (cell, b) in line.iter_mut().zip(x) {
+                *cell += x[a] * b;
+            }
+            line[4] += x[a] * y;
+        }
+    }
+    for column in 0..4 {
+        let pivot = (column..4)
+            .max_by(|a, b| table[*a][column].abs().total_cmp(&table[*b][column].abs()))?;
+        table.swap(column, pivot);
+        let top = table[column];
+        if top[column].abs() < 1e-12 {
+            return None;
+        }
+        for (row, line) in table.iter_mut().enumerate() {
+            if row != column {
+                let times = line[column] / top[column];
+                for (cell, above) in line.iter_mut().zip(top) {
+                    *cell -= times * above;
+                }
+            }
+        }
+    }
+    Some([0, 1, 2, 3].map(|i| table[i][4] / table[i][i]))
 }
 
 /// One standard deviation of a year's change in percent, from the last year.
@@ -116,14 +191,7 @@ impl Garch {
         if returns.len() < MIN_RETURNS {
             return None;
         }
-        let average = mean(returns);
-        let changes: Vec<f64> = returns.iter().map(|value| value - average).collect();
-        let long_run = mean(
-            &changes
-                .iter()
-                .map(|change| change * change)
-                .collect::<Vec<_>>(),
-        );
+        let (changes, long_run) = centred(returns);
         if !long_run.is_finite() || long_run <= 1e-8 {
             return None;
         }
@@ -134,19 +202,29 @@ impl Garch {
             for step in 0..=15 {
                 let alpha = f64::from(step) * 0.02;
                 let beta = persistence - alpha;
-                let omega = long_run * (1.0 - persistence);
-                let mut variance = long_run;
-                let mut cost = 0.0;
-                for change in &changes {
-                    cost += variance.ln() + change * change / variance;
-                    variance = omega + alpha * change * change + beta * variance;
-                }
+                let cost = Self::cost(&changes, long_run, alpha, beta);
                 if cost < best.0 {
                     best = (cost, alpha, beta);
                 }
             }
         }
-        let (_, alpha, beta) = best;
+        Some(Self::with(&changes, long_run, best.1, best.2))
+    }
+
+    /// How badly the parameters explain the changes: minus twice the
+    /// likelihood, less a constant.
+    fn cost(changes: &[f64], long_run: f64, alpha: f64, beta: f64) -> f64 {
+        let omega = long_run * (1.0 - alpha - beta);
+        let mut variance = long_run;
+        let mut cost = 0.0;
+        for change in changes {
+            cost += variance.ln() + change * change / variance;
+            variance = omega + alpha * change * change + beta * variance;
+        }
+        cost
+    }
+
+    fn with(changes: &[f64], long_run: f64, alpha: f64, beta: f64) -> Self {
         let omega = long_run * (1.0 - alpha - beta);
         let mut next_variance = long_run;
         let surprises = changes
@@ -157,17 +235,24 @@ impl Garch {
                 surprise
             })
             .collect();
-        Some(Self {
+        Self {
             omega,
             alpha,
             beta,
             next_variance,
             surprises,
-        })
+        }
     }
 
-    fn next_move(&self) -> f64 {
-        self.next_variance.sqrt()
+    /// Variance of the next `ahead` days together.
+    #[cfg(test)]
+    fn total(&self, ahead: usize) -> f64 {
+        let (mut variance, mut total) = (self.next_variance, 0.0);
+        for _ in 0..ahead {
+            total += variance;
+            variance = self.omega + (self.alpha + self.beta) * variance;
+        }
+        total
     }
 
     /// Monte Carlo: plays the next days many times, each day with a surprise
@@ -220,6 +305,9 @@ pub(crate) struct Regime {
 
 impl Regime {
     const ROUNDS: usize = 60;
+    /// First guess: the two variances against the overall one, and the chance
+    /// of staying.
+    const START: (f64, f64, f64) = (0.4, 2.5, 0.95);
     /// The volatile regime's moves must be this many times the calm one's.
     const MIN_RATIO: f64 = 1.3;
 
@@ -235,13 +323,25 @@ impl Regime {
         if !overall.is_finite() || overall <= 1e-8 {
             return None;
         }
+        Self::fit(&squares, overall, Self::START, Self::ROUNDS).0
+    }
+
+    /// The regime reached from one starting point, and the logarithm of its
+    /// likelihood. The state is read from the days up to the last one only.
+    fn fit(
+        squares: &[f64],
+        overall: f64,
+        (calm, wild, staying): (f64, f64, f64),
+        rounds: usize,
+    ) -> (Option<Self>, f64) {
         let days = squares.len();
-        let mut variance = [overall * 0.4, overall * 2.5];
+        let mut variance = [overall * calm, overall * wild];
         // Chance of staying in each state.
-        let mut stay = [0.95, 0.95];
+        let mut stay = [staying; 2];
+        let mut likelihood = 0.0;
         let mut start = [0.5, 0.5];
         let mut forward = vec![[0.0; 2]; days];
-        for round in 0..=Self::ROUNDS {
+        for round in 0..=rounds {
             let step = |from: usize, to: usize| {
                 if from == to {
                     stay[from]
@@ -255,10 +355,11 @@ impl Regime {
                     -0.5 * (variance[state].ln() + squares[day] / variance[state])
                 });
                 let top = logs[0].max(logs[1]);
-                logs.map(|log| (log - top).exp())
+                (logs.map(|log| (log - top).exp()), top)
             };
+            likelihood = 0.0;
             for day in 0..days {
-                let likely = fit(day);
+                let (likely, top) = fit(day);
                 let before = match day {
                     0 => start,
                     _ => {
@@ -266,9 +367,11 @@ impl Regime {
                         [0, 1].map(|to| last[0] * step(0, to) + last[1] * step(1, to))
                     }
                 };
-                forward[day] = normal([before[0] * likely[0], before[1] * likely[1]]);
+                let joint = [before[0] * likely[0], before[1] * likely[1]];
+                likelihood += top + (joint[0] + joint[1]).ln();
+                forward[day] = normal(joint);
             }
-            if round == Self::ROUNDS {
+            if round == rounds {
                 break;
             }
 
@@ -287,7 +390,7 @@ impl Regime {
                     start = now;
                     break;
                 }
-                let likely = fit(day);
+                let (likely, _) = fit(day);
                 let ahead = [likely[0] * backward[0], likely[1] * backward[1]];
                 let last = forward[day - 1];
                 let pair = |from: usize, to: usize| last[from] * step(from, to) * ahead[to];
@@ -308,14 +411,15 @@ impl Regime {
 
         let high = usize::from(variance[1] > variance[0]);
         if (variance[high] / variance[1 - high]).sqrt() < Self::MIN_RATIO {
-            return None;
+            return (None, likelihood);
         }
         let volatile = forward[days - 1][high];
         let current = if volatile >= 0.5 { high } else { 1 - high };
-        Some(Self {
+        let found = Self {
             volatile,
             switch: 1.0 - stay[current],
-        })
+        };
+        (Some(found), likelihood)
     }
 
     pub(crate) fn name(self) -> &'static str {
@@ -448,6 +552,55 @@ pub(crate) mod tests {
         assert!(woken > 2.0, "{woken}");
     }
 
+    /// Days that open where the last one closed, with a range around them.
+    fn with_ranges(sizes: &[f64], width: f64) -> Vec<Candle> {
+        let mut candles = walk(sizes);
+        for index in 1..candles.len() {
+            let open = candles[index - 1].close;
+            let candle = &mut candles[index];
+            let reach = 1.0 + width * sizes[index - 1] / 100.0;
+            candle.open = open;
+            candle.high = open.max(candle.close) * reach;
+            candle.low = open.min(candle.close) / reach;
+        }
+        candles
+    }
+
+    #[test]
+    fn ranges_help_to_tell_the_usual_move() {
+        let quiet = with_ranges(&[1.0; 800], 0.3);
+        let one = from_ranges(&quiet, 1).unwrap().sqrt();
+        assert!((0.85..1.15).contains(&one), "{one}");
+        // Five days have five times the variance, and doubling every move and
+        // range doubles the answer.
+        let five = from_ranges(&quiet, 5).unwrap().sqrt();
+        assert!((five / one / 5.0_f64.sqrt() - 1.0).abs() < 0.1, "{five}");
+        let mut sizes = vec![1.0; 700];
+        for _ in 0..4 {
+            sizes.extend([3.0; 40]);
+            sizes.extend([1.0; 60]);
+        }
+        let calm = with_ranges(&sizes, 0.3);
+        let wild = with_ranges(&sizes[..1040], 0.3);
+        let last = |candles: &[Candle]| from_ranges(candles, 1).unwrap().sqrt();
+        assert!(last(&wild) > 1.8 * last(&calm));
+
+        // The screen shows the average of the two variances.
+        let garch = Garch::fit(&returns(&wild)).unwrap();
+        let both = (garch.next_variance + last(&wild).powi(2)) / 2.0;
+        assert!((usual_move(&wild).unwrap() - both.sqrt()).abs() < 1e-12);
+        // A short history has GARCH alone, and an impossible high is survived.
+        let short = &quiet[..300];
+        let alone = Garch::fit(&returns(short)).unwrap().next_variance.sqrt();
+        assert_eq!(usual_move(short), Some(alone));
+        let mut broken = quiet.clone();
+        broken[400].high = broken[400].low * 0.9;
+        let broken = from_ranges(&broken, 1).unwrap().sqrt();
+        assert!((broken / one - 1.0).abs() < 0.05);
+        assert_eq!(from_ranges(&quiet[..50], 1), None);
+        assert_eq!(from_ranges(&daily(&[100.0; 400]), 1), None);
+    }
+
     #[test]
     fn too_little_or_flat_history_gives_nothing() {
         assert!(Outlook::new(&walk(&[1.0; 50])).is_none());
@@ -527,7 +680,7 @@ pub(crate) mod tests {
                 let reach = [candles[day].high, candles[day].low]
                     .map(|price| (price / before - 1.0).abs() * 100.0);
                 let reach = reach[0].max(reach[1]);
-                let usual = garch.next_move();
+                let usual = next_move(&garch, &candles[..day]);
                 fixed += usize::from(reach >= 5.0 * leverage);
                 scaled += usize::from(reach >= (3.0 * usual).clamp(2.0, 20.0));
 

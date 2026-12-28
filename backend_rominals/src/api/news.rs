@@ -166,7 +166,7 @@ pub fn parse_news(value: &Value) -> Vec<NewsItem> {
 }
 
 pub fn fetch_market_news(client: &FinnhubClient) -> Result<Vec<NewsItem>, Box<dyn Error>> {
-    Ok(parse_news(&client.news("general")?))
+    Ok(parse_news(&client.general_news()?))
 }
 
 pub fn fetch_company_news(
@@ -192,7 +192,7 @@ pub fn fetch_latest_rows(
         _ => None,
     };
     [
-        (MARKET_NEWS_TITLE, rows(client.news("general"))),
+        (MARKET_NEWS_TITLE, rows(client.general_news())),
         (
             COMPANY_NEWS_TITLE,
             rows(recent_company_news(client, symbol, 2)),

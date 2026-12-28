@@ -2,36 +2,59 @@ mod analysts_tab;
 pub(crate) mod candles;
 pub(crate) mod controls;
 mod datasets;
+mod evidence_tab;
+mod explain;
+mod health;
 pub(crate) mod indicators;
+mod journal_tab;
+mod keymap;
+mod palette;
+mod portfolio_tab;
+#[cfg(test)]
+mod preview;
 mod radar;
+#[cfg(test)]
+mod regression;
+mod risk_view;
+mod screener_tab;
 mod state;
 mod technical;
 mod theme;
+mod valuation_tab;
 mod view;
 mod watchlist;
 
 use crate::alerts;
 use crate::analysts;
 use crate::api::feeds::{self, FeedConfig};
-use crate::api::finnhub::{FinnhubClient, FinnhubSnapshot, fetch_finnhub_snapshot};
+use crate::api::finnhub::{
+    FinnhubClient, FinnhubDatasetSnapshot, FinnhubSnapshot, FinnhubUpdate, fetch_finnhub_snapshot,
+};
 use crate::api::fmp;
 use crate::api::google_news;
 use crate::api::mlx::{
     AnalysisUpdate, SummaryUpdate, analyze_company_workers, llm_backend_label,
     preload_worker_models, shutdown_mlx_server,
 };
+use crate::api::net::{Load, Purpose};
 use crate::api::news;
 use crate::api::news_store::NewsStore;
 use crate::api::ninjas;
 use crate::api::yahoo::{
-    CandleRange, QuoteSnapshot, build_analysis_context, fetch_daily_history, fetch_quote_snapshot,
+    CandleRange, DailyHistory, Meta, QuoteSnapshot, fetch_daily_history, fetch_quote_or_last,
+    stale_history,
 };
-use crate::forecast::Forecast;
+use crate::env::env_value;
+use crate::facts::{self, Found};
+use crate::forecast::{Forecast, Prospects};
+use crate::guard::Sheet;
+use crate::holdings::{self, Change, Report};
 use crate::quant::{self, Outlook};
+use crate::screener::{self, Screen};
 use crate::technical::{BENCHMARK, Earnings, Facts, Summary, analyze, summarize};
 use crate::watch::notes::{self, ChartNote, NotesRequest};
 use crate::watch::{self, WatchEvent};
-use chrono::{Local, Utc};
+use chrono::{Local, NaiveDate, Utc};
 use crossterm::cursor;
 use crossterm::event::{self};
 use crossterm::execute;
@@ -42,18 +65,18 @@ use state::{App, MAX_NEWS_ROWS, MainTab, SummaryStatus};
 use std::error::Error;
 use std::io;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
+use theme::Theme;
+use valuation_tab::Valued;
 use view::draw_ui;
 
 const YAHOO_STREAM_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// How often the chart on screen is searched for new moves.
+/// How often the positions are priced while they are on screen.
+const PORTFOLIO_INTERVAL: Duration = Duration::from_secs(60);
 const NOTES_INTERVAL: Duration = Duration::from_secs(2 * 60);
-
-/// The newest ticker load; news watchers for older ones stop.
-static LATEST_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 struct MlxShutdownGuard;
 
@@ -67,11 +90,12 @@ enum AnalysisEvent {
     PreloadComplete {
         result: Result<(), String>,
     },
-    FinnhubStatus {
+    /// One of the data panels. They come in any order.
+    DatasetReady {
         request_id: u64,
-        ticker: String,
-        text: String,
+        dataset: FinnhubDatasetSnapshot,
     },
+    /// Every data panel has been sent.
     FinnhubComplete {
         request_id: u64,
         ticker: String,
@@ -109,6 +133,12 @@ enum AnalysisEvent {
     Watch(WatchEvent),
     Analysts(analysts::Update),
     Radar(Box<ninjas::Panels>),
+    Portfolio(Box<Result<Report, String>>),
+    Screen(Box<Screen>),
+    Valuation {
+        ticker: String,
+        result: Box<Result<Valued, String>>,
+    },
     /// News behind the moves on a chart.
     ChartNotes {
         ticker: String,
@@ -178,10 +208,25 @@ fn queue_model_preload(analysis_tx: &Sender<AnalysisEvent>) {
     });
 }
 
+/// Fetches what every ticker needs before the first one is loaded. Each answer
+/// is kept where it is asked for, so a load that comes sooner waits for the
+/// call already under way.
+fn prefetch_shared_data() {
+    thread::spawn(|| fetch_daily_history(BENCHMARK).is_ok());
+    thread::spawn(|| FinnhubClient::from_env().is_ok_and(|client| client.general_news().is_ok()));
+    if fmp::enabled() {
+        thread::spawn(fmp::market_backdrop);
+    }
+    if google_news::enabled() {
+        thread::spawn(google_news::fetch_topic_stories);
+    }
+}
+
 /// Collects Google News stories and has the model pick the ones that matter,
 /// passing each on as it is picked. Returns the strongest, or the unjudged
 /// ones if the model fails, and a watch for stories that come out later.
 fn gather_market_movers(
+    purpose: Purpose,
     ticker: &str,
     company: Option<&str>,
     topic_stories: Result<Vec<google_news::Story>, String>,
@@ -210,7 +255,7 @@ fn gather_market_movers(
     let watch = google_news::Watch::new(ticker, company, &stories);
     let candidates = google_news::select_candidates(ticker, company, stories, now);
     let shown = Mutex::new(Vec::new());
-    let result = google_news::screen(ticker, company, &candidates, |story| {
+    let result = google_news::screen(purpose, ticker, company, &candidates, |story| {
         on_pick(story);
         shown
             .lock()
@@ -235,6 +280,7 @@ fn gather_market_movers(
 /// Checks for new stories until another ticker is loaded or the app closes.
 fn watch_market_movers(
     mut watch: google_news::Watch,
+    load: Load,
     request_id: u64,
     ticker: &str,
     tx: &Sender<AnalysisEvent>,
@@ -244,11 +290,11 @@ fn watch_market_movers(
     loop {
         // Counted from the start of the last check, so slow ones don't add up.
         thread::sleep(wait.saturating_sub(last_check.elapsed()));
-        if LATEST_REQUEST.load(Ordering::Relaxed) != request_id {
+        if !load.is_newest() {
             return;
         }
         last_check = Instant::now();
-        let result = watch.check(|story| {
+        let result = watch.check(Purpose::Load(load), |story| {
             let _ = tx.send(AnalysisEvent::MoverFound {
                 request_id,
                 ticker: ticker.to_string(),
@@ -270,14 +316,15 @@ fn watch_market_movers(
 
 /// Refreshes the Finnhub news panels until another ticker is loaded or the
 /// app closes.
-fn watch_finnhub_news(request_id: u64, ticker: &str, tx: &Sender<AnalysisEvent>) {
+fn watch_finnhub_news(load: Load, request_id: u64, ticker: &str, tx: &Sender<AnalysisEvent>) {
     let Ok(client) = FinnhubClient::from_env() else {
         return;
     };
+    let client = client.working_for(Purpose::Background);
     let mut last_check = Instant::now();
     loop {
         thread::sleep(news::CHECK_INTERVAL.saturating_sub(last_check.elapsed()));
-        if LATEST_REQUEST.load(Ordering::Relaxed) != request_id {
+        if !load.is_newest() {
             return;
         }
         last_check = Instant::now();
@@ -354,259 +401,303 @@ fn queue_analysis_request(
     app.reset_technical();
     app.reset_mlx_sections();
     app.reset_summary();
-    app.finnhub_status = Some("Preparing Finnhub dataset fetch...".to_string());
+    app.finnhub_status = Some("Fetching this dataset...".to_string());
     app.reset_finnhub_datasets();
 
     let request_id = app.analysis_request_id;
-    LATEST_REQUEST.store(request_id, Ordering::Relaxed);
-    let ticker_for_thread = ticker.to_string();
+    let load = Load::start(request_id);
+    let ticker = ticker.to_string();
     let comparison_ticker = app.comparison_ticker.clone();
     let tx = analysis_tx.clone();
-
     thread::spawn(move || {
-        let tx_for_finnhub = tx.clone();
-        let ticker_for_finnhub = ticker_for_thread.clone();
-        let tx_for_yahoo = tx.clone();
-        let ticker_for_yahoo_event = ticker_for_thread.clone();
-        let ticker_for_yahoo_fetch = ticker_for_thread.clone();
-        let mut macro_context = String::new();
-        let mut finnhub_micro_context = String::new();
-        let mut company = None;
-        let mut prospects = None;
-        let mut price = None;
-        let mut next_earnings = None;
-        let topics_handle =
-            google_news::enabled().then(|| thread::spawn(google_news::fetch_topic_stories));
-
-        let yahoo_handle = thread::spawn(move || {
-            fetch_quote_snapshot(&ticker_for_yahoo_fetch, yahoo_range)
-                .map_err(|err| err.to_string())
-        });
-
-        let ticker_for_outlook = ticker_for_thread.clone();
-        let tx_for_outlook = tx.clone();
-        let outlook_handle = thread::spawn(move || {
-            let benchmark = (ticker_for_outlook != BENCHMARK).then(|| {
-                thread::spawn(|| fetch_daily_history(BENCHMARK).map_err(|err| err.to_string()))
-            });
-            let history = fetch_daily_history(&ticker_for_outlook).map_err(|err| err.to_string());
-            let candles = history
-                .as_ref()
-                .map(|history| history.candles())
-                .unwrap_or_default();
-            let outlook = Outlook::new(&candles);
-            if let Some(outlook) = outlook.clone() {
-                let _ = tx_for_outlook.send(AnalysisEvent::OutlookReady {
-                    request_id,
-                    outlook,
-                });
-            }
-            let benchmark = benchmark
-                .and_then(|handle| handle.join().ok())
-                .and_then(Result::ok);
-            let technical = move |earnings| {
-                analyze(
-                    &ticker_for_outlook,
-                    history.as_ref().map_err(String::clone)?,
-                    benchmark.as_ref(),
-                    earnings,
-                )
-            };
-            let _ = tx_for_outlook.send(AnalysisEvent::TechnicalReady {
-                request_id,
-                result: Box::new(technical(Earnings::Checking)),
-            });
-            (outlook, quant::yearly_move(&candles), technical)
-        });
-
-        let _ = tx_for_finnhub.send(AnalysisEvent::FinnhubStatus {
+        run_analysis_request(
+            load,
             request_id,
-            ticker: ticker_for_finnhub.clone(),
-            text: "Fetching Finnhub datasets...".to_string(),
+            &ticker,
+            comparison_ticker.as_deref(),
+            yahoo_range,
+            &tx,
+        );
+    });
+}
+
+/// The company's name, the way Yahoo writes it.
+fn company_name(meta: &Meta) -> Option<String> {
+    meta.long_name.clone().or_else(|| meta.short_name.clone())
+}
+
+/// Loads a ticker. Every source has a thread of its own and sends what it
+/// finds to the screen at once; only the AI analysis at the end needs it all.
+fn run_analysis_request(
+    load: Load,
+    request_id: u64,
+    ticker: &str,
+    comparison_ticker: Option<&str>,
+    yahoo_range: CandleRange,
+    tx: &Sender<AnalysisEvent>,
+) {
+    let purpose = Purpose::Load(load);
+    let (outlook_tx, outlook_rx) = mpsc::channel();
+
+    let (subject, sheet) = thread::scope(|scope| {
+        let quote = scope.spawn(|| load_quote(request_id, ticker, yahoo_range, tx));
+        let topics = google_news::enabled().then(|| scope.spawn(google_news::fetch_topic_stories));
+        let daily = scope.spawn(|| load_daily(request_id, ticker, tx));
+        let comparison = scope.spawn(|| {
+            let name = comparison_ticker.filter(|name| *name != ticker)?;
+            Some((name, fetch_daily_history(name).ok()?))
+        });
+        let finnhub = scope.spawn(move || load_finnhub(load, request_id, ticker, tx, &outlook_tx));
+
+        // The search needs the company's name.
+        let quoted = quote.join().ok().flatten();
+        let company = quoted.as_ref().and_then(company_name);
+        let subject = google_news::subject(ticker, company.as_deref());
+        let movers = topics.map(|topics| {
+            scope.spawn(move || {
+                let topics = topics
+                    .join()
+                    .unwrap_or_else(|_| Err("Google News fetch panicked.".to_string()));
+                load_movers(load, request_id, ticker, company.as_deref(), topics, tx)
+            })
         });
 
-        match fetch_finnhub_snapshot(&ticker_for_thread) {
-            Ok(snapshot) => {
-                prospects = snapshot.prospects.clone();
-                next_earnings = snapshot.next_earnings;
-                macro_context = snapshot.macro_context.clone();
-                if !snapshot.micro_context.trim().is_empty() {
-                    finnhub_micro_context = snapshot.micro_context.clone();
+        // Nothing is worked out from a price that is known to be old.
+        let price = quoted
+            .as_ref()
+            .filter(|meta| meta.stale_seconds.is_none())
+            .and_then(|meta| meta.regular_market_price);
+        // Closed without a message when Finnhub can't be used at all.
+        let (prospects, next_earnings) = outlook_rx.recv().unwrap_or_default();
+        let (technical, outlook, yearly_move) = match daily.join() {
+            Ok(daily) => {
+                let mut result = daily.technical(ticker, Earnings::from(next_earnings));
+                if let (Ok(facts), Some(age)) = (&mut result, stale_history(ticker)) {
+                    facts.notes.push(format!(
+                        "Yahoo gave no new daily prices, so these are {} minutes old",
+                        age.as_secs() / 60
+                    ));
                 }
-                let _ = tx_for_finnhub.send(AnalysisEvent::FinnhubComplete {
-                    request_id,
-                    ticker: ticker_for_finnhub,
-                    result: Ok(snapshot),
-                });
-                let tx = tx.clone();
-                let ticker = ticker_for_thread.clone();
-                thread::spawn(move || watch_finnhub_news(request_id, &ticker, &tx));
-            }
-            Err(err) => {
-                let _ = tx_for_finnhub.send(AnalysisEvent::FinnhubComplete {
-                    request_id,
-                    ticker: ticker_for_finnhub,
-                    result: Err(err.to_string()),
-                });
-            }
-        }
-
-        let mut micro_context = String::new();
-        let yahoo_result = match yahoo_handle.join() {
-            Ok(result) => result,
-            Err(_) => Err("Yahoo fetch thread panicked.".to_string()),
-        };
-
-        match yahoo_result {
-            Ok(snapshot) => {
-                price = snapshot.meta.regular_market_price;
-                micro_context = build_analysis_context(&snapshot.meta);
-                company = snapshot
-                    .meta
-                    .long_name
-                    .clone()
-                    .or_else(|| snapshot.meta.short_name.clone());
-                let _ = tx_for_yahoo.send(AnalysisEvent::YahooComplete {
-                    request_id,
-                    ticker: ticker_for_yahoo_event,
-                    range: yahoo_range,
-                    result: Ok(snapshot),
-                });
-            }
-            Err(err) => {
-                let _ = tx_for_yahoo.send(AnalysisEvent::YahooComplete {
-                    request_id,
-                    ticker: ticker_for_yahoo_event,
-                    range: yahoo_range,
-                    result: Err(err),
-                });
-            }
-        }
-
-        let (outlook, yearly_move) = match outlook_handle.join() {
-            Ok((outlook, yearly_move, technical)) => {
-                let result = technical(Earnings::from(next_earnings));
-                let facts = result.as_ref().ok().cloned();
+                let technical = result.as_ref().ok().cloned();
                 let _ = tx.send(AnalysisEvent::TechnicalReady {
                     request_id,
                     result: Box::new(result),
                 });
-                if let Some(facts) = facts {
+                if let Some(facts) = technical.clone() {
                     let tx = tx.clone();
                     thread::spawn(move || {
                         // Another ticker may have been loaded in the meantime.
-                        if LATEST_REQUEST.load(Ordering::Relaxed) == request_id {
-                            let result = summarize(&facts);
+                        if load.is_newest() {
+                            let result = summarize(purpose, &facts);
                             let _ = tx.send(AnalysisEvent::TechnicalSummary { request_id, result });
                         }
                     });
                 }
-                (outlook, yearly_move)
+                (technical, daily.outlook, daily.yearly_move)
             }
             Err(_) => {
                 let _ = tx.send(AnalysisEvent::TechnicalReady {
                     request_id,
                     result: Box::new(Err("The analysis stopped unexpectedly".to_string())),
                 });
-                (None, None)
+                (None, None, None)
             }
         };
-        if let Some(outlook) = outlook {
-            micro_context = format!("{micro_context}\n\n{}", outlook.context());
-        }
-        if let (Some(prospects), Some(price)) = (prospects, price)
-            && let Some(forecast) = Forecast::new(&prospects, price, yearly_move)
-        {
-            micro_context = format!("{micro_context}\n\n{}", forecast.context());
+        let forecast = prospects
+            .zip(price)
+            .and_then(|(prospects, price)| Forecast::new(&prospects, price, yearly_move));
+        if let Some(forecast) = forecast.clone() {
             let _ = tx.send(AnalysisEvent::ForecastReady {
                 request_id,
                 forecast,
             });
         }
 
-        if !finnhub_micro_context.trim().is_empty() {
-            if !micro_context.trim().is_empty() {
-                micro_context.push_str("\n\n");
-            }
-            micro_context.push_str(&finnhub_micro_context);
-        }
-
-        if let Some(topics) = topics_handle {
-            let topics = topics
-                .join()
-                .unwrap_or_else(|_| Err("Google News fetch panicked.".to_string()));
-            let (movers, watch) = gather_market_movers(
-                &ticker_for_thread,
-                company.as_deref(),
-                topics,
-                |stories| {
-                    let _ = tx.send(AnalysisEvent::HeadlinesFound {
-                        request_id,
-                        ticker: ticker_for_thread.clone(),
-                        stories,
-                    });
-                },
-                |story| {
-                    let _ = tx.send(AnalysisEvent::MoverFound {
-                        request_id,
-                        ticker: ticker_for_thread.clone(),
-                        story: story.clone(),
-                        live: false,
-                    });
-                },
-                |result| {
-                    let _ = tx.send(AnalysisEvent::MoversComplete {
-                        request_id,
-                        ticker: ticker_for_thread.clone(),
-                        result,
-                    });
-                },
-            );
-            // On its own thread, so checks don't wait for the analysis.
-            let watch_tx = tx.clone();
-            let ticker = ticker_for_thread.clone();
-            thread::spawn(move || watch_market_movers(watch, request_id, &ticker, &watch_tx));
-            // Ahead of the Finnhub data, which is long and cut off.
-            for (context, about_company) in
-                [(&mut macro_context, false), (&mut micro_context, true)]
-            {
-                if let Some(block) = google_news::context_block(&movers, about_company) {
-                    *context = format!("{block}\n\n{context}").trim_end().to_string();
-                }
-            }
-        }
-
-        let macro_prompt_context = if macro_context.trim().is_empty() {
-            None
-        } else {
-            Some(macro_context)
-        };
-        let micro_prompt_context = if micro_context.trim().is_empty() {
-            None
-        } else {
-            Some(micro_context)
-        };
-
-        let result = analyze_company_workers(
-            &ticker_for_thread,
-            comparison_ticker.as_deref(),
-            macro_prompt_context.as_deref(),
-            micro_prompt_context.as_deref(),
-            |update| {
-                let _ = tx.send(AnalysisEvent::Analysis {
-                    request_id,
-                    ticker: ticker_for_thread.clone(),
-                    update,
-                });
-            },
-        )
-        .map_err(|err| err.to_string());
-        let _ = tx.send(AnalysisEvent::Complete {
-            request_id,
-            ticker: ticker_for_thread.clone(),
-            result,
+        let datasets = finnhub.join().unwrap_or_default();
+        let movers = movers
+            .and_then(|movers| movers.join().ok())
+            .unwrap_or_default();
+        let comparison = comparison.join().ok().flatten();
+        let sheet: Sheet = facts::sheet(&Found {
+            ticker,
+            today: Utc::now().date_naive(),
+            meta: quoted.as_ref(),
+            technical: technical.as_ref(),
+            outlook: outlook.as_ref(),
+            forecast: forecast.as_ref(),
+            datasets: &datasets,
+            movers: &movers,
+            ratings: &analysts::saved(ticker),
+            comparison: comparison.as_ref().map(|(name, prices)| (*name, prices)),
         });
+        (subject, sheet)
     });
+    if !load.is_newest() {
+        return;
+    }
+
+    let result = analyze_company_workers(purpose, &subject, sheet, |update| {
+        let _ = tx.send(AnalysisEvent::Analysis {
+            request_id,
+            ticker: ticker.to_string(),
+            update,
+        });
+    })
+    .map_err(|err| err.to_string());
+    let _ = tx.send(AnalysisEvent::Complete {
+        request_id,
+        ticker: ticker.to_string(),
+        result,
+    });
+}
+
+fn load_quote(
+    request_id: u64,
+    ticker: &str,
+    range: CandleRange,
+    tx: &Sender<AnalysisEvent>,
+) -> Option<Meta> {
+    let result = fetch_quote_or_last(ticker, range, Purpose::User).map_err(|err| err.to_string());
+    let quoted = result.as_ref().ok().map(|snapshot| snapshot.meta.clone());
+    let _ = tx.send(AnalysisEvent::YahooComplete {
+        request_id,
+        ticker: ticker.to_string(),
+        range,
+        result,
+    });
+    quoted
+}
+
+/// Five years of daily prices, and what follows from them.
+struct Daily {
+    history: Result<DailyHistory, String>,
+    benchmark: Option<DailyHistory>,
+    outlook: Option<Outlook>,
+    yearly_move: Option<f64>,
+}
+
+impl Daily {
+    fn technical(&self, ticker: &str, earnings: Earnings) -> Result<Facts, String> {
+        let history = self.history.as_ref().map_err(String::clone)?;
+        analyze(ticker, history, self.benchmark.as_ref(), earnings)
+    }
+}
+
+/// Sends the outlook and a first technical analysis, still without the date
+/// of the next earnings report.
+fn load_daily(request_id: u64, ticker: &str, tx: &Sender<AnalysisEvent>) -> Daily {
+    thread::scope(|scope| {
+        let benchmark =
+            (ticker != BENCHMARK).then(|| scope.spawn(|| fetch_daily_history(BENCHMARK).ok()));
+        let history = fetch_daily_history(ticker).map_err(|err| err.to_string());
+        let candles = history
+            .as_ref()
+            .map(|history| history.candles())
+            .unwrap_or_default();
+        let outlook = Outlook::new(&candles);
+        if let Some(outlook) = outlook.clone() {
+            let _ = tx.send(AnalysisEvent::OutlookReady {
+                request_id,
+                outlook,
+            });
+        }
+        let daily = Daily {
+            history,
+            benchmark: benchmark.and_then(|handle| handle.join().ok().flatten()),
+            outlook,
+            yearly_move: quant::yearly_move(&candles),
+        };
+        let _ = tx.send(AnalysisEvent::TechnicalReady {
+            request_id,
+            result: Box::new(daily.technical(ticker, Earnings::Checking)),
+        });
+        daily
+    })
+}
+
+/// Fills the data panels and returns what is in them. What the
+/// forecast needs goes to `outlook` as soon as it is there.
+fn load_finnhub(
+    load: Load,
+    request_id: u64,
+    ticker: &str,
+    tx: &Sender<AnalysisEvent>,
+    outlook: &Sender<(Option<Prospects>, Option<NaiveDate>)>,
+) -> Vec<FinnhubDatasetSnapshot> {
+    let result = fetch_finnhub_snapshot(ticker, Purpose::Load(load), |update| match update {
+        FinnhubUpdate::Dataset(dataset) => {
+            let _ = tx.send(AnalysisEvent::DatasetReady {
+                request_id,
+                dataset,
+            });
+        }
+        FinnhubUpdate::Outlook {
+            prospects,
+            next_earnings,
+        } => {
+            let _ = outlook.send((prospects, next_earnings));
+        }
+    })
+    .map_err(|err| err.to_string());
+    let datasets = result
+        .as_ref()
+        .map(|snapshot| snapshot.datasets.clone())
+        .unwrap_or_default();
+    let _ = tx.send(AnalysisEvent::FinnhubComplete {
+        request_id,
+        ticker: ticker.to_string(),
+        result,
+    });
+    if !datasets.is_empty() {
+        let tx = tx.clone();
+        let ticker = ticker.to_string();
+        thread::spawn(move || watch_finnhub_news(load, request_id, &ticker, &tx));
+    }
+    datasets
+}
+
+/// Finds the news that moves the stock, and goes on watching for more.
+fn load_movers(
+    load: Load,
+    request_id: u64,
+    ticker: &str,
+    company: Option<&str>,
+    topics: Result<Vec<google_news::Story>, String>,
+    tx: &Sender<AnalysisEvent>,
+) -> Vec<google_news::Story> {
+    let (movers, watch) = gather_market_movers(
+        Purpose::Load(load),
+        ticker,
+        company,
+        topics,
+        |stories| {
+            let _ = tx.send(AnalysisEvent::HeadlinesFound {
+                request_id,
+                ticker: ticker.to_string(),
+                stories,
+            });
+        },
+        |story| {
+            let _ = tx.send(AnalysisEvent::MoverFound {
+                request_id,
+                ticker: ticker.to_string(),
+                story: story.clone(),
+                live: false,
+            });
+        },
+        |result| {
+            let _ = tx.send(AnalysisEvent::MoversComplete {
+                request_id,
+                ticker: ticker.to_string(),
+                result,
+            });
+        },
+    );
+    // On its own thread, so checks don't wait for the analysis.
+    let tx = tx.clone();
+    let ticker = ticker.to_string();
+    thread::spawn(move || watch_market_movers(watch, load, request_id, &ticker, &tx));
+    movers
 }
 
 fn fetch_and_store_quote(
@@ -637,7 +728,8 @@ fn fetch_and_store_quote(
     app.quote_in_flight = wanted;
     let tx = analysis_tx.clone();
     thread::spawn(move || {
-        let result = fetch_quote_snapshot(&ticker, range).map_err(|err| err.to_string());
+        let result =
+            fetch_quote_or_last(&ticker, range, Purpose::User).map_err(|err| err.to_string());
         let _ = tx.send(AnalysisEvent::QuoteRefreshed {
             ticker,
             range,
@@ -657,18 +749,13 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
                 app.error = Some(format!("{} preload warning: {err}", llm_backend_label()));
             }
         }
-        AnalysisEvent::FinnhubStatus {
+        AnalysisEvent::DatasetReady {
             request_id,
-            ticker,
-            text,
+            dataset,
         } => {
-            if request_id != app.analysis_request_id
-                || app.active_ticker.as_deref() != Some(ticker.as_str())
-            {
-                return;
+            if request_id == app.analysis_request_id {
+                app.apply_dataset(dataset);
             }
-
-            app.finnhub_status = Some(text);
         }
         AnalysisEvent::FinnhubComplete {
             request_id,
@@ -687,11 +774,11 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
                         "Finnhub datasets loaded. Use the Finnhub tab to inspect each endpoint."
                             .to_string(),
                     );
-                    app.apply_finnhub_snapshot(snapshot);
+                    app.fmp_calls_left = snapshot.fmp_calls_left;
+                    app.ninjas_calls_left = snapshot.ninjas_calls_left;
                 }
                 Err(err) => {
                     app.finnhub_status = Some(format!("Finnhub unavailable: {err}"));
-                    app.reset_finnhub_datasets();
                 }
             }
         }
@@ -710,7 +797,10 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
 
             match result {
                 Ok(snapshot) => {
-                    if let Some(price) = snapshot.meta.regular_market_price {
+                    // An old price is no point on the live line.
+                    if snapshot.meta.stale_seconds.is_none()
+                        && let Some(price) = snapshot.meta.regular_market_price
+                    {
                         app.push_yahoo_live_price(Utc::now().timestamp_millis(), price);
                     }
                     app.quote = Some(snapshot.meta);
@@ -770,7 +860,10 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
             }
             match result {
                 Ok(snapshot) => {
-                    if let Some(price) = snapshot.meta.regular_market_price {
+                    // An old price is no point on the live line.
+                    if snapshot.meta.stale_seconds.is_none()
+                        && let Some(price) = snapshot.meta.regular_market_price
+                    {
                         app.push_yahoo_live_price(Utc::now().timestamp_millis(), price);
                     }
                     app.error = None;
@@ -783,6 +876,19 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
         // The main loop handles these, because they can ring the bell.
         AnalysisEvent::Watch(_) => {}
         AnalysisEvent::Analysts(update) => app.set_analysts(update),
+        AnalysisEvent::Portfolio(result) => app.set_portfolio(*result),
+        AnalysisEvent::Screen(screen) => {
+            app.screen = Some(*screen);
+            let last = app.screened().len().saturating_sub(1);
+            app.screen_selected = app.screen_selected.min(last);
+        }
+        AnalysisEvent::Valuation { ticker, result } => {
+            if app.valuation_asked.as_ref() == Some(&ticker) {
+                app.valuation_asked = None;
+                app.valuation_scroll = 0;
+                app.valuation = Some((ticker, *result));
+            }
+        }
         AnalysisEvent::Radar(panels) => {
             app.radar = Some(*panels);
             app.ninjas_calls_left = ninjas::calls_left();
@@ -987,9 +1093,52 @@ fn start_chart_notes(tx: &Sender<AnalysisEvent>) -> Sender<NotesRequest> {
     ask
 }
 
+/// The screener's prices are daily ones, so this only catches a new day.
+const SCREEN_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+fn start_screener(tx: &Sender<AnalysisEvent>) -> Sender<Vec<String>> {
+    let (ask, asked) = mpsc::channel();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        screener::run(&asked, |screen| {
+            tx.send(AnalysisEvent::Screen(Box::new(screen))).is_ok()
+        });
+    });
+    ask
+}
+
+fn start_portfolio(tx: &Sender<AnalysisEvent>) -> Sender<Change> {
+    let (ask, asked) = mpsc::channel();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        holdings::run(&asked, |result| {
+            tx.send(AnalysisEvent::Portfolio(Box::new(result))).is_ok()
+        });
+    });
+    ask
+}
+
+/// A panic on the drawing thread would leave the console in raw mode with its
+/// message hidden. This puts the console back first. A panic on any other
+/// thread only ends that thread, so the screen is left alone.
+fn restore_terminal_on_panic() {
+    let drawing = thread::current().id();
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if thread::current().id() == drawing {
+            let _ = terminal::disable_raw_mode();
+            let _ = execute!(io::stdout(), cursor::Show, terminal::LeaveAlternateScreen);
+            report(info);
+        } else {
+            alerts::log_to_file(&format!("a background thread stopped: {info}"));
+        }
+    }));
+}
+
 pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Error>> {
     let _mlx_shutdown_guard = MlxShutdownGuard;
     let mut stdout = io::stdout();
+    restore_terminal_on_panic();
 
     terminal::enable_raw_mode()?;
     execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide)?;
@@ -1001,11 +1150,27 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let mut app = App::default();
         let mut last_stream_poll = Instant::now();
         app.watchlist = watch::load_list();
+        app.setting_problems =
+            crate::env::problems(std::env::vars_os().filter_map(|(name, value)| {
+                Some((name.into_string().ok()?, value.into_string().ok()?))
+            }));
+        if let Some(first) = app.setting_problems.first() {
+            app.error = Some(format!("{first} (Ctrl+P HEALTH)"));
+        }
+        let no_color = env_value("NO_COLOR").is_some();
+        match Theme::from_settings(env_value("ROMINALS_THEME").as_deref(), no_color) {
+            Ok(theme) => app.theme = theme,
+            Err(problem) => app.error = Some(problem),
+        }
         app.fmp_calls_left = fmp::calls_left();
         app.ninjas_calls_left = ninjas::calls_left();
         let mut radar_asked: Option<Instant> = None;
         let wake_watchlist = start_watchlist(&analysis_tx);
         let ask_for_notes = start_chart_notes(&analysis_tx);
+        let book = start_portfolio(&analysis_tx);
+        let mut portfolio_asked: Option<Instant> = None;
+        let screener = start_screener(&analysis_tx);
+        let mut screen_asked = None;
         let mut notes_asked: Option<(String, CandleRange, Instant)> = None;
         let feeds_tx = analysis_tx.clone();
         thread::spawn(move || {
@@ -1035,13 +1200,15 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
             });
         }
 
+        queue_model_preload(&analysis_tx);
+        prefetch_shared_data();
         if let Some(ticker) = initial_ticker {
+            app.visit(&ticker);
             fetch_and_store_quote(&mut app, &ticker, &analysis_tx, true);
             last_stream_poll = Instant::now();
         } else {
             // The one panel with something to show before a ticker is loaded.
             app.open_market_news();
-            queue_model_preload(&analysis_tx);
         }
 
         loop {
@@ -1055,6 +1222,39 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
                     app.error = Some(format!("The watchlist could not be saved: {err}"));
                 }
                 let _ = wake_watchlist.send(());
+            }
+            for change in app.book_changes.drain(..) {
+                let _ = book.send(change);
+            }
+            if app.active_tab != MainTab::Screener {
+                screen_asked = None;
+            } else if screen_asked
+                .as_ref()
+                .is_none_or(|(list, time): &(Vec<String>, Instant)| {
+                    *list != app.watchlist || time.elapsed() >= SCREEN_INTERVAL
+                })
+            {
+                screen_asked = Some((app.watchlist.clone(), Instant::now()));
+                let _ = screener.send(app.watchlist.clone());
+            }
+            if let Some((ticker, meta)) = valuation_tab::wanted(&app) {
+                app.valuation_asked = Some(ticker.clone());
+                let tx = analysis_tx.clone();
+                thread::spawn(move || {
+                    // Without an answer the tab would say it is reading for ever.
+                    let result = std::panic::catch_unwind(|| valuation_tab::load(&ticker, &meta))
+                        .unwrap_or_else(|_| Err("The valuation stopped unexpectedly".to_string()));
+                    let _ = tx.send(AnalysisEvent::Valuation {
+                        ticker,
+                        result: Box::new(result),
+                    });
+                });
+            }
+            if !matches!(app.active_tab, MainTab::Portfolio | MainTab::Journal) {
+                portfolio_asked = None;
+            } else if portfolio_asked.is_none_or(|time| time.elapsed() >= PORTFOLIO_INTERVAL) {
+                portfolio_asked = Some(Instant::now());
+                let _ = book.send(Change::Look);
             }
             // Only fetched while someone is looking, as calls are few.
             if app.active_tab == MainTab::Radar
@@ -1083,7 +1283,9 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
                     previous_close: meta.chart_previous_close,
                 });
             }
+            let began = Instant::now();
             terminal.draw(|frame| draw_ui(frame, &app))?;
+            app.health.drew(began.elapsed());
 
             if last_stream_poll.elapsed() >= YAHOO_STREAM_POLL_INTERVAL
                 && let Some(ticker) = app.active_ticker.clone()
@@ -1154,5 +1356,89 @@ mod tests {
         println!("{}\n{:#?}", facts.context(), app.technical_summary);
         assert_ne!(facts.earnings, "checking");
         assert!(app.technical_summary.unwrap().is_ok());
+    }
+
+    /// Prints when each part of the screen fills, one ticker after another:
+    /// `cargo test --release live_load_times -- --ignored --nocapture`.
+    /// ROMINALS_TEST_PREFETCH=1 fetches the shared data first, and
+    /// ROMINALS_TEST_SWITCH_AFTER=15 loads the next ticker after 15 seconds.
+    #[test]
+    #[ignore = "needs the network, API keys and the local model"]
+    fn live_load_times() {
+        let tickers = std::env::var("ROMINALS_TEST_TICKERS").unwrap_or_else(|_| "AAPL,MSFT".into());
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::default();
+        let switch_after: Option<u64> = std::env::var("ROMINALS_TEST_SWITCH_AFTER")
+            .ok()
+            .and_then(|seconds| seconds.parse().ok());
+        // As when Rominals has been open for a while.
+        if std::env::var("ROMINALS_TEST_PREFETCH").is_ok() {
+            prefetch_shared_data();
+            thread::sleep(Duration::from_secs(12));
+        }
+        for ticker in tickers.split(',') {
+            let start = Instant::now();
+            let mut seen: Vec<&str> = Vec::new();
+            fetch_and_store_quote(&mut app, ticker, &tx, true);
+            println!("== {ticker}");
+            loop {
+                drain_analysis_events(&mut app, &rx);
+                let panels = &app.finnhub_datasets[2..];
+                let summary_over = matches!(
+                    app.summary.status,
+                    SummaryStatus::Ready | SummaryStatus::Failed(_)
+                );
+                let parts = [
+                    ("chart", app.quote.is_some()),
+                    (
+                        "first data panel",
+                        panels.iter().any(|slot| slot.content.is_some()),
+                    ),
+                    (
+                        "every data panel",
+                        panels.iter().all(|slot| slot.content.is_some()),
+                    ),
+                    ("5-day outlook", app.outlook.is_some()),
+                    ("technical", app.technical.is_some()),
+                    ("forecast", app.forecast.is_some()),
+                    (
+                        "first market mover",
+                        app.finnhub_datasets[0].content.is_some(),
+                    ),
+                    ("technical summary", app.technical_summary.is_some()),
+                    (
+                        "AI starts writing",
+                        app.mlx_sections.iter().any(|slot| slot.content.is_some()),
+                    ),
+                    ("AI summary done", summary_over),
+                ];
+                for (part, ready) in parts {
+                    if ready && !seen.contains(&part) {
+                        seen.push(part);
+                        println!("{part:<20}{:>6.2}s", start.elapsed().as_secs_f64());
+                    }
+                }
+                if (summary_over && app.technical_summary.is_some())
+                    || start.elapsed() > Duration::from_secs(100)
+                {
+                    break;
+                }
+                // Moves on early, like someone looking through a list.
+                if !tickers.ends_with(ticker)
+                    && switch_after.is_some_and(|wait| start.elapsed().as_secs() >= wait)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            for slot in app.finnhub_datasets.iter().filter(|slot| slot.is_error) {
+                println!(
+                    "failed: {}: {:.80}",
+                    slot.title,
+                    slot.content.as_deref().unwrap_or("")
+                );
+            }
+        }
+        assert!(matches!(app.summary.status, SummaryStatus::Ready));
     }
 }

@@ -30,8 +30,11 @@ summary written by an AI model that runs locally.
 
 ![AI Summary tab showing AAPL: price forecast, summary, and macro and micro outlooks](docs/images/ai-summary-aapl.png)
 
-Two workers read the macro and company data side by side, then their notes are
-condensed into one summary. The forecast above it is
+What is good and what is wrong about a stock, from everything the app has loaded.
+The model may only use numbered facts and has to cite them. Points that don't
+match their facts are left out, and missing data is listed. See
+[how the AI is kept to the data](docs/CONFIGURATION.md#how-the-ai-is-kept-to-the-data).
+The forecast above it is
 [a formula, not the model's guess](docs/CONFIGURATION.md#price-forecast).
 
 ### Radar (`Ctrl+G`)

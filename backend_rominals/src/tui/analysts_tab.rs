@@ -217,6 +217,9 @@ fn stock_line(app: &App) -> Line<'static> {
             }
             let range = format!("  {:.2}-{:.2}", target.low, target.high);
             line.spans.push(dim(range));
+            if let Some(firms) = target.firms_text() {
+                line.spans.push(dim(format!(" ({firms})")));
+            }
         }
         Err(_) => line.spans.push(dim("No price target")),
     }

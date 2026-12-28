@@ -3,9 +3,10 @@
 //! no storing of its data, so answers are only kept while they are on screen.
 //! The calls themselves are counted in `news.db`, across restarts and copies.
 
+use super::net;
 use super::news_store::state_dir;
 use crate::env::env_value;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -13,10 +14,11 @@ use std::thread;
 use std::time::Duration;
 
 const BASE_URL: &str = "https://api.api-ninjas.com";
-/// Calls in any 24 hours. Keeps a 31-day month under the plan's 3,000, and
-/// any hour under its 100.
-pub const DAILY_CALLS: u32 = 95;
-const DAY: i64 = 24 * 60 * 60;
+/// The plan's calls in a month. Only counted here: past it the site refuses.
+pub const MONTHLY_CALLS: u32 = 3_000;
+/// The plan's calls in any hour. No call is made past it.
+const HOURLY_CALLS: u32 = 100;
+const HOUR: i64 = 60 * 60;
 const NEEDS_KEY: &str = "set ROMINALS_NINJAS_API_KEY to see this";
 const NOT_COVERED: &str = "Only US stocks and funds are covered.";
 
@@ -35,6 +37,16 @@ pub const RADAR_TITLES: [&str; 4] = [PRICES_TITLE, LISTINGS_TITLE, CONGRESS_TITL
 pub type Panels = [Result<String, String>; 4];
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS ninjas_calls (at INTEGER NOT NULL);";
+
+/// Midnight UTC on the first of the month. The site doesn't say when its
+/// month starts, so the calendar's is used.
+fn month_start(now: i64) -> i64 {
+    DateTime::from_timestamp(now, 0)
+        .and_then(|time| time.date_naive().with_day(1))
+        .map_or(0, |first| {
+            first.and_time(NaiveTime::MIN).and_utc().timestamp()
+        })
+}
 
 struct CallCounter {
     db: Connection,
@@ -57,25 +69,30 @@ impl CallCounter {
         Self::open(&dir.join("news.db"))
     }
 
+    /// Calls left this month.
     fn left(&self, now: i64) -> rusqlite::Result<u32> {
         let used: u32 = self.db.query_row(
-            "SELECT COUNT(*) FROM ninjas_calls WHERE at > ?1",
-            [now - DAY],
+            "SELECT COUNT(*) FROM ninjas_calls WHERE at >= ?1",
+            [month_start(now)],
             |row| row.get(0),
         )?;
-        Ok(DAILY_CALLS.saturating_sub(used))
+        Ok(MONTHLY_CALLS.saturating_sub(used))
     }
 
-    /// Counts a call before it is made. False when none are left.
+    /// Counts a call before it is made. False when the hour's are used up.
     fn take(&mut self, now: i64) -> rusqlite::Result<bool> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM ninjas_calls WHERE at <= ?1", [now - DAY])?;
+        // Early in a month the last hour reaches into the month before.
+        tx.execute(
+            "DELETE FROM ninjas_calls WHERE at < ?1",
+            [month_start(now).min(now - HOUR)],
+        )?;
         let taken = tx.execute(
             "INSERT INTO ninjas_calls (at)
-             SELECT ?1 WHERE (SELECT COUNT(*) FROM ninjas_calls) < ?2",
-            params![now, DAILY_CALLS],
+             SELECT ?1 WHERE (SELECT COUNT(*) FROM ninjas_calls WHERE at > ?2) < ?3",
+            params![now, now - HOUR, HOURLY_CALLS],
         )?;
         tx.commit()?;
         Ok(taken == 1)
@@ -90,7 +107,7 @@ pub fn enabled() -> bool {
     api_key().is_some()
 }
 
-/// Calls left today, or `None` without a key.
+/// Calls left this month, or `None` without a key.
 pub fn calls_left() -> Option<u32> {
     api_key()?;
     CallCounter::open_default()
@@ -106,14 +123,12 @@ fn get(path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
         // Calls that can't be counted aren't made.
         .map_err(|err| format!("API Ninjas call counter: {err}"))?;
     if !taken {
-        return Err("today's API Ninjas calls are used up".to_string());
+        return Err("this hour's 100 API Ninjas calls are used up".to_string());
     }
     let failed = |err: reqwest::Error| format!("API Ninjas request failed: {err}");
-    let response = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(failed)?
+    let response = net::http()
         .get(format!("{BASE_URL}/{path}"))
+        .timeout(Duration::from_secs(12))
         .query(query)
         .header("X-Api-Key", key)
         .send()
@@ -466,17 +481,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn calls_stop_at_the_daily_limit_and_come_back_a_day_later() {
+    fn calls_stop_at_the_hourly_limit_and_come_back_an_hour_later() {
         let mut counter = CallCounter::open(Path::new(":memory:")).unwrap();
-        for _ in 0..DAILY_CALLS {
+        for _ in 0..HOURLY_CALLS {
             assert!(counter.take(1_000).unwrap());
         }
         assert!(!counter.take(1_001).unwrap());
-        assert_eq!(counter.left(1_001).unwrap(), 0);
-        assert!(counter.take(1_000 + DAY).unwrap());
-        assert_eq!(counter.left(1_000 + DAY).unwrap(), DAILY_CALLS - 1);
-        // The plan's own limits.
-        const { assert!(DAILY_CALLS * 31 <= 3_000 && DAILY_CALLS <= 100) };
+        assert_eq!(counter.left(1_001).unwrap(), MONTHLY_CALLS - 100);
+        assert!(counter.take(1_000 + HOUR).unwrap());
+        assert_eq!(counter.left(1_000 + HOUR).unwrap(), MONTHLY_CALLS - 101);
+    }
+
+    #[test]
+    fn the_month_is_counted_but_does_not_stop_calls() {
+        let time = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().timestamp();
+        let mut counter = CallCounter::open(Path::new(":memory:")).unwrap();
+        let start = time("2026-12-01T00:00:00Z");
+        for call in 0..i64::from(MONTHLY_CALLS) {
+            assert!(counter.take(start + call * 60).unwrap());
+        }
+        let end = time("2026-12-31T23:59:00Z");
+        assert_eq!(counter.left(end).unwrap(), 0);
+        for _ in 0..HOURLY_CALLS {
+            assert!(counter.take(end).unwrap());
+        }
+        // A new month starts at 3,000, but the last hour still counts.
+        let next = time("2027-01-01T00:01:00Z");
+        assert_eq!(counter.left(next).unwrap(), MONTHLY_CALLS);
+        assert!(!counter.take(next).unwrap());
+        assert!(counter.take(end + HOUR).unwrap());
+        assert_eq!(counter.left(end + HOUR).unwrap(), MONTHLY_CALLS - 1);
     }
 
     #[test]

@@ -1,0 +1,109 @@
+effect	ticker	company	headline	source	label
+good	AMZN	Amazon.com, Inc.	Amazon cloud revenue growth speeds up to 24%, topping forecasts	Newswire	agent-made, unreviewed
+good	AMZN	Amazon.com, Inc.	Judge throws out antitrust case against Amazon	Newswire	agent-made, unreviewed
+good	AMZN	Amazon.com, Inc.	Amazon wins $9 billion government cloud contract	Newswire	agent-made, unreviewed
+bad	AMZN	Amazon.com, Inc.	Amazon warehouse workers strike across the US in peak holiday week	Newswire	agent-made, unreviewed
+bad	AMZN	Amazon.com, Inc.	FTC orders Amazon to split off its logistics arm	Newswire	agent-made, unreviewed
+bad	AMZN	Amazon.com, Inc.	Amazon cuts profit outlook as shipping costs climb	Newswire	agent-made, unreviewed
+none	AMZN	Amazon.com, Inc.	What to buy in Amazon's winter sale	Newswire	agent-made, unreviewed
+none	AMZN	Amazon.com, Inc.	Amazon rainforest loses record area to wildfires	Newswire	agent-made, unreviewed
+none	AMZN	Amazon.com, Inc.	Amazon stock slips ahead of results	Newswire	agent-made, unreviewed
+good	PFE	Pfizer Inc.	Pfizer obesity pill meets main goal in late-stage trial	Newswire	agent-made, unreviewed
+good	PFE	Pfizer Inc.	FDA approves Pfizer lung cancer drug	Newswire	agent-made, unreviewed
+good	PFE	Pfizer Inc.	Pfizer raises full-year profit forecast on strong vaccine sales	Newswire	agent-made, unreviewed
+bad	PFE	Pfizer Inc.	Pfizer halts trial of heart drug after patient deaths	Newswire	agent-made, unreviewed
+bad	PFE	Pfizer Inc.	Court strikes down key Pfizer patent, opening door to generics	Newswire	agent-made, unreviewed
+bad	PFE	Pfizer Inc.	Medicare to cut the price it pays for Pfizer's top drug by 55%	Newswire	agent-made, unreviewed
+none	PFE	Pfizer Inc.	Pfizer names conference speakers for January	Newswire	agent-made, unreviewed
+none	PFE	Pfizer Inc.	Hospitals in Ohio adopt new visitor rules	Newswire	agent-made, unreviewed
+none	PFE	Pfizer Inc.	Is Pfizer's dividend worth a look?	Newswire	agent-made, unreviewed
+good	BA	The Boeing Company	Boeing lands order for 150 jets from Gulf airline	Newswire	agent-made, unreviewed
+good	BA	The Boeing Company	FAA lifts production cap on Boeing 737 MAX	Newswire	agent-made, unreviewed
+good	BA	The Boeing Company	China resumes deliveries of Boeing jets after two-year freeze	Newswire	agent-made, unreviewed
+bad	BA	The Boeing Company	FAA grounds Boeing 787 fleet after engine fire	Newswire	agent-made, unreviewed
+bad	BA	The Boeing Company	Boeing machinists walk out, stopping 737 assembly	Newswire	agent-made, unreviewed
+bad	BA	The Boeing Company	Boeing takes $3 billion charge on delayed tanker programme	Newswire	agent-made, unreviewed
+bad	BA	The Boeing Company	Airline cancels order for 80 Boeing jets and turns to Airbus	Newswire	agent-made, unreviewed
+none	BA	The Boeing Company	Photos: the history of the jumbo jet	Newswire	agent-made, unreviewed
+none	BA	The Boeing Company	Boeing options traders brace for a volatile week	Newswire	agent-made, unreviewed
+good	DAL	Delta Air Lines, Inc.	Jet fuel prices tumble 15% as crude slides	Newswire	agent-made, unreviewed
+good	DAL	Delta Air Lines, Inc.	Delta lifts profit outlook on record demand for premium seats	Newswire	agent-made, unreviewed
+good	DAL	Delta Air Lines, Inc.	Rival low-cost airline files for bankruptcy and stops flying	Newswire	agent-made, unreviewed
+bad	DAL	Delta Air Lines, Inc.	Jet fuel jumps 20% after refinery fires on Gulf Coast	Newswire	agent-made, unreviewed
+bad	DAL	Delta Air Lines, Inc.	System outage forces Delta to cancel 2,000 flights	Newswire	agent-made, unreviewed
+bad	DAL	Delta Air Lines, Inc.	New virus outbreak leads countries to close borders to travellers	Newswire	agent-made, unreviewed
+bad	DAL	Delta Air Lines, Inc.	Delta pilots reject contract and authorise strike	Newswire	agent-made, unreviewed
+none	DAL	Delta Air Lines, Inc.	Ten tips for sleeping on long flights	Newswire	agent-made, unreviewed
+none	DAL	Delta Air Lines, Inc.	River delta in Vietnam faces rising salt levels	Newswire	agent-made, unreviewed
+good	WMT	Walmart Inc.	Walmart same-store sales beat estimates, retailer raises outlook	Newswire	agent-made, unreviewed
+good	WMT	Walmart Inc.	US cuts tariffs on toys, clothing and electronics from Asia	Newswire	agent-made, unreviewed
+good	WMT	Walmart Inc.	Walmart advertising sales jump 40%, lifting margins	Newswire	agent-made, unreviewed
+bad	WMT	Walmart Inc.	US doubles tariffs on consumer goods from China	Newswire	agent-made, unreviewed
+bad	WMT	Walmart Inc.	Walmart warns shoppers are cutting back as food stamps are reduced	Newswire	agent-made, unreviewed
+bad	WMT	Walmart Inc.	Walmart to pay $3 billion to settle opioid lawsuits	Newswire	agent-made, unreviewed
+none	WMT	Walmart Inc.	Walmart store in Idaho reopens after repainting	Newswire	agent-made, unreviewed
+none	WMT	Walmart Inc.	Three retail stocks to hold for a decade	Newswire	agent-made, unreviewed
+good	NEM	Newmont Corporation	Gold rises above $5,000 an ounce as investors seek safety	Newswire	agent-made, unreviewed
+good	NEM	Newmont Corporation	Newmont finds large new gold deposit next to Nevada mine	Newswire	agent-made, unreviewed
+good	NEM	Newmont Corporation	Newmont cuts mining costs by 12% and raises output target	Newswire	agent-made, unreviewed
+bad	NEM	Newmont Corporation	Gold sinks 9% in biggest weekly drop in a decade	Newswire	agent-made, unreviewed
+bad	NEM	Newmont Corporation	Landslide shuts Newmont's largest mine for months	Newswire	agent-made, unreviewed
+bad	NEM	Newmont Corporation	Ghana to double royalties on gold miners	Newswire	agent-made, unreviewed
+none	NEM	Newmont Corporation	Olympic gold medallist retires at 31	Newswire	agent-made, unreviewed
+none	NEM	Newmont Corporation	How to spot a fake gold coin	Newswire	agent-made, unreviewed
+good	INTC	Intel Corporation	Intel signs Apple as customer for its chip factories	Newswire	agent-made, unreviewed
+good	INTC	Intel Corporation	US awards Intel a further $6 billion for Ohio chip plants	Newswire	agent-made, unreviewed
+good	INTC	Intel Corporation	Intel's new process reaches volume production ahead of schedule	Newswire	agent-made, unreviewed
+bad	INTC	Intel Corporation	Intel delays next-generation chips by a year over defects	Newswire	agent-made, unreviewed
+bad	INTC	Intel Corporation	Dell drops Intel processors from its business laptops	Newswire	agent-made, unreviewed
+bad	INTC	Intel Corporation	Intel cuts dividend and warns of a wider loss	Newswire	agent-made, unreviewed
+none	INTC	Intel Corporation	Intel sponsors esports final in Poland	Newswire	agent-made, unreviewed
+none	INTC	Intel Corporation	Chip shares mixed in early trading	Newswire	agent-made, unreviewed
+none	INTC	Intel Corporation	Best potato chip brands, ranked	Newswire	agent-made, unreviewed
+good	NFLX	Netflix, Inc.	Netflix adds 14 million subscribers, twice what was expected	Newswire	agent-made, unreviewed
+good	NFLX	Netflix, Inc.	Netflix raises US prices and sees few cancellations	Newswire	agent-made, unreviewed
+good	NFLX	Netflix, Inc.	Appeals court voids streaming tax that Netflix had fought	Newswire	agent-made, unreviewed
+bad	NFLX	Netflix, Inc.	Netflix loses subscribers for a second quarter	Newswire	agent-made, unreviewed
+bad	NFLX	Netflix, Inc.	Disney pulls all of its films and shows from Netflix	Newswire	agent-made, unreviewed
+bad	NFLX	Netflix, Inc.	Writers and actors strike, halting film and TV production	Newswire	agent-made, unreviewed
+none	NFLX	Netflix, Inc.	Everything coming to Netflix in January	Newswire	agent-made, unreviewed
+none	NFLX	Netflix, Inc.	Netflix star spotted at Paris fashion show	Newswire	agent-made, unreviewed
+none	NFLX	Netflix, Inc.	Fund manager says he trimmed his Netflix stake	Newswire	agent-made, unreviewed
+good	LMT	Lockheed Martin Corporation	Pentagon orders 200 more F-35 jets from Lockheed	Newswire	agent-made, unreviewed
+good	LMT	Lockheed Martin Corporation	NATO members agree to lift defence spending to 5% of GDP	Newswire	agent-made, unreviewed
+good	LMT	Lockheed Martin Corporation	Lockheed wins $17 billion missile defence contract	Newswire	agent-made, unreviewed
+bad	LMT	Lockheed Martin Corporation	Pentagon halves planned F-35 purchases	Newswire	agent-made, unreviewed
+bad	LMT	Lockheed Martin Corporation	Lockheed loses next fighter jet contract to Boeing	Newswire	agent-made, unreviewed
+bad	LMT	Lockheed Martin Corporation	Pentagon stops accepting F-35s over faulty software	Newswire	agent-made, unreviewed
+none	LMT	Lockheed Martin Corporation	Air show draws record crowd in Texas	Newswire	agent-made, unreviewed
+none	LMT	Lockheed Martin Corporation	Lockheed shares touch a two-month low	Newswire	agent-made, unreviewed
+good	DHI	D.R. Horton, Inc.	US mortgage rates fall below 5% for first time in four years	Newswire	agent-made, unreviewed
+good	DHI	D.R. Horton, Inc.	D.R. Horton orders surge 22% as buyers return	Newswire	agent-made, unreviewed
+good	DHI	D.R. Horton, Inc.	Congress passes $25,000 tax credit for first-time home buyers	Newswire	agent-made, unreviewed
+bad	DHI	D.R. Horton, Inc.	US mortgage rates climb back above 8%	Newswire	agent-made, unreviewed
+bad	DHI	D.R. Horton, Inc.	Canada lumber tariffs doubled, raising the cost of new homes	Newswire	agent-made, unreviewed
+bad	DHI	D.R. Horton, Inc.	D.R. Horton cancellations soar as buyers fail to get loans	Newswire	agent-made, unreviewed
+none	DHI	D.R. Horton, Inc.	Celebrity lists Malibu mansion for $40 million	Newswire	agent-made, unreviewed
+none	DHI	D.R. Horton, Inc.	Five paint colours that sell houses	Newswire	agent-made, unreviewed
+good	GM	General Motors Company	GM raises profit forecast as truck sales climb	Newswire	agent-made, unreviewed
+good	GM	General Motors Company	US scraps tariffs on imported car parts	Newswire	agent-made, unreviewed
+good	GM	General Motors Company	GM signs deal to supply batteries to three rival carmakers	Newswire	agent-made, unreviewed
+bad	GM	General Motors Company	Auto workers strike at five GM plants	Newswire	agent-made, unreviewed
+bad	GM	General Motors Company	GM recalls 1.2 million pickups for engine failures	Newswire	agent-made, unreviewed
+bad	GM	General Motors Company	Steel and aluminium tariffs raised to 75%	Newswire	agent-made, unreviewed
+bad	GM	General Motors Company	GM loses its lead in China as sales drop 38%	Newswire	agent-made, unreviewed
+none	GM	General Motors Company	Restored 1957 Chevrolet wins classic car show	Newswire	agent-made, unreviewed
+none	GM	General Motors Company	GM stock: buy, sell or hold?	Newswire	agent-made, unreviewed
+good	UNH	UnitedHealth Group Incorporated	Medicare raises payments to private insurers by 9%	Newswire	agent-made, unreviewed
+good	UNH	UnitedHealth Group Incorporated	UnitedHealth restores profit outlook as medical costs ease	Newswire	agent-made, unreviewed
+good	UNH	UnitedHealth Group Incorporated	Justice Department closes probe of UnitedHealth without charges	Newswire	agent-made, unreviewed
+bad	UNH	UnitedHealth Group Incorporated	UnitedHealth withdraws forecast as medical costs surge	Newswire	agent-made, unreviewed
+bad	UNH	UnitedHealth Group Incorporated	Cyberattack halts claims payments at UnitedHealth unit	Newswire	agent-made, unreviewed
+bad	UNH	UnitedHealth Group Incorporated	Justice Department opens criminal probe of UnitedHealth billing	Newswire	agent-made, unreviewed
+none	UNH	UnitedHealth Group Incorporated	Seven stretches for a healthy back	Newswire	agent-made, unreviewed
+none	UNH	UnitedHealth Group Incorporated	UnitedHealth charity run raises funds for a school	Newswire	agent-made, unreviewed
+unclear	WMT	Walmart Inc.	Walmart to buy grocery rival for $20 billion in stock	Newswire	agent-made, unreviewed
+unclear	DHI	D.R. Horton, Inc.	Mortgage rates fall as US economy slips towards recession	Newswire	agent-made, unreviewed
+unclear	NFLX	Netflix, Inc.	Netflix to spend $30 billion on live sports rights	Newswire	agent-made, unreviewed
+unclear	GM	General Motors Company	GM to end petrol car production in 2032 and close four plants	Newswire	agent-made, unreviewed
+unclear	PFE	Pfizer Inc.	Pfizer to split into two listed companies	Newswire	agent-made, unreviewed

@@ -4,7 +4,10 @@
 //! catches any number it makes up.
 
 use crate::api::mlx::{ChatMessage, chat_stream};
+use crate::api::net::Purpose;
 use crate::api::yahoo::{Candle, DailyBar, DailyHistory, is_weekend};
+use crate::facts::{technical_plain, technical_sheet};
+use crate::guard::ProseCheck;
 use crate::tui::indicators::{Macd, latest_macd, latest_rsi};
 use chrono::{Datelike, Duration, NaiveDate};
 
@@ -31,8 +34,9 @@ const SUMMARY_TOKENS: u32 = 400;
 
 const SYSTEM_PROMPT: &str = "You write short technical analysis summaries. Use only the facts \
 provided. Never calculate, add or change a number. If something is missing, write 'not \
-available'. Under 150 words. Cover: bias with the 3 strongest reasons, key support and \
-resistance, the price that proves the idea wrong, and the best counterargument.";
+available'. Describe the chart as it is; never predict where the price will go. Under 150 \
+words. Cover: what the chart looks like with the 3 strongest reasons, key support and \
+resistance, the price that would change that picture, and the best counterargument.";
 
 /// A price area that turned the price at least twice.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,12 +62,25 @@ impl Direction {
         }
     }
 
+    /// Words for the bias. They describe the chart: on 63 stocks the bias did
+    /// not tell the next 5 days from any others (`evalstats::evidence_for`).
     pub(crate) fn bias(self) -> &'static str {
         match self {
-            Self::Up => "BULLISH",
-            Self::Down => "BEARISH",
-            Self::Mixed => "NEUTRAL",
+            Self::Up => "CHART STRONG",
+            Self::Down => "CHART WEAK",
+            Self::Mixed => "CHART MIXED",
         }
+    }
+}
+
+/// What the RSI says about the days behind it. This is the one reading of it
+/// everywhere: neither end leans up or down, because on 63 stocks the 5 days
+/// after either were like any other 5 (`evalstats::evidence_for`).
+pub(crate) fn rsi_meaning(rsi: f64) -> &'static str {
+    match rsi {
+        rsi if rsi >= 70.0 => "overbought: it has risen very fast",
+        rsi if rsi <= 30.0 => "oversold: it has fallen very fast",
+        _ => "neither overbought nor oversold",
     }
 }
 
@@ -340,7 +357,7 @@ fn finished_week(bars: &[DailyBar], today: NaiveDate) -> Option<(f64, f64)> {
 
 /// The setup completed by the last of `bars`, or why it is no good. `None`
 /// when that day did not complete one. It sees nothing after that day.
-fn setup_on_last(bars: &[DailyBar]) -> Option<Result<Setup, String>> {
+pub(crate) fn setup_on_last(bars: &[DailyBar]) -> Option<Result<Setup, String>> {
     let (before, this) = last_weeks(bars)?;
     let (level, week_high) = low_and_high(before);
     let mut swept: Option<f64> = None;
@@ -604,11 +621,6 @@ impl Facts {
             let side = if up { "above" } else { "below" };
             add(up, 1, format!("MACD is {side} its signal line"));
         }
-        match self.rsi {
-            Some(rsi) if rsi >= 70.0 => add(false, 1, format!("RSI of {rsi:.1} is overbought")),
-            Some(rsi) if rsi <= 30.0 => add(true, 1, format!("RSI of {rsi:.1} is oversold")),
-            _ => {}
-        }
         if let Some(volume) = self.volume.filter(|volume| *volume >= 1.5) {
             let day = if rose { "rise" } else { "fall" };
             add(
@@ -641,7 +653,8 @@ impl Facts {
         signals
     }
 
-    /// Weighs the signals into a bias, its reasons and the case against it.
+    /// Weighs the signals into a bias, its reasons and the case against it. The
+    /// weights are a judgement about what a chart looks like, not fitted.
     fn judge(&mut self, earnings_soon: Option<String>, rose: bool) {
         let mut signals = self.signals(rose);
         signals.sort_by_key(|signal| -signal.weight);
@@ -680,14 +693,14 @@ impl Facts {
             .take(3)
             .map(|signal| match (self.bias, signal.up) {
                 // These point both ways, so each says which.
-                (Direction::Mixed, true) => format!("bullish: {}", signal.text),
-                (Direction::Mixed, false) => format!("bearish: {}", signal.text),
+                (Direction::Mixed, true) => format!("strong: {}", signal.text),
+                (Direction::Mixed, false) => format!("weak: {}", signal.text),
                 _ => signal.text.clone(),
             })
             .collect();
         if self.setup.is_ok() {
-            // From `setup_backtest`.
-            const USUAL: &str = "about half of these setups lost money in a five-year test";
+            // From `eval_week_low`: 43% of 958 trades won after costs.
+            const USUAL: &str = "more than half of these setups lost money in an eleven-year test";
             self.risk = earnings_soon
                 .or_else(|| strongest(false))
                 .or_else(|| Some(USUAL.to_string()));
@@ -724,7 +737,10 @@ impl Facts {
             format!("Ticker: {}", self.ticker),
             format!("Last finished day: {}", self.last_bar),
             format!("Close: {:.2}", self.close),
-            format!("Bias: {}", self.bias.bias().to_lowercase()),
+            format!(
+                "Picture: {}. This describes past prices and is not a forecast",
+                self.bias.bias().to_lowercase()
+            ),
         ];
         for (index, reason) in self.reasons.iter().enumerate() {
             lines.push(format!("Reason {}: {reason}", index + 1));
@@ -732,11 +748,11 @@ impl Facts {
         lines.push(format!("Best counterargument: {}", self.counter));
         lines.push(match self.wrong {
             Some(wrong) if self.setup.is_ok() => {
-                format!("Price that proves the bullish (long) setup wrong: {wrong:.2}")
+                format!("Price that proves the long setup wrong: {wrong:.2}")
             }
-            Some(wrong) => format!("Price that proves the idea wrong: {wrong:.2}"),
+            Some(wrong) => format!("Price that would change the picture: {wrong:.2}"),
             None => {
-                format!("Price that proves the idea wrong: {MISSING}, as there is no clear bias")
+                format!("Price that would change the picture: {MISSING}, as it is mixed")
             }
         });
         lines.push(format!("Trend: {}", self.trend.trend().to_lowercase()));
@@ -759,8 +775,10 @@ impl Facts {
         ));
         lines.push(format!(
             "RSI (14): {}",
-            self.rsi
-                .map_or_else(|| MISSING.to_string(), |rsi| format!("{rsi:.1}"))
+            self.rsi.map_or_else(
+                || MISSING.to_string(),
+                |rsi| format!("{rsi:.1}, {}", rsi_meaning(rsi))
+            )
         ));
         lines.push(match self.macd {
             Some(macd) => format!("MACD: {:.2}, signal line {:.2}", macd.line, macd.signal),
@@ -783,7 +801,7 @@ impl Facts {
         match &self.setup {
             Ok(setup) => {
                 lines.push(format!(
-                    "Bullish (long) setup from {}: entry {:.2}, stop {:.2}, target {:.2}, reward:risk {:.2}",
+                    "Long setup from {}: entry {:.2}, stop {:.2}, target {:.2}, reward:risk {:.2}",
                     setup.date, setup.entry, setup.stop, setup.target, setup.reward
                 ));
                 lines.push(format!(
@@ -808,66 +826,35 @@ impl Zone {
     }
 }
 
-/// The numbers in a text as written, without list numbering like `1.`.
-fn numbers(text: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    for line in text.lines() {
-        let letters: Vec<char> = line.chars().collect();
-        let first = letters.iter().position(|letter| letter.is_alphanumeric());
-        let mut index = 0;
-        while index < letters.len() {
-            if !letters[index].is_ascii_digit() {
-                index += 1;
-                continue;
-            }
-            let start = index;
-            let digit = |at: usize| letters.get(at).is_some_and(char::is_ascii_digit);
-            while digit(index)
-                || (matches!(letters.get(index), Some('.' | ',')) && digit(index + 1))
-            {
-                index += 1;
-            }
-            let numbering = Some(start) == first
-                && index - start == 1
-                && matches!(letters.get(index), Some('.' | ')'))
-                && letters.get(index + 1).is_none_or(|next| *next == ' ');
-            if !numbering {
-                found.push(letters[start..index].iter().collect());
-            }
-        }
-    }
-    found
-}
-
-/// Numbers in the reply that are nowhere in the facts. Signs are ignored, as
-/// "down 3.2%" is the same as -3.2%. It can't tell whether a number from the
-/// facts was used for the right thing.
-fn unknown_numbers(reply: &str, facts: &str) -> Vec<String> {
-    let parse = |number: &String| number.replace(',', "").parse::<f64>().ok();
-    let known: Vec<f64> = numbers(facts).iter().filter_map(parse).collect();
-    // The model likes to spell out what SPY is.
-    let reply = reply.replace("S&P 500", "");
-    let mut unknown: Vec<String> = numbers(&reply)
-        .into_iter()
-        .filter(|number| {
-            parse(number)
-                .is_none_or(|value| !known.iter().any(|known| (known - value).abs() < 1e-9))
-        })
-        .collect();
-    unknown.dedup();
-    unknown
-}
-
 /// Has the local model put the facts into words. It gets one more try if it
 /// uses a number that is not in them.
-pub(crate) fn summarize(facts: &Facts) -> Result<Summary, String> {
-    summarize_with(&facts.context(), |messages| {
-        chat_stream(messages, SUMMARY_TOKENS, |_| {}).map_err(|err| err.to_string())
-    })
+pub(crate) fn summarize(purpose: Purpose, facts: &Facts) -> Result<Summary, String> {
+    let sheet = technical_sheet(facts);
+    let check = ProseCheck {
+        sheet: &sheet,
+        subject: &facts.ticker,
+        also: "",
+    };
+    let problems = |text: &str| check.problems(text);
+    let mut summary = summarize_with(&facts.context(), problems, |messages| {
+        chat_stream(purpose, messages, SUMMARY_TOKENS, |_| {}).map_err(|err| err.to_string())
+    })?;
+    let (text, wrong) = check.or_fallback(&summary.text, || technical_plain(facts));
+    summary.text = if wrong.is_empty() {
+        text
+    } else {
+        format!(
+            "In the words of the app, as the model's text did not match the data ({}).\n{text}",
+            wrong.join("; ")
+        )
+    };
+    summary.unknown.clear();
+    Ok(summary)
 }
 
 fn summarize_with(
     facts: &str,
+    problems: impl Fn(&str) -> Vec<String>,
     ask: impl Fn(&[ChatMessage]) -> Result<String, String>,
 ) -> Result<Summary, String> {
     let mut messages = vec![
@@ -875,24 +862,25 @@ fn summarize_with(
         ChatMessage::user(format!("FACTS\n{facts}")),
     ];
     let text = ask(&messages)?;
-    let unknown = unknown_numbers(&text, facts);
+    let unknown = problems(&text);
     if unknown.is_empty() {
         return Ok(Summary { text, unknown });
     }
     messages.push(ChatMessage::assistant(text));
     messages.push(ChatMessage::user(format!(
-        "These numbers are not in the facts: {}. Write the summary again using only numbers \
-copied from the facts.",
+        "These do not match the facts: {}. Write the summary again using only what the facts \
+say, with numbers copied from them.",
         unknown.join(", ")
     )));
     let text = ask(&messages)?;
-    let unknown = unknown_numbers(&text, facts);
+    let unknown = problems(&text);
     Ok(Summary { text, unknown })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::guard::unknown_numbers;
     use std::cell::RefCell;
 
     fn day(text: &str) -> NaiveDate {
@@ -930,6 +918,7 @@ pub(crate) mod tests {
 
     fn history(bars: Vec<DailyBar>, today: &str) -> DailyHistory {
         DailyHistory {
+            splits: None,
             bars,
             today: day(today),
         }
@@ -968,6 +957,26 @@ pub(crate) mod tests {
         let gap = average_true_range(&bars("2026-12-23", &prices)).unwrap();
         assert!((gap - (2.0 * 13.0 + 10.0) / 14.0).abs() < 1e-9);
         assert_eq!(average_true_range(&bars("2026-12-23", &prices[..14])), None);
+    }
+
+    #[test]
+    fn simple_averages_and_volume_use_the_right_days() {
+        let prices: Vec<_> = (1..=30).map(f64::from).map(|c| (c, c, c)).collect();
+        let mut days = bars("2026-12-23", &prices);
+        // The last four closes are 27, 28, 29 and 30.
+        assert_eq!(simple_average(&days, 4), Some(28.5));
+        assert_eq!(simple_average(&days, 30), Some(15.5));
+        assert_eq!(simple_average(&days, 31), None);
+
+        // 19 of the 20 days before the last had 1000 and one had 3000, so the
+        // usual is 1100. Neither the last day nor the 21st before it counts.
+        days[29].volume = Some(2200.0);
+        days[9].volume = Some(3000.0);
+        days[8].volume = Some(1e9);
+        assert_eq!(volume_ratio(&days), Some(2.0));
+        assert_eq!(volume_ratio(&days[..20]), None);
+        days[15].volume = None;
+        assert_eq!(volume_ratio(&days), None);
     }
 
     #[test]
@@ -1152,6 +1161,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_extreme_rsi_is_described_but_does_not_move_the_bias() {
+        assert!(rsi_meaning(70.0).starts_with("overbought"));
+        assert!(rsi_meaning(30.0).starts_with("oversold"));
+        assert!(rsi_meaning(50.0).starts_with("neither"));
+        let with = |rsi| {
+            let mut facts = sample();
+            facts.rsi = rsi;
+            facts.judge(None, true);
+            (facts.bias, facts.reasons, facts.counter)
+        };
+        assert_eq!(with(Some(95.0)), with(None));
+        assert_eq!(with(Some(5.0)), with(None));
+        let mut facts = sample();
+        facts.rsi = Some(82.0);
+        let text = facts.context();
+        assert!(text.contains("RSI (14): 82.0, overbought"));
+        assert!(!text.to_lowercase().contains("bullish"));
+    }
+
+    #[test]
     fn numbers_that_are_not_in_the_facts_are_caught() {
         let facts = "Close: 1234.50\nRSI (14): 61.3\n1-month change: -3.2%\n50-day average: 90.00";
         let check = |reply: &str| unknown_numbers(reply, facts);
@@ -1170,23 +1199,27 @@ pub(crate) mod tests {
         let run = |replies: &[&str]| {
             let replies = RefCell::new(replies.iter());
             let asked = RefCell::new(Vec::new());
-            let result = summarize_with("Close: 10.00", |messages| {
-                asked
-                    .borrow_mut()
-                    .push(messages.last().unwrap().content.clone());
-                replies
-                    .borrow_mut()
-                    .next()
-                    .map(|reply| reply.to_string())
-                    .ok_or_else(|| "offline".to_string())
-            });
+            let result = summarize_with(
+                "Close: 10.00",
+                |text| unknown_numbers(text, "Close: 10.00"),
+                |messages| {
+                    asked
+                        .borrow_mut()
+                        .push(messages.last().unwrap().content.clone());
+                    replies
+                        .borrow_mut()
+                        .next()
+                        .map(|reply| reply.to_string())
+                        .ok_or_else(|| "offline".to_string())
+                },
+            );
             (result, asked.into_inner())
         };
         let (first, asked) = run(&["Closed at 10.00"]);
         assert!(first.unwrap().unknown.is_empty() && asked.len() == 1);
         let (second, asked) = run(&["Closed at 11", "Closed at 10"]);
         assert_eq!(second.unwrap().text, "Closed at 10");
-        assert!(asked[1].contains("not in the facts: 11."));
+        assert!(asked[1].contains("not match the facts: 11."));
         let (failed, _) = run(&["Closed at 11", "Closed at 12"]);
         assert_eq!(failed.unwrap().unknown, ["12"]);
         assert_eq!(run(&[]).0, Err("offline".to_string()));
@@ -1212,7 +1245,7 @@ pub(crate) mod tests {
             match analyze(&ticker, &history, Some(&spy), Earnings::Unverified) {
                 Ok(facts) => {
                     println!("== {}\nnotes {:?}\n", facts.context(), facts.notes);
-                    println!("{:#?}\n", summarize(&facts));
+                    println!("{:#?}\n", summarize(Purpose::User, &facts));
                 }
                 Err(err) => println!("== {ticker}: {err}\n"),
             }

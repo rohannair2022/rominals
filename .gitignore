@@ -39,3 +39,6 @@ Cargo.lock
 .env
 .env.*
 .venv-mlx
+/MISSION.md
+/.mission/
+/.claude/worktrees/

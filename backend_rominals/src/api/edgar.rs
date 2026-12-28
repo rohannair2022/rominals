@@ -2,11 +2,18 @@
 //! each company. EDGAR's feed of all companies is not used: it is mostly
 //! funds, trusts and small companies.
 
+use super::net::http;
 use super::news::NewsItem;
+use super::news_store::state_dir;
 use crate::alerts::significance::ai_company;
+use crate::fundamentals::CompanyFacts;
 use chrono::DateTime;
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
 use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Stands for every AI company in a `feeds.txt` line.
 const PLACEHOLDER: &str = "{AI}";
@@ -52,6 +59,21 @@ const COMPANIES: [(&str, u32); 35] = [
     ("VST", 1692819),
     ("GEV", 1996810),
 ];
+
+/// More companies whose accounts can be read. Not in the list above, which
+/// also decides whose filings are news.
+const OTHERS: [(&str, u32); 4] = [
+    ("JPM", 19617),
+    ("KO", 21344),
+    ("RIVN", 1874178),
+    ("RY", 1000275),
+];
+
+const FACTS: &str = "https://data.sec.gov/api/xbrl/companyfacts/CIK";
+/// Accounts change a few times a year.
+const FACTS_KEPT_SECONDS: i64 = 24 * 60 * 60;
+/// After a refusal the SEC is left alone for this long.
+const PAUSE_SECONDS: i64 = 60 * 60;
 
 /// Forms that report something new, and what they are. Left out are the
 /// routine ones, such as insider trades, banks' notes and proxies.
@@ -198,6 +220,115 @@ fn subject(items: &str) -> Option<String> {
     (!subjects.is_empty()).then(|| subjects.join(", "))
 }
 
+/// The SEC's number for a ticker, for the companies the app knows.
+pub fn company_number(ticker: &str) -> Option<u32> {
+    COMPANIES
+        .iter()
+        .chain(&OTHERS)
+        .find(|(known, _)| known.eq_ignore_ascii_case(ticker))
+        .map(|(_, cik)| *cik)
+}
+
+/// A company's accounts and how old the saved copy is.
+#[derive(Clone, Debug)]
+pub struct SavedFacts {
+    pub(crate) facts: CompanyFacts,
+    pub(crate) age_seconds: i64,
+    /// Why an old copy is used, if it is.
+    pub(crate) stale_because: Option<String>,
+}
+
+/// A company's accounts from the SEC, at most once a day for each; a copy is
+/// kept in the state folder. Blocks for some seconds the first time, so never
+/// call it from the thread that draws.
+pub fn company_facts(ticker: &str) -> Result<SavedFacts, String> {
+    static REFUSED_AT: AtomicI64 = AtomicI64::new(0);
+    let cik = company_number(ticker)
+        .ok_or_else(|| format!("{ticker} is not in the list of SEC company numbers"))?;
+    let now = seconds(SystemTime::now());
+    load_facts(&state_dir().join("companyfacts"), cik, now, |url| {
+        if now - REFUSED_AT.load(Ordering::Relaxed) < PAUSE_SECONDS {
+            return Err("the SEC refused a request within the last hour".to_string());
+        }
+        let response = http()
+            .get(url)
+            .header(reqwest::header::USER_AGENT, super::feeds::user_agent())
+            .timeout(Duration::from_secs(60))
+            .send()
+            .map_err(|err| format!("the SEC can't be reached: {}", err.without_url()))?;
+        match response.status() {
+            StatusCode::OK => response
+                .bytes()
+                .map(|body| body.to_vec())
+                .map_err(|err| format!("the SEC's answer broke off: {}", err.without_url())),
+            StatusCode::NOT_FOUND => Err("the SEC has no accounts for it".to_string()),
+            status => {
+                if matches!(status.as_u16(), 403 | 429) {
+                    REFUSED_AT.store(now, Ordering::Relaxed);
+                }
+                Err(format!("the SEC answered {}", status.as_u16()))
+            }
+        }
+    })
+}
+
+fn seconds(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64)
+}
+
+/// From the saved copy while it is new enough, else from `get`; and from an
+/// old copy when that fails.
+fn load_facts(
+    folder: &Path,
+    cik: u32,
+    now: i64,
+    get: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+) -> Result<SavedFacts, String> {
+    let path = folder.join(format!("CIK{cik:010}.json"));
+    let saved = || {
+        let age = now - seconds(fs::metadata(&path).ok()?.modified().ok()?);
+        let facts = CompanyFacts::parse(&fs::read(&path).ok()?).ok()?;
+        Some((facts, age.max(0)))
+    };
+    let old = saved();
+    if let Some((facts, age_seconds)) = &old
+        && *age_seconds < FACTS_KEPT_SECONDS
+    {
+        return Ok(SavedFacts {
+            facts: facts.clone(),
+            age_seconds: *age_seconds,
+            stale_because: None,
+        });
+    }
+    let fetched = get(&format!("{FACTS}{cik:010}.json")).and_then(|body| {
+        // An error page must never replace a good copy.
+        let facts = CompanyFacts::parse(&body)?;
+        Ok((facts, body))
+    });
+    match (fetched, old) {
+        (Ok((facts, body)), _) => {
+            // Another copy of the app may be reading, so it is swapped in
+            // whole. Without a saved copy it is only fetched again.
+            let part = folder.join(format!("CIK{cik:010}.{}.part", std::process::id()));
+            let _ = fs::create_dir_all(folder)
+                .and_then(|()| fs::write(&part, body))
+                .and_then(|()| fs::rename(&part, &path));
+            Ok(SavedFacts {
+                facts,
+                age_seconds: 0,
+                stale_because: None,
+            })
+        }
+        (Err(reason), Some((facts, age_seconds))) => Ok(SavedFacts {
+            facts,
+            age_seconds,
+            stale_because: Some(reason),
+        }),
+        (Err(reason), None) => Err(reason),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +396,45 @@ mod tests {
         assert!(!is_any_company(&from(
             "https://www.sec.gov/news/pressreleases.rss"
         )));
+    }
+    #[test]
+    fn accounts_are_fetched_once_a_day_and_an_old_copy_beats_none() {
+        let folder = std::env::temp_dir().join(format!("rominals-facts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let body = br#"{"cik": 21344, "entityName": "Test", "facts": {}}"#;
+        let now = seconds(SystemTime::now());
+        let refused = |_: &str| Err("the SEC answered 403".to_string());
+
+        assert_eq!(
+            load_facts(&folder, 21344, now, refused).unwrap_err(),
+            "the SEC answered 403"
+        );
+        let first = load_facts(&folder, 21344, now, |url| {
+            assert_eq!(
+                url,
+                "https://data.sec.gov/api/xbrl/companyfacts/CIK0000021344.json"
+            );
+            Ok(body.to_vec())
+        });
+        assert_eq!(first.unwrap().facts.name, "Test");
+        // Within a day nothing is asked.
+        let again = load_facts(&folder, 21344, now + 3_600, |_| panic!("not needed")).unwrap();
+        assert!(again.stale_because.is_none() && again.age_seconds >= 3_500);
+        // Later a refusal or an error page leaves the old copy.
+        let later = now + 3 * FACTS_KEPT_SECONDS;
+        let old = load_facts(&folder, 21344, later, refused).unwrap();
+        assert_eq!(old.stale_because.as_deref(), Some("the SEC answered 403"));
+        assert!(old.age_seconds > 2 * FACTS_KEPT_SECONDS);
+        let old = load_facts(&folder, 21344, later, |_| Ok(b"<html>".to_vec())).unwrap();
+        assert!(old.stale_because.is_some());
+        assert_eq!(old.facts.name, "Test");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn known_tickers_have_a_company_number() {
+        assert_eq!(company_number("msft"), Some(789019));
+        assert_eq!(company_number("KO"), Some(21344));
+        assert_eq!(company_number("SPY"), None);
     }
 }

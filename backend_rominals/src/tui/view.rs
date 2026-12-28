@@ -1,17 +1,23 @@
 use super::analysts_tab;
 use super::candles;
 use super::datasets::{dataset_lines, prose_lines, short_title, wrap};
+use super::evidence_tab;
 use super::indicators::{self, Curve, Overlay, Verdict};
+use super::journal_tab;
+use super::palette;
+use super::portfolio_tab;
 use super::radar;
 use super::state::{App, MARKET_MOVERS_TITLE, MainTab, SummaryStatus};
 use super::technical;
 use super::theme::{self, AMBER, DIM, DOWN, UP, VALUE, YELLOW};
+use super::valuation_tab;
 use super::watchlist;
 use crate::api::fmp::DAILY_CALLS;
 use crate::api::google_news;
 use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE};
 use crate::api::ninjas;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
+use crate::evalstats::{Signal, evidence_for};
 use crate::forecast::Forecast;
 use crate::quant::{Outlook, RANGE_DAYS};
 use chrono::{Local, TimeZone, Utc};
@@ -185,6 +191,15 @@ fn range_line(
     Line::from(spans)
 }
 
+/// `45s`, `12m` or `3h`.
+fn age_text(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        _ => format!("{}h", seconds / 3600),
+    }
+}
+
 fn quote_strip_columns(meta: &Meta, range: CandleRange) -> [Vec<Line<'static>>; 3] {
     let mut details = vec![display_name(meta)];
     details.extend(meta.full_exchange_name.clone());
@@ -203,6 +218,13 @@ fn quote_strip_columns(meta: &Meta, range: CandleRange) -> [Vec<Line<'static>>; 
             change_style(meta),
         ),
     ];
+    // First, so that a narrow screen can't cut it off.
+    if let Some(age) = meta.stale_seconds {
+        headline.insert(
+            0,
+            Span::styled(format!("STALE {} ", age_text(age)), theme::bold(DOWN)),
+        );
+    }
     if !daily {
         headline.push(dim(format!("  {}", range.title_label().to_uppercase())));
     }
@@ -339,7 +361,7 @@ fn range_menu(app: &App) -> Line<'static> {
 /// The GOOD, MIXED or BAD verdict, its reasons and the candles it is about.
 /// Uses the same candles as entry setups where there are any, so that the two
 /// agree and a change of candle size on the chart can't blank it.
-pub(super) fn verdict(app: &App) -> Option<(Span<'static>, String, &'static str)> {
+pub(super) fn verdict(app: &App) -> Option<(Vec<Span<'static>>, String, &'static str)> {
     let finished = candles::finished(&app.yahoo_candles, app.yahoo_range);
     let size = match app.yahoo_range {
         CandleRange::Day => "2 min candles",
@@ -349,21 +371,32 @@ pub(super) fn verdict(app: &App) -> Option<(Span<'static>, String, &'static str)
     let candles = finished.as_deref().unwrap_or(&app.yahoo_candles);
     let (verdict, reasons) = indicators::verdict(candles)?;
     let (text, color) = match verdict {
-        Verdict::Good => (" GOOD ", UP),
-        Verdict::Bad => (" BAD ", DOWN),
-        Verdict::Mixed => (" MIXED ", YELLOW),
+        Verdict::Good => ("GOOD", UP),
+        Verdict::Bad => ("BAD", DOWN),
+        Verdict::Mixed => ("MIXED", YELLOW),
     };
-    Some((Span::styled(text, theme::block(color)), reasons, size))
+    // Measured on daily candles only.
+    let signal = match (app.yahoo_range, verdict) {
+        (CandleRange::Year, Verdict::Bad) => Signal::VerdictBad,
+        (CandleRange::Year, _) => Signal::VerdictGood,
+        _ => Signal::Intraday,
+    };
+    let shown = vec![
+        Span::styled(text, theme::bold(color)),
+        evidence_tab::tag(signal),
+    ];
+    Some((shown, reasons, size))
 }
 
 fn verdict_line(app: &App) -> Line<'static> {
     match verdict(app) {
-        Some((verdict, reasons, size)) => Line::from(vec![
-            label("TA "),
-            verdict,
-            value(format!(" {reasons}")),
-            dim(format!("  ({size})")),
-        ]),
+        Some((verdict, reasons, size)) => {
+            let mut spans = vec![label("TA ")];
+            spans.extend(verdict);
+            spans.push(value(format!("  {reasons}")));
+            spans.push(dim(format!("  ({size})")));
+            Line::from(spans)
+        }
         None => Line::from(dim("TA  Not enough candles yet")),
     }
 }
@@ -388,8 +421,8 @@ fn curve_groups(curves: &[Curve]) -> Vec<Group> {
 /// RSI and MACD of the candles on screen, so they change with their size.
 pub(super) fn momentum_groups(candles: &[Candle]) -> Vec<Group> {
     let (text, note, color) = match indicators::latest_rsi(candles) {
-        Some(rsi) if rsi >= 70.0 => (format!("{rsi:.0}"), " overbought", DOWN),
-        Some(rsi) if rsi <= 30.0 => (format!("{rsi:.0}"), " oversold", UP),
+        Some(rsi) if rsi >= 70.0 => (format!("{rsi:.0}"), " overbought", YELLOW),
+        Some(rsi) if rsi <= 30.0 => (format!("{rsi:.0}"), " oversold", YELLOW),
         Some(rsi) => (format!("{rsi:.0}"), " neutral", DIM),
         None => ("-".to_string(), "", DIM),
     };
@@ -458,7 +491,7 @@ pub(super) fn outlook_groups(outlook: &Outlook) -> Vec<Group> {
     groups.push(vec![
         label(format!("{RANGE_DAYS}D ")),
         value(format!("{low:.2}-{high:.2}")),
-        dim(" 9 in 10"),
+        dim(" about 9 in 10"),
     ]);
     if let Some(odds) = outlook.odds {
         let verdict = match odds.verdict {
@@ -876,7 +909,9 @@ fn forecast_lines(forecast: &Forecast, now: Option<f64>, width: usize) -> Vec<Li
                 "ANALYSTS",
                 target.average,
                 Some((target.low, target.high)),
-                "lowest-highest",
+                &target
+                    .firms_text()
+                    .unwrap_or_else(|| "lowest-highest".to_string()),
             ),
             Err(reason) => missing("ANALYSTS", &format!("No price target: {reason}")),
         },
@@ -885,13 +920,18 @@ fn forecast_lines(forecast: &Forecast, now: Option<f64>, width: usize) -> Vec<Li
                 "FUNDAMENTALS",
                 estimate.price,
                 estimate.range,
-                "about 8 in 10",
+                forecast.validation.label(),
             ),
-            None => missing("FUNDAMENTALS", "Not enough earnings or sales estimates"),
+            None => missing("FUNDAMENTALS", "Not enough estimates or price history"),
         },
     ];
     if let Some(combined) = forecast.combined() {
-        lines.push(row("AVERAGE", combined, None, ""));
+        lines.push(row(
+            "AVERAGE",
+            combined,
+            forecast.combined_range(),
+            forecast.validation.label(),
+        ));
     }
     if let Some(ratings) = forecast.ratings {
         lines.push(Line::from(vec![
@@ -911,7 +951,7 @@ fn forecast_lines(forecast: &Forecast, now: Option<f64>, width: usize) -> Vec<Li
     if let Some(estimate) = &forecast.estimate {
         add(&format!("Fundamentals: {}.", estimate.why), VALUE);
         add(
-            "A rough guide: in past tests it was typically 15% off after a year.",
+            &format!("Not validated. {}", forecast.validation.reason()),
             DIM,
         );
     }
@@ -1017,28 +1057,33 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
         SummaryStatus::Ready => " AI SUMMARY (READY) ",
         SummaryStatus::Failed(_) => " AI SUMMARY (FAILED) ",
     };
-    let tab = |title: &'static str, tab: MainTab| {
+    // The full names, and the ones for a screen too narrow for them.
+    let tabs = [
+        (MainTab::Market, " OVERVIEW ", " OV "),
+        (MainTab::Watchlist, " WATCHLIST ", " WL "),
+        (MainTab::Technical, technical::tab_title(app), " TA "),
+        (MainTab::Analysts, " ANALYSTS ", " ANR "),
+        (MainTab::Radar, " RADAR ", " RADAR "),
+        (MainTab::Portfolio, " PORTFOLIO ", " PORT "),
+        (MainTab::Journal, " JOURNAL ", " JRNL "),
+        (MainTab::Valuation, " VALUATION ", " VAL "),
+        (MainTab::Screener, " SCREENER ", " SCR "),
+        (MainTab::Evidence, " EVIDENCE ", " EVID "),
+        (MainTab::Summary, summary_title, " AI "),
+    ];
+    let full: usize = tabs.iter().map(|(_, title, _)| title.len() + 1).sum();
+    let mut line = Line::default();
+    for (tab, title, short) in tabs {
         let style = if app.active_tab == tab {
             theme::block(VALUE)
         } else {
             theme::bold(VALUE)
         };
-        Span::styled(title, style)
-    };
-    let mut line = Line::from(vec![
-        Span::raw(" "),
-        tab(" OVERVIEW ", MainTab::Market),
-        Span::raw(" "),
-        tab(" WATCHLIST ", MainTab::Watchlist),
-        Span::raw(" "),
-        tab(technical::tab_title(app), MainTab::Technical),
-        Span::raw(" "),
-        tab(" ANALYSTS ", MainTab::Analysts),
-        Span::raw(" "),
-        tab(" RADAR ", MainTab::Radar),
-        Span::raw(" "),
-        tab(summary_title, MainTab::Summary),
-    ]);
+        line.spans.push(Span::raw(" "));
+        let fits = full <= usize::from(area.width);
+        line.spans
+            .push(Span::styled(if fits { title } else { short }, style));
+    }
     if let Some(ticker) = app.unseen_moves.last()
         && let Some(stock_move) = app.watch_moves.get(ticker)
     {
@@ -1063,17 +1108,23 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             "%d %b"
         };
-        let now = Local::now();
         let time = Local
             .timestamp_opt(setup.timestamp, 0)
             .single()
             .map_or_else(String::new, |time| time.format(format).to_string());
-        // Swaps colour every second, to stand out from the other buttons.
-        let color = if now.timestamp() % 2 == 0 { UP } else { YELLOW };
+        let signal = match app.yahoo_range {
+            CandleRange::Year => Signal::Entry,
+            _ => Signal::Intraday,
+        };
+        // Plain text, unlike the buttons: it was no better than any moment.
         line.spans.push(Span::raw("  "));
         line.spans.push(Span::styled(
-            format!(" ▲ TA ENTRY SETUP  {:.2} at {time} ", setup.price),
-            theme::block(color),
+            format!(
+                "▲ TA ENTRY SETUP {:.2} at {time}, {}",
+                setup.price,
+                evidence_for(signal).grade.label()
+            ),
+            theme::fg(VALUE),
         ));
     }
     if app.new_movers > 0 {
@@ -1095,6 +1146,9 @@ fn render_menu_bar(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn status_line(app: &App) -> Line<'static> {
+    if let Some(notice) = &app.notice {
+        return Line::styled(format!(" {notice}"), theme::fg(UP));
+    }
     if app.analysis_loading {
         return Line::styled(
             format!(" LOADING  AI summary: {}", summary_status_text(app)),
@@ -1118,9 +1172,12 @@ fn status_line(app: &App) -> Line<'static> {
         .skip(1)
         .any(|dataset| dataset.content.is_some() && !dataset.is_error);
     let mut spans = Vec::new();
+    let stale = app.quote.as_ref().and_then(|meta| meta.stale_seconds);
     for (name, ready) in [("YAHOO", app.quote.is_some()), ("FINNHUB", finnhub_ready)] {
         spans.push(label(format!(" {name} ")));
-        spans.push(if ready {
+        spans.push(if let Some(age) = stale.filter(|_| name == "YAHOO") {
+            Span::styled(format!("stale {} ", age_text(age)), theme::fg(DOWN))
+        } else if ready {
             Span::styled("ready ", theme::fg(UP))
         } else {
             dim("waiting ")
@@ -1142,9 +1199,9 @@ fn status_line(app: &App) -> Line<'static> {
     }
     if let Some(left) = app.ninjas_calls_left {
         spans.push(label("  NINJAS "));
-        let color = if left > 20 { UP } else { YELLOW };
+        let color = if left > 300 { UP } else { YELLOW };
         spans.push(Span::styled(
-            format!("{left}/{} calls left", ninjas::DAILY_CALLS),
+            format!("{left}/{} left this month", ninjas::MONTHLY_CALLS),
             theme::fg(color),
         ));
     }
@@ -1158,24 +1215,22 @@ fn status_line(app: &App) -> Line<'static> {
 }
 
 fn key_line() -> Line<'static> {
-    let mut spans = vec![Span::styled(" ENTER ", theme::block(UP)), value(" Go  ")];
-    for (key, action) in [
-        ("CTRL+T", "Overview / AI"),
-        ("CTRL+S", "Technical"),
-        ("CTRL+B", "Analysts"),
-        ("CTRL+G", "Radar"),
-        ("CTRL+L", "Watchlist"),
-        ("CTRL+R", "Refresh"),
+    // Quitting and finding the rest come first: a narrow screen cuts the end.
+    let mut spans = vec![
+        Span::styled(" ENTER ", theme::block(UP)),
+        value(" Go  "),
+        Span::styled(" ESC ", theme::block(DOWN)),
+        value(" Quit  "),
+    ];
+    let on_every_screen = [
         ("CTRL+D W M Y A", "Range"),
-        ("CTRL+E", "Lines"),
         ("TAB", "Data"),
         ("↑ ↓", "Scroll"),
-    ] {
+    ];
+    for (key, action) in palette::key_line_commands().chain(on_every_screen) {
         spans.push(Span::styled(format!(" {key} "), theme::block(YELLOW)));
         spans.push(value(format!(" {action}  ")));
     }
-    spans.push(Span::styled(" ESC ", theme::block(DOWN)));
-    spans.push(value(" Quit"));
     Line::from(spans)
 }
 
@@ -1203,14 +1258,21 @@ pub(super) fn draw_ui(frame: &mut Frame, app: &App) {
         MainTab::Technical => technical::render_tab(frame, app, body),
         MainTab::Analysts => analysts_tab::render_tab(frame, app, body),
         MainTab::Radar => radar::render_tab(frame, app, body),
+        MainTab::Portfolio => portfolio_tab::render_tab(frame, app, body),
+        MainTab::Journal => journal_tab::render_tab(frame, app, body),
+        MainTab::Evidence => evidence_tab::render_tab(frame, app, body),
+        MainTab::Valuation => valuation_tab::render_tab(frame, app, body),
+        MainTab::Screener => super::screener_tab::render_tab(frame, app, body),
         MainTab::Summary => render_summary_tab(frame, app, body),
     }
     frame.render_widget(Paragraph::new(status_line(app)), status);
     frame.render_widget(Paragraph::new(key_line()), keys);
+    palette::render(frame, app);
+    app.theme.apply(frame.buffer_mut());
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn screen_at(app: &App, width: u16, height: u16) -> String {
@@ -1260,9 +1322,17 @@ mod tests {
             assert!(screen.contains("PRICE FORECAST  12 MONTHS"), "{screen}");
             assert!(screen.contains("130.00    +30%  90.00-160.00 lowest-highest"));
             assert!(screen.contains("30 buy  8 hold  2 sell"));
+            assert!(screen.contains("not validated"), "{screen}");
         }
         let screen = screen_at(&app, 160, 45);
         assert!(screen.contains("AVERAGE") && screen.contains("steady"));
+
+        if let Ok(target) = &mut app.forecast.as_mut().unwrap().target {
+            target.firms = Some(2);
+        }
+        let screen = screen_at(&app, 160, 45);
+        assert!(screen.contains("90.00-160.00 latest of 2 firms, 90 days"));
+        assert!(!screen.contains("AVERAGE"));
 
         app.forecast.as_mut().unwrap().target = Err("not in the free FMP plan".to_string());
         let screen = screen_at(&app, 160, 45);
@@ -1276,6 +1346,15 @@ mod tests {
         assert!(!screen_at(&app, 160, 40).contains("calls left"));
         app.fmp_calls_left = Some(236);
         assert!(screen_at(&app, 160, 40).contains("FMP 236/250 calls left"));
+    }
+
+    #[test]
+    fn ninjas_calls_are_shown_for_the_month() {
+        let app = App {
+            ninjas_calls_left: Some(2905),
+            ..App::default()
+        };
+        assert!(screen_at(&app, 160, 40).contains("NINJAS 2905/3000 left this month"));
     }
 
     #[test]
@@ -1314,7 +1393,9 @@ mod tests {
         });
         // Too narrow for the technical panel, so it is above the chart.
         let narrow = screen_at(&app, 150, 50);
-        assert!(narrow.contains("DAILY ±1.8% usual  CALM 92% sure  5D 181.00-205.50 9 in 10"));
+        assert!(
+            narrow.contains("DAILY ±1.8% usual  CALM 92% sure  5D 181.00-205.50 about 9 in 10")
+        );
         app.overlay = Overlay::Off;
         assert!(!screen_at(&app, 150, 50).contains("CALM"));
         app.technical = Some(Ok(crate::technical::tests::sample()));
@@ -1362,13 +1443,13 @@ mod tests {
         let minutes: Vec<f64> = closes.iter().flat_map(|close| [*close; 2]).collect();
         app.yahoo_candles = flat_candles(&minutes[..142]);
         let good = screen_at(&app, 150, 50);
-        assert!(good.contains("TA  GOOD  trend up, momentum up  (2 min candles)"));
+        assert!(good.contains("TA GOOD  UNTESTED  trend up, momentum up  (2 min candles)"));
         let beside = screen_at(&app, 300, 50);
-        assert!(beside.contains("RIGHT NOW     GOOD  2 min candles"));
+        assert!(beside.contains("RIGHT NOW    GOOD  UNTESTED  2 min candles"));
     }
 
     /// A stock that is trading now: calm, then falling fast if `falling`.
-    fn trading(falling: bool) -> App {
+    pub(in crate::tui) fn trading(falling: bool) -> App {
         let now = Utc::now().timestamp();
         let count = 200_i64;
         let price = |minute: i64| {
@@ -1451,7 +1532,7 @@ mod tests {
         let screen = screen_at(&app, 237, 56);
         for text in [
             "TECHNICALS",
-            "DAILY BIAS",
+            "DAILY CHART",
             "WALL STREET  BUY RATINGS",
             "TARGET 130.00",
             "30 buy  8 hold  2 sell",
@@ -1732,5 +1813,29 @@ mod tests {
 
         let narrow = strip(40);
         assert!(narrow.contains("+5.00 (+5.26%)") && !narrow.contains("52 WK"));
+    }
+
+    #[test]
+    fn an_old_quote_is_marked_with_its_age_on_a_small_screen() {
+        let screen = |stale_seconds| {
+            let app = App {
+                active_ticker: Some("AAPL".to_string()),
+                quote: Some(Meta {
+                    stale_seconds,
+                    ..sample_meta()
+                }),
+                ..App::default()
+            };
+            let backend = ratatui::backend::TestBackend::new(80, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|frame| draw_ui(frame, &app)).unwrap();
+            terminal.backend().to_string()
+        };
+        let old = screen(Some(75));
+        assert!(old.contains("STALE 1m AAPL  100.00") && old.contains("stale 1m"));
+        let new = screen(None);
+        assert!(!new.to_lowercase().contains("stale"));
+        assert_eq!(age_text(59), "59s");
+        assert_eq!(age_text(7200), "2h");
     }
 }

@@ -1,15 +1,23 @@
 use super::candles;
+use super::health::Health;
 use super::indicators::{self, EntrySetup, Overlay};
+use super::palette::Popup;
+use super::theme::Theme;
+use super::valuation_tab::Valued;
 use crate::analysts::{Rating, Update};
-use crate::api::finnhub::{FinnhubSnapshot, finnhub_dataset_titles};
+use crate::api::finnhub::{FinnhubDatasetSnapshot, finnhub_dataset_titles};
 use crate::api::google_news::{Story, key_words, same_story};
 use crate::api::mlx::worker_section_titles;
 use crate::api::news::{MARKET_NEWS_TITLE, NewsItem};
 use crate::api::news_store::clean_url;
 use crate::api::ninjas::Panels;
 use crate::api::yahoo::{Candle, CandleRange, Meta};
+use crate::export::{self, Table};
+use crate::exposure::WhatIf;
 use crate::forecast::Forecast;
+use crate::holdings::{Change, Report};
 use crate::quant::Outlook;
+use crate::screener::{Filter, Screen};
 use crate::technical::{Facts, Summary};
 use crate::watch::notes::ChartNote;
 use crate::watch::{MAX_TICKERS, StockMove, WatchEvent, WatchQuote};
@@ -49,6 +57,11 @@ pub(crate) enum MainTab {
     Technical,
     Analysts,
     Radar,
+    Portfolio,
+    Journal,
+    Evidence,
+    Valuation,
+    Screener,
     Summary,
 }
 
@@ -143,6 +156,37 @@ pub(crate) struct App {
     pub(crate) chart_notes: Vec<ChartNote>,
     /// The quote refresh under way, so that slow ones don't pile up.
     pub(crate) quote_in_flight: Option<(String, CandleRange)>,
+    /// The user's positions; `None` until the tab is first opened.
+    pub(crate) portfolio: Option<Result<Report, String>>,
+    pub(crate) trade_selected: usize,
+    pub(crate) journal_scroll: u16,
+    pub(crate) evidence_scroll: u16,
+    pub(crate) valuation_scroll: u16,
+    /// The watchlist's figures; `None` until they are worked out.
+    pub(crate) screen: Option<Screen>,
+    pub(crate) screen_filter: Filter,
+    pub(crate) screen_selected: usize,
+    /// The last stock valued, or why it wasn't.
+    pub(crate) valuation: Option<(String, Result<Valued, String>)>,
+    /// The stock whose accounts are being read.
+    pub(crate) valuation_asked: Option<String>,
+    /// Delete was pressed once on this trade.
+    pub(crate) trade_to_remove: Option<i64>,
+    /// Set by the keys; the main loop passes them to the book.
+    pub(crate) book_changes: Vec<Change>,
+    pub(crate) theme: Theme,
+    /// Settings that are misspelled or can't be used.
+    pub(crate) setting_problems: Vec<String>,
+    /// The last trade that was only tried.
+    pub(crate) what_if: Option<WhatIf>,
+    pub(crate) health: Health,
+    /// Good news for the status line, until the next key.
+    pub(crate) notice: Option<String>,
+    /// Stocks looked at, oldest first, and the one on screen among them.
+    pub(crate) trail: Vec<String>,
+    pub(crate) trail_at: usize,
+    /// The palette or the help, over everything else.
+    pub(crate) popup: Popup,
     pub(crate) error: Option<String>,
 }
 
@@ -223,6 +267,26 @@ impl Default for App {
             unseen_moves: Vec::new(),
             chart_notes: Vec::new(),
             quote_in_flight: None,
+            portfolio: None,
+            trade_selected: 0,
+            journal_scroll: 0,
+            evidence_scroll: 0,
+            valuation_scroll: 0,
+            screen: None,
+            screen_filter: Filter::default(),
+            screen_selected: 0,
+            valuation: None,
+            valuation_asked: None,
+            trade_to_remove: None,
+            book_changes: Vec::new(),
+            theme: Theme::Dark,
+            setting_problems: Vec::new(),
+            what_if: None,
+            health: Health::default(),
+            notice: None,
+            trail: Vec::new(),
+            trail_at: 0,
+            popup: Popup::None,
             error: None,
         }
     }
@@ -350,7 +414,11 @@ impl App {
     /// the bell should ring for a new one.
     pub(crate) fn update_entry_setup(&mut self, now: i64) -> bool {
         const QUIET_SECONDS: i64 = 10 * 60;
-        let current = self.yahoo_range != CandleRange::Day || self.is_live(now);
+        let fresh = self
+            .quote
+            .as_ref()
+            .is_none_or(|meta| meta.stale_seconds.is_none());
+        let current = fresh && (self.yahoo_range != CandleRange::Day || self.is_live(now));
         self.entry_setup = candles::finished(&self.yahoo_candles, self.yahoo_range)
             .filter(|_| current)
             .and_then(|finished| indicators::entry_setup(&finished));
@@ -390,28 +458,217 @@ impl App {
             .retain(|point| point.timestamp_ms >= cutoff);
     }
 
+    /// Remembers a stock for the way back. Going somewhere new from the middle
+    /// of the trail drops what was ahead, as in a browser.
+    pub(crate) fn visit(&mut self, ticker: &str) {
+        const LONGEST: usize = 50;
+        if self.trail.get(self.trail_at).is_some_and(|t| t == ticker) {
+            return;
+        }
+        self.trail.truncate(self.trail_at + 1);
+        self.trail.push(ticker.to_string());
+        if self.trail.len() > LONGEST {
+            self.trail.remove(0);
+        }
+        self.trail_at = self.trail.len() - 1;
+    }
+
+    /// The stock one step along the trail, if there is one that way.
+    pub(crate) fn step_trail(&mut self, forward: bool) -> Option<String> {
+        let to = if forward {
+            self.trail_at + 1
+        } else {
+            self.trail_at.checked_sub(1)?
+        };
+        let ticker = self.trail.get(to)?.clone();
+        self.trail_at = to;
+        Some(ticker)
+    }
+
+    pub(crate) fn trades(&self) -> &[crate::portfolio::Trade] {
+        match &self.portfolio {
+            Some(Ok(report)) => &report.trades,
+            _ => &[],
+        }
+    }
+
+    /// A refused change is reported without losing the positions on screen.
+    pub(crate) fn set_portfolio(&mut self, result: Result<Report, String>) {
+        match result {
+            Err(problem) if matches!(self.portfolio, Some(Ok(_))) => self.error = Some(problem),
+            Ok(mut report) => {
+                if report.what_if.is_some() || report.trades.as_slice() != self.trades() {
+                    self.what_if = report.what_if.take();
+                }
+                self.portfolio = Some(Ok(report));
+            }
+            result => self.portfolio = Some(result),
+        }
+        self.trade_to_remove = None;
+        self.trade_selected = self
+            .trade_selected
+            .min(self.trades().len().saturating_sub(1));
+    }
+
+    /// Removes the chosen trade when pressed a second time.
+    pub(crate) fn remove_trade(&mut self) {
+        let Some(id) = self.trades().get(self.trade_selected).map(|trade| trade.id) else {
+            return;
+        };
+        if self.trade_to_remove == Some(id) {
+            self.trade_to_remove = None;
+            self.book_changes.push(Change::Remove(id));
+        } else {
+            self.trade_to_remove = Some(id);
+        }
+    }
+
+    /// What `EXPORT` saves: the tables behind the open tab.
+    pub(crate) fn tables(&self) -> Vec<Table> {
+        let day = |at: i64| {
+            let time = chrono::DateTime::from_timestamp(at, 0);
+            json!(time.map(|time| time.to_rfc3339()))
+        };
+        if self.active_tab == MainTab::Screener {
+            let Some(screen) = &self.screen else {
+                return Vec::new();
+            };
+            return vec![self.screen_filter.apply(&screen.stocks).table()];
+        }
+        if matches!(self.active_tab, MainTab::Portfolio | MainTab::Journal) {
+            let Some(Ok(report)) = &self.portfolio else {
+                return Vec::new();
+            };
+            let positions = report.rows.iter().map(|row| {
+                let price = row.price.as_ref().map(|price| price.now);
+                let held = &row.position;
+                vec![
+                    json!(held.ticker),
+                    json!(held.currency),
+                    json!(held.shares),
+                    json!(held.average_cost()),
+                    json!(price),
+                    json!(price.map(|price| price * held.shares)),
+                    json!(price.map(|price| held.gain(price))),
+                    json!(held.realised),
+                ]
+            });
+            let trades = report.trades.iter().map(|trade| {
+                vec![
+                    json!(trade.day.to_string()),
+                    json!(trade.ticker),
+                    json!(trade.shares),
+                    json!(trade.price),
+                    json!(trade.fee),
+                    json!(trade.currency),
+                ]
+            });
+            let theses = report.theses.iter().map(|thesis| {
+                let outcome = thesis.outcome.as_ref();
+                vec![
+                    json!(thesis.draft.ticker),
+                    day(thesis.written_at),
+                    json!(thesis.price),
+                    json!(thesis.draft.thesis),
+                    json!(thesis.draft.catalyst),
+                    json!(thesis.draft.catalyst_day.map(|day| day.to_string())),
+                    json!(thesis.draft.wrong_if),
+                    json!(outcome.map(|outcome| &outcome.text)),
+                    outcome.map_or(Value::Null, |outcome| day(outcome.at)),
+                    json!(outcome.and_then(|outcome| outcome.price)),
+                ]
+            });
+            return vec![
+                Table {
+                    name: "positions".to_string(),
+                    columns: vec![
+                        "ticker",
+                        "currency",
+                        "shares",
+                        "average_cost",
+                        "price",
+                        "value",
+                        "unrealised_gain",
+                        "realised_gain",
+                    ],
+                    rows: positions.collect(),
+                },
+                Table {
+                    name: "trades".to_string(),
+                    columns: vec!["day", "ticker", "shares", "price", "fee", "currency"],
+                    rows: trades.collect(),
+                },
+                Table {
+                    name: "theses".to_string(),
+                    columns: vec![
+                        "ticker",
+                        "written_at",
+                        "price",
+                        "thesis",
+                        "catalyst",
+                        "catalyst_day",
+                        "wrong_if",
+                        "outcome",
+                        "closed_at",
+                        "closed_price",
+                    ],
+                    rows: theses.collect(),
+                },
+            ];
+        }
+        let Some(ticker) = self.active_ticker.as_deref() else {
+            return Vec::new();
+        };
+        if self.yahoo_candles.is_empty() {
+            return Vec::new();
+        }
+        let candles = self.yahoo_candles.iter().map(|candle| {
+            vec![
+                day(candle.timestamp),
+                json!(candle.open),
+                json!(candle.high),
+                json!(candle.low),
+                json!(candle.close),
+            ]
+        });
+        vec![Table {
+            name: format!("{ticker}-prices-{}", self.yahoo_range.tab_label()),
+            columns: vec!["time_utc", "open", "high", "low", "close"],
+            rows: candles.collect(),
+        }]
+    }
+
+    pub(crate) fn export(&mut self) {
+        let tables = self.tables();
+        if tables.is_empty() {
+            self.error = Some("There is nothing to export on this tab yet".to_string());
+            return;
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        match export::save(&tables, &stamp) {
+            Ok(folder) => {
+                self.error = None;
+                self.notice = Some(format!("Saved as CSV and JSON in {}", folder.display()));
+            }
+            Err(err) => self.error = Some(format!("The export failed: {err}")),
+        }
+    }
+
+    /// Opens a tab, or goes back to the overview from it.
+    pub(crate) fn toggle(&mut self, tab: MainTab) {
+        match tab {
+            MainTab::Watchlist => self.toggle_watchlist(),
+            // From any other tab this key has always led to the overview.
+            MainTab::Summary => self.toggle_tab(),
+            _ if self.active_tab == tab => self.active_tab = MainTab::Market,
+            _ => self.active_tab = tab,
+        }
+    }
+
     pub(crate) fn toggle_tab(&mut self) {
         self.active_tab = match self.active_tab {
             MainTab::Market => MainTab::Summary,
             _ => MainTab::Market,
-        };
-    }
-
-    /// Opens the analysts' ratings, or goes back to the overview.
-    pub(crate) fn toggle_analysts(&mut self) {
-        self.active_tab = if self.active_tab == MainTab::Analysts {
-            MainTab::Market
-        } else {
-            MainTab::Analysts
-        };
-    }
-
-    /// Opens the market-wide Radar tab, or goes back to the overview.
-    pub(crate) fn toggle_radar(&mut self) {
-        self.active_tab = if self.active_tab == MainTab::Radar {
-            MainTab::Market
-        } else {
-            MainTab::Radar
         };
     }
 
@@ -431,15 +688,6 @@ impl App {
         self.analysts_status = Some(update.status);
     }
 
-    /// Opens the technical analysis, or goes back to the overview.
-    pub(crate) fn toggle_technical(&mut self) {
-        self.active_tab = if self.active_tab == MainTab::Technical {
-            MainTab::Market
-        } else {
-            MainTab::Technical
-        };
-    }
-
     pub(crate) fn reset_technical(&mut self) {
         self.technical = None;
         self.technical_summary = None;
@@ -454,12 +702,29 @@ impl App {
         };
     }
 
+    /// The stocks that match the filter, in the order shown.
+    pub(crate) fn screened(&self) -> Vec<String> {
+        let Some(screen) = &self.screen else {
+            return Vec::new();
+        };
+        let found = self.screen_filter.apply(&screen.stocks);
+        let passed = found.passed.iter();
+        passed.map(|stock| stock.ticker.clone()).collect()
+    }
+
     /// Scroll position of whichever panel the visible tab scrolls.
     pub(crate) fn active_scroll_mut(&mut self) -> Option<&mut u16> {
         match self.active_tab {
             MainTab::Summary => Some(&mut self.summary.scroll),
             MainTab::Technical => Some(&mut self.technical_scroll),
-            MainTab::Watchlist | MainTab::Analysts | MainTab::Radar => None,
+            MainTab::Journal => Some(&mut self.journal_scroll),
+            MainTab::Evidence => Some(&mut self.evidence_scroll),
+            MainTab::Valuation => Some(&mut self.valuation_scroll),
+            MainTab::Watchlist
+            | MainTab::Analysts
+            | MainTab::Radar
+            | MainTab::Portfolio
+            | MainTab::Screener => None,
             MainTab::Market => self
                 .active_finnhub_dataset_mut()
                 .map(|dataset| &mut dataset.scroll),
@@ -476,11 +741,26 @@ impl App {
                 .min(self.watchlist.len().saturating_sub(1));
             return;
         }
+        if self.active_tab == MainTab::Screener {
+            self.screen_selected = self
+                .screen_selected
+                .saturating_add_signed(rows.into())
+                .min(self.screened().len().saturating_sub(1));
+            return;
+        }
         if self.active_tab == MainTab::Analysts {
             self.analyst_selected = self
                 .analyst_selected
                 .saturating_add_signed(rows.into())
                 .min(self.analysts.len().saturating_sub(1));
+            return;
+        }
+        if self.active_tab == MainTab::Portfolio {
+            self.trade_to_remove = None;
+            self.trade_selected = self
+                .trade_selected
+                .saturating_add_signed(rows.into())
+                .min(self.trades().len().saturating_sub(1));
             return;
         }
         let max = self.scroll_max.get();
@@ -670,21 +950,29 @@ impl App {
         self.new_movers = 0;
     }
 
-    pub(crate) fn apply_finnhub_snapshot(&mut self, snapshot: FinnhubSnapshot) {
-        self.reset_finnhub_datasets();
-        self.fmp_calls_left = snapshot.fmp_calls_left;
-        self.ninjas_calls_left = snapshot.ninjas_calls_left;
-        for (slot, data) in self
+    /// Fills one panel. Market News may already have stories from other
+    /// sources, which are kept.
+    pub(crate) fn apply_dataset(&mut self, data: FinnhubDatasetSnapshot) {
+        let Some(slot) = self
             .finnhub_datasets
             .iter_mut()
             .skip(1)
-            .zip(snapshot.datasets)
-        {
-            slot.title = data.title;
-            slot.content = Some(data.content);
-            slot.is_error = data.is_error;
+            .find(|slot| slot.title == data.title)
+        else {
+            return;
+        };
+        let earlier: Vec<Value> = slot
+            .content
+            .as_deref()
+            .filter(|_| data.title == MARKET_NEWS_TITLE && !slot.is_error)
+            .and_then(|content| serde_json::from_str(content).ok())
+            .unwrap_or_default();
+        if data.is_error && !earlier.is_empty() {
+            return;
         }
-        self.add_news(MARKET_NEWS_TITLE, self.feed_rows.clone(), false);
+        slot.content = Some(data.content);
+        slot.is_error = data.is_error;
+        self.add_news(MARKET_NEWS_TITLE, earlier, false);
     }
 
     pub(crate) fn set_active_finnhub_dataset_index(&mut self, index: usize) {
@@ -770,6 +1058,41 @@ mod tests {
         );
         assert_eq!(headlines(&app).len(), 3);
         assert_eq!(headlines(&app)[0], "Same number, other source");
+    }
+
+    #[test]
+    fn panels_fill_in_any_order_and_keep_what_is_there() {
+        let mut app = App::default();
+        let data = |title: &str, content: &str, is_error| FinnhubDatasetSnapshot {
+            title: title.to_string(),
+            content: content.to_string(),
+            is_error,
+        };
+        let slot = |app: &App, title: &str| {
+            let slot = app.finnhub_datasets.iter().find(|slot| slot.title == title);
+            let slot = slot.unwrap();
+            (slot.content.clone(), slot.is_error)
+        };
+        app.set_market_movers(Ok("[]".to_string()));
+        app.set_active_finnhub_dataset_index(4);
+        app.add_news(
+            MARKET_NEWS_TITLE,
+            vec![json!({"headline": "Oil jumps after pipeline blast", "source": "CNBC"})],
+            false,
+        );
+
+        app.apply_dataset(data("Peers", "[\"AMD\"]", false));
+        assert_eq!(slot(&app, "Peers").0.as_deref(), Some("[\"AMD\"]"));
+        // A failed fetch does not hide the stories that are there.
+        app.apply_dataset(data(MARKET_NEWS_TITLE, "Error: HTTP 500", true));
+        assert!(!slot(&app, MARKET_NEWS_TITLE).1);
+        let finnhub = r#"[{"id": 5, "headline": "Fed cuts rates in surprise move"}]"#;
+        app.apply_dataset(data(MARKET_NEWS_TITLE, finnhub, false));
+        let news = slot(&app, MARKET_NEWS_TITLE).0.unwrap();
+        assert!(news.contains("Oil jumps") && news.contains("Fed cuts"));
+
+        assert_eq!(app.finnhub_datasets[0].content.as_deref(), Some("[]"));
+        assert_eq!(app.active_finnhub_dataset_index, 4);
     }
 
     #[test]
