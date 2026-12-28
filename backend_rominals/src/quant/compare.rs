@@ -352,13 +352,14 @@ fn eval_volatility() {
             100.0 * count as f64 / rows.len() as f64
         };
         println!(
-            "squared move over {label} {:.3} (error {:.3}) | {:.3} | {:.3}; within one usual move {:.1}%, two {:.1}%",
+            "squared move over {label} {:.3} (error {:.3}) | {:.3} | {:.3}; within one usual move {:.1}%, two {:.1}%, three {:.2}%",
             all.0,
             all.0 / all.1,
             first.0,
             second.0,
             within(1.0),
-            within(2.0)
+            within(2.0),
+            within(3.0)
         );
     }
 

@@ -1,9 +1,8 @@
 //! Statistics on a stock's daily prices: how big a normal move is (GARCH and
-//! daily ranges),
-//! whether the market in it is calm or volatile (hidden Markov model), where
-//! the price could be in a week (Monte Carlo) and how often a chart verdict
-//! was followed by a rise (Bayes). The fifth one, the Kalman line, is drawn on
-//! the chart and lives in `tui::indicators`.
+//! daily ranges), whether the market in it is calm or volatile (hidden Markov
+//! model), where the price could be in a week (Monte Carlo) and how often a
+//! chart verdict was followed by a rise (Bayes). The fifth one, the Kalman
+//! line, is drawn on the chart and lives in `tui::indicators`.
 //!
 //! None of these say which way the price will go. No network and no clock here.
 
