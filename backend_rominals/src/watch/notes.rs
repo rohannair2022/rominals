@@ -234,6 +234,7 @@ mod tests {
                 high: close + 0.01,
                 low: close - 0.01,
                 close: *close,
+                volume: None,
             })
             .collect()
     }

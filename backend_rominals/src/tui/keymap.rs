@@ -7,7 +7,7 @@ use crate::api::yahoo::CandleRange;
 use crate::holdings::Change;
 use crate::journal;
 use crate::portfolio::parse_trade;
-use crate::screener::Filter;
+use crate::screener::{Filter, Scope};
 use chrono::Local;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -171,7 +171,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
         Command::Tab(MainTab::Screener),
         "CTRL+F",
         ctrl('f'),
-        "Screener: filter the watchlist",
+        "Screener: filter the whole market or the watchlist",
         &["SCREEN", "SCREENER", "FILTER"],
         None,
     ),
@@ -453,17 +453,25 @@ fn load(ticker: &str, detail: &str) -> Entry {
     }
 }
 
-/// The row for `SCREEN RSI < 40 MONTH > 5`; `SCREEN ALL` drops the filter.
-fn screen_row(query: &str) -> Option<Entry> {
+/// The row for `SCREEN RSI < 40 MONTH > 5`; `SCREEN ALL` drops the filter, and
+/// `SCREEN MARKET ...` looks at every US stock.
+fn screen_row(query: &str, now: Scope) -> Option<Entry> {
     let line = query.strip_prefix("SCREEN ")?.trim();
     let read = match line {
         "ALL" => Ok(Filter::default()),
         line => Filter::parse(line),
     };
     let (filter, label) = match read {
-        Ok(filter) if filter.is_empty() => (Some(filter), "Screen: show every stock".to_string()),
         Ok(filter) => {
-            let label = format!("Screen the watchlist: {}", filter.text());
+            let place = match filter.scope.unwrap_or(now) {
+                Scope::Watchlist => "the watchlist",
+                Scope::Market => "the whole market",
+            };
+            let label = if filter.is_empty() {
+                format!("Screen {place}: show every stock")
+            } else {
+                format!("Screen {place}: {}", filter.text())
+            };
             (Some(filter), label)
         }
         Err(problem) => (None, problem),
@@ -556,7 +564,7 @@ fn journal_row(typed: &str) -> Option<Entry> {
 pub(crate) fn entries(app: &App, typed: &str) -> Vec<Entry> {
     let query = typed.trim().to_uppercase();
     if let Some(row) = trade_row(&query)
-        .or_else(|| screen_row(&query))
+        .or_else(|| screen_row(&query, app.screen_scope))
         .or_else(|| journal_row(typed))
     {
         return vec![row];

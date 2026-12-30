@@ -16,7 +16,7 @@ pub(crate) const BENCHMARK: &str = "SPY";
 pub(crate) const HOLD_DAYS: usize = 5;
 const MIN_REWARD: f64 = 2.0;
 const HISTORY_DAYS: i64 = 3 * 365;
-const MIN_BARS: usize = 60;
+pub(crate) const MIN_BARS: usize = 60;
 /// Finished candles needed on each side of a swing high or low.
 const PIVOT_SIDE: usize = 3;
 /// Swing points from the last year make the support and resistance zones.
@@ -25,7 +25,7 @@ const ZONE_BARS: usize = 252;
 const ZONE_WIDTH: f64 = 0.5;
 const MAX_ZONES: usize = 2;
 const ATR_PERIOD: usize = 14;
-const VOLUME_DAYS: usize = 20;
+pub(crate) const VOLUME_DAYS: usize = 20;
 const EARNINGS_SOON_DAYS: i64 = 7;
 /// Longer than any usual run of holidays.
 const STALE_DAYS: i64 = 7;
@@ -237,7 +237,7 @@ fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
     values.sum::<f64>() / count
 }
 
-fn simple_average(bars: &[DailyBar], days: usize) -> Option<f64> {
+pub(crate) fn simple_average(bars: &[DailyBar], days: usize) -> Option<f64> {
     let start = bars.len().checked_sub(days)?;
     Some(mean(bars[start..].iter().map(|bar| bar.candle.close)))
 }
@@ -260,15 +260,15 @@ fn average_true_range(bars: &[DailyBar]) -> Option<f64> {
     (atr > 0.0).then_some(atr)
 }
 
-fn volume_ratio(bars: &[DailyBar]) -> Option<f64> {
+pub(crate) fn volume_ratio(bars: &[DailyBar]) -> Option<f64> {
     let (last, before) = bars.split_last()?;
     let start = before.len().checked_sub(VOLUME_DAYS)?;
     let volumes: Vec<f64> = before[start..]
         .iter()
-        .map(|bar| bar.volume)
+        .map(|bar| bar.candle.volume)
         .collect::<Option<_>>()?;
     let usual = mean(volumes.into_iter());
-    (usual > 0.0).then_some(last.volume? / usual)
+    (usual > 0.0).then_some(last.candle.volume? / usual)
 }
 
 /// Swing highs, then swing lows, oldest first. Each counts only once the
@@ -320,14 +320,14 @@ fn monday(date: NaiveDate) -> NaiveDate {
     date - Duration::days(date.weekday().num_days_from_monday().into())
 }
 
-fn low_and_high(bars: &[DailyBar]) -> (f64, f64) {
+pub(crate) fn low_and_high(bars: &[DailyBar]) -> (f64, f64) {
     bars.iter()
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), bar| {
             (low.min(bar.candle.low), high.max(bar.candle.high))
         })
 }
 
-fn last_year(bars: &[DailyBar]) -> &[DailyBar] {
+pub(crate) fn last_year(bars: &[DailyBar]) -> &[DailyBar] {
     let start = bars[bars.len() - 1].date - Duration::days(365);
     &bars[bars.partition_point(|bar| bar.date <= start)..]
 }
@@ -905,8 +905,8 @@ pub(crate) mod tests {
                         high,
                         low,
                         close,
+                        volume: Some(1000.0),
                     },
-                    volume: Some(1000.0),
                 };
                 date -= Duration::days(1);
                 bar
@@ -970,12 +970,12 @@ pub(crate) mod tests {
 
         // 19 of the 20 days before the last had 1000 and one had 3000, so the
         // usual is 1100. Neither the last day nor the 21st before it counts.
-        days[29].volume = Some(2200.0);
-        days[9].volume = Some(3000.0);
-        days[8].volume = Some(1e9);
+        days[29].candle.volume = Some(2200.0);
+        days[9].candle.volume = Some(3000.0);
+        days[8].candle.volume = Some(1e9);
         assert_eq!(volume_ratio(&days), Some(2.0));
         assert_eq!(volume_ratio(&days[..20]), None);
-        days[15].volume = None;
+        days[15].candle.volume = None;
         assert_eq!(volume_ratio(&days), None);
     }
 
@@ -1068,7 +1068,6 @@ pub(crate) mod tests {
                 DailyBar {
                     date: day("2024-01-01") + Duration::days(index as i64),
                     candle,
-                    volume: None,
                 }
             })
             .collect();

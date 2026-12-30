@@ -9,8 +9,9 @@ summary written by an AI model that runs locally.
 ## What it does
 
 - **Overview**: one screen with the price chart, the technicals beside it, Wall
-  Street buy ratings, the AI summary, your watchlist, and 19 panels of news,
-  filings, earnings, insider and Congress trades, short interest and more. While
+  Street buy ratings, the AI summary, your watchlist, and 20 panels of news,
+  filings, earnings, insider and Congress trades, short interest and more. The
+  chart shows candles over volume bars, with a price scale on the right. While
   the market is open, the day chart ends in the live price of the last minute,
   and shows more of it during a big move.
 - **AI Summary**: a 12-month price forecast and a short read on the company and
@@ -22,6 +23,8 @@ summary written by an AI model that runs locally.
 - **Radar**: commodities, rates, Congress trades, large layoffs and new listings
   across the market.
 - **Watchlist**: follows up to 30 stocks and looks for the news behind big moves.
+- **Screener**: filters your watchlist, or every US stock, by price, change, RSI,
+  volume and averages (the whole market needs a free Massive key).
 - **Alerts**: sends important AI news and flagged analyst buys to a WhatsApp
   group (optional).
 - **Ask**: chat with the model about a stock.
@@ -56,7 +59,9 @@ into words, and a summary with a number that isn't in the data is marked
 
 You need a free [Finnhub](https://finnhub.io) API key. A
 [Financial Modeling Prep](https://financialmodelingprep.com) key is optional and
-adds interest rates, sectors, price targets and analyst ratings.
+adds interest rates, sectors, price targets and analyst ratings. A free
+[Massive](https://massive.com) key adds the whole-market screener, short sale
+trends and news sentiment.
 
 **Windows** (installs Rust, Ollama and the AI model if missing):
 
@@ -67,6 +72,7 @@ powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1
 setx ROMINALS_FINNHUB_API_KEY "your_key"
 setx ROMINALS_FMP_API_KEY "your_key"      # optional
 setx ROMINALS_NINJAS_API_KEY "your_key"   # optional
+setx ROMINALS_MASSIVE_API_KEY "your_key"  # optional
 ```
 
 Then open a new terminal in the `rominals` folder.
@@ -81,6 +87,7 @@ ollama pull qwen2.5:3b           # Linux and Intel Macs, needs Ollama
 export ROMINALS_FINNHUB_API_KEY="your_key"
 export ROMINALS_FMP_API_KEY="your_key"    # optional
 export ROMINALS_NINJAS_API_KEY="your_key" # optional
+export ROMINALS_MASSIVE_API_KEY="your_key" # optional
 ```
 
 ## Run
@@ -105,6 +112,7 @@ black-and-amber window, as in the pictures.
 | `Ctrl+S` | Technical analysis |
 | `Ctrl+B` | Analyst ratings |
 | `Ctrl+G` | Radar |
+| `Ctrl+F` | Screener (`←` `→` switch between the whole market and the watchlist) |
 | `Ctrl+L` | Watchlist (`+` adds a stock) |
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
 | `Ctrl+E` | Change the chart indicators |

@@ -2,6 +2,7 @@
 
 use super::state::{MARKET_MOVERS_TITLE, MAX_NEWS_ROWS};
 use super::theme;
+use crate::api::massive::{SENTIMENT_TITLE, TREND_LINE};
 use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE, age};
 use crate::api::ninjas::{
     CONGRESS_TITLE, HOLDERS_TITLE, LAYOFFS_TITLE, LISTINGS_TITLE, PRICES_TITLE, SHORT_TITLE,
@@ -248,6 +249,125 @@ fn newest_first(rows: &mut [Value]) {
     rows.sort_by_key(|row| std::cmp::Reverse(row["datetime"].as_i64().unwrap_or(0)));
 }
 
+/// Each story's effect on the stock as its text was read, and a count above.
+fn sentiment_lines(rows: &[Value], width: usize) -> Vec<Line<'static>> {
+    const INDENT: usize = 10;
+    let count = |rows: &[&Value]| {
+        ["positive", "neutral", "negative"]
+            .map(|view| rows.iter().filter(|row| row["sentiment"] == view).count())
+    };
+    let (opinion, other): (Vec<&Value>, Vec<&Value>) =
+        rows.iter().partition(|row| row["opinion"] == true);
+    let oldest = rows.last().map(local_time).unwrap_or_default();
+    let mut lines = vec![note(&format!(
+        "{} stories since {}",
+        rows.len(),
+        oldest.trim()
+    ))];
+    for (name, stories) in [("News", other), ("Opinion sites", opinion)] {
+        let [good, neutral, bad] = count(&stories);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{name:<15}"), theme::bold(theme::AMBER)),
+            Span::styled(format!("{good} positive"), theme::fg(theme::UP)),
+            Span::raw("  "),
+            Span::styled(format!("{neutral} neutral"), theme::fg(theme::VALUE)),
+            Span::raw("  "),
+            Span::styled(format!("{bad} negative"), theme::fg(theme::DOWN)),
+        ]));
+    }
+    lines.push(Line::default());
+    for row in rows.iter().take(MAX_ROWS) {
+        let (lead, color) = match row["sentiment"].as_str() {
+            Some("positive") => ("POSITIVE", theme::UP),
+            Some("negative") => ("NEGATIVE", theme::DOWN),
+            _ => ("NEUTRAL", theme::DIM),
+        };
+        let mut indented = |text: &str, style, lead: &str| {
+            for (index, part) in wrap(text, width.saturating_sub(INDENT))
+                .into_iter()
+                .enumerate()
+            {
+                let lead = if index == 0 { lead } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{lead:<INDENT$}"), theme::fg(color)),
+                    Span::styled(part, style),
+                ]));
+            }
+        };
+        indented(&text(row, "headline"), theme::fg(theme::VALUE), lead);
+        let opinion = if row["opinion"] == true {
+            ", opinion"
+        } else {
+            ""
+        };
+        let source = format!(
+            "{}{opinion}  {}",
+            text(row, "source"),
+            local_time(row).trim()
+        );
+        indented(&source, theme::fg(theme::AMBER), "");
+        if let Some(reason) = row["reason"].as_str() {
+            indented(reason, theme::fg(theme::DIM), "");
+        }
+    }
+    lines.push(Line::default());
+    for line in wrap(
+        "A model at Massive read these. Opinion sites are the ones Rominals keeps out of its          other news. The AI summary and the alerts don't use this panel.",
+        width,
+    ) {
+        lines.push(note(&line));
+    }
+    lines
+}
+
+/// A short sales report: words, then one row for each date.
+fn short_lines(content: &str, width: usize) -> Vec<Line<'static>> {
+    let Some((words, reports)) = content.split_once(TREND_LINE) else {
+        return prose_lines(content, width);
+    };
+    let rows: Vec<Vec<&str>> = reports
+        .lines()
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .filter(|cells| cells.len() == 3)
+        .collect();
+    let shares = |row: &[&str]| row[1].parse::<f64>().unwrap_or(0.0);
+    let most = rows.iter().map(|row| shares(row)).fold(0.0, f64::max);
+    let cells = rows.iter().enumerate().map(|(index, row)| {
+        let now = shares(row);
+        let before = rows.get(index + 1).map(|row| shares(row));
+        let change = before
+            .filter(|before| *before > 0.0)
+            .map(|before| (now / before - 1.0) * 100.0);
+        let bar = if most > 0.0 { now / most * 12.0 } else { 0.0 };
+        vec![
+            dimmed(row[0].to_string()),
+            plain(compact(now)),
+            signed(change, |change| format!("{change:+.1}%")),
+            plain(
+                row[2]
+                    .parse()
+                    .map_or("-".to_string(), |days: f64| format!("{days:.1}")),
+            ),
+            ("█".repeat(bar.round() as usize), theme::fg(theme::AMBER)),
+        ]
+    });
+    let cells = cells.collect();
+    let mut lines = prose_lines(words, width);
+    lines.push(Line::default());
+    lines.extend(table(
+        &[
+            left("REPORT", 10),
+            right("SHARES", 9),
+            right("CHANGE", 8),
+            right("DAYS", 5),
+            left("", 12),
+        ],
+        cells,
+        width,
+    ));
+    lines
+}
+
 fn new_badge() -> Span<'static> {
     Span::styled(" NEW ", theme::block(theme::UP))
 }
@@ -483,7 +603,11 @@ fn transaction_type(code: &str) -> String {
 
 pub(super) fn dataset_lines(title: &str, content: &str, width: usize) -> Vec<Line<'static>> {
     let Ok(payload) = serde_json::from_str::<Value>(content) else {
-        return prose_lines(content, width);
+        return if title == SHORT_TITLE {
+            short_lines(content, width)
+        } else {
+            prose_lines(content, width)
+        };
     };
     if title == "Stock Profile" && payload["name"].is_string() {
         return profile_lines(&payload, width);
@@ -507,6 +631,7 @@ pub(super) fn dataset_lines(title: &str, content: &str, width: usize) -> Vec<Lin
 
     match title {
         MARKET_MOVERS_TITLE => mover_lines(&rows, width),
+        SENTIMENT_TITLE => sentiment_lines(&rows, width),
         MARKET_NEWS_TITLE | COMPANY_NEWS_TITLE => news_lines(&rows, width),
         "Financials Reported" => financial_lines(&rows[0], width),
         "Peers" => {
@@ -769,6 +894,44 @@ pub(super) fn dataset_lines(title: &str, content: &str, width: usize) -> Vec<Lin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_sales_get_a_row_for_each_report() {
+        let text = format!(
+            "SHORT INTEREST: 4.00 million shares\n{TREND_LINE}\n\
+             2026-12-15\t4000000\t1.4\n2026-11-30\t1000000\t"
+        );
+        let shown = shown(SHORT_TITLE, &text);
+        for part in ["4.00 million", "REPORT", "+300.0%", "1.4", "████████████"]
+        {
+            assert!(shown.contains(part), "{part} missing from {shown}");
+        }
+        assert!(!shown.contains(TREND_LINE));
+    }
+
+    #[test]
+    fn sentiment_counts_news_and_opinion_apart() {
+        let row = |sentiment: &str, opinion: bool| {
+            serde_json::json!({"datetime": 1_798_662_602, "headline": "A headline",
+                "source": "Somewhere", "sentiment": sentiment, "reason": "because",
+                "opinion": opinion})
+        };
+        let rows = [
+            row("positive", true),
+            row("positive", true),
+            row("negative", false),
+        ];
+        let shown = shown(SENTIMENT_TITLE, &serde_json::json!(rows).to_string());
+        for part in [
+            "3 stories since",
+            "News           0 positive  0 neutral  1 negative",
+            "Opinion sites  2 positive  0 neutral  0 negative",
+            "NEGATIVE  A headline",
+            "Somewhere, opinion",
+        ] {
+            assert!(shown.contains(part), "{part} missing from {shown}");
+        }
+    }
 
     fn shown(title: &str, content: &str) -> String {
         dataset_lines(title, content, 60)

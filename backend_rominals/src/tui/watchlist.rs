@@ -341,6 +341,7 @@ mod tests {
                     high: price + 0.2,
                     low: price - 0.2,
                     close: price,
+                    volume: None,
                 }
             })
             .collect();

@@ -1,16 +1,22 @@
-//! Finds the stocks on the watchlist that match a line such as
+//! Finds the stocks on the watchlist, or in the whole market, that match a
+//! line such as
 //! `PRICE > 20 RSI < 40 MONTH > 5 VOL > 1.5 BELOW200 SORT MONTH`, from daily
 //! prices alone. What isn't known about a stock is never read as zero: a test
 //! on it neither passes nor fails, and the screen says so.
 
 use crate::api::google_news::run_parallel;
-use crate::api::yahoo::{self, DailyHistory, percent_change};
+use crate::api::yahoo::{self, Candle, DailyBar, DailyHistory, percent_change};
 use crate::export::Table;
-use crate::technical::{Earnings, analyze};
+use crate::market;
+use crate::technical::{
+    Earnings, MIN_BARS, VOLUME_DAYS, analyze, last_year, low_and_high, simple_average, volume_ratio,
+};
+use crate::tui::indicators::latest_rsi;
 use chrono::{NaiveDate, Utc};
 use serde_json::json;
 use std::cmp::Ordering;
 use std::sync::mpsc::Receiver;
+use std::time::Instant;
 
 /// Trading days in a week, a month, a quarter and a year.
 const WEEK: usize = 5;
@@ -32,10 +38,11 @@ pub(crate) enum Field {
     Rsi,
     Volume,
     High,
+    Traded,
 }
 
 /// The names a filter can use.
-const FIELDS: [(&str, Field); 9] = [
+const FIELDS: [(&str, Field); 10] = [
     ("PRICE", Field::Price),
     ("DAY", Field::Day),
     ("WEEK", Field::Week),
@@ -45,6 +52,7 @@ const FIELDS: [(&str, Field); 9] = [
     ("RSI", Field::Rsi),
     ("VOL", Field::Volume),
     ("HIGH", Field::High),
+    ("TRADED", Field::Traded),
 ];
 
 const AVERAGES: [usize; 3] = [20, 50, 200];
@@ -62,6 +70,8 @@ impl Field {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Stock {
     pub(crate) ticker: String,
+    /// Empty for the watchlist.
+    pub(crate) name: String,
     pub(crate) date: NaiveDate,
     pub(crate) price: f64,
     /// Changes in percent over trading days, not calendar days.
@@ -75,6 +85,8 @@ pub(crate) struct Stock {
     pub(crate) volume: Option<f64>,
     /// Percent from the 52-week high, so 0 or less.
     pub(crate) high: Option<f64>,
+    /// Price times volume, in millions a day over 20 days.
+    pub(crate) traded: Option<f64>,
     /// For 20, 50 and 200 days.
     pub(crate) averages: [Option<f64>; 3],
     /// Yahoo gave no new prices, and these were saved earlier.
@@ -93,6 +105,7 @@ impl Stock {
             Field::Rsi => self.rsi,
             Field::Volume => self.volume,
             Field::High => self.high,
+            Field::Traded => self.traded,
         };
         value.filter(|value| value.is_finite())
     }
@@ -101,6 +114,36 @@ impl Stock {
     pub(crate) fn gap_to_average(&self, days: usize) -> Option<f64> {
         let at = AVERAGES.iter().position(|known| *known == days)?;
         percent_change(Some(self.price), self.averages[at])
+    }
+
+    /// Whether a figure in the table is not known; `wide` tables have more.
+    pub(crate) fn lacks(&self, wide: bool) -> bool {
+        let more = [Field::Quarter, Field::Year, Field::High];
+        [Field::Day, Field::Month, Field::Rsi, Field::Volume]
+            .iter()
+            .chain(if wide { &more[..] } else { &[] })
+            .any(|field| self.get(*field).is_none())
+            || self.averages[1..].contains(&None)
+    }
+
+    /// Takes over what isn't known here.
+    pub(crate) fn fill_from(&mut self, other: &Self) {
+        for (own, others) in [
+            (&mut self.day, other.day),
+            (&mut self.week, other.week),
+            (&mut self.month, other.month),
+            (&mut self.quarter, other.quarter),
+            (&mut self.year, other.year),
+            (&mut self.rsi, other.rsi),
+            (&mut self.volume, other.volume),
+            (&mut self.high, other.high),
+            (&mut self.traded, other.traded),
+        ] {
+            *own = own.or(others);
+        }
+        for (own, others) in self.averages.iter_mut().zip(other.averages) {
+            *own = own.or(others);
+        }
     }
 
     /// The figures as the Technical tab has them, plus the changes.
@@ -114,13 +157,11 @@ impl Stock {
         // A repeated day would shift every change by one.
         closes.reverse();
         closes.dedup_by_key(|(date, _)| *date);
-        let change = |days: usize| {
-            let (_, then) = closes.get(days)?;
-            percent_change(Some(facts.close), Some(*then).filter(|then| *then > 0.0))
-        };
+        let change = |days: usize| change_over(&closes, days);
         let full_year = closes.len() >= YEAR - YEAR_SLACK;
         Ok(Self {
             ticker: ticker.to_string(),
+            name: String::new(),
             date: facts.last_bar,
             price: facts.close,
             day: change(1),
@@ -131,10 +172,63 @@ impl Stock {
             rsi: facts.rsi,
             volume: facts.volume,
             high: percent_change(Some(facts.close), Some(facts.year.1)).filter(|_| full_year),
+            traded: traded(&history.bars),
             averages: facts.averages.map(|(_, average)| average),
             saved,
         })
     }
+
+    /// The same figures from the prices alone, which must be in order, one a
+    /// day, and oldest first. Fewer days leave out more of them.
+    pub(crate) fn from_bars(ticker: &str, name: &str, bars: &[DailyBar]) -> Option<Self> {
+        let last = bars.last()?;
+        let price = last.candle.close;
+        let closes: Vec<(NaiveDate, f64)> = bars
+            .iter()
+            .rev()
+            .take(YEAR + 1)
+            .map(|bar| (bar.date, bar.candle.close))
+            .collect();
+        let change = |days: usize| change_over(&closes, days);
+        let candles: Vec<Candle> = bars.iter().map(|bar| bar.candle).collect();
+        let (_, highest) = low_and_high(last_year(bars));
+        Some(Self {
+            ticker: ticker.to_string(),
+            name: name.to_string(),
+            date: last.date,
+            price,
+            day: change(1),
+            week: change(WEEK),
+            month: change(MONTH),
+            quarter: change(QUARTER),
+            year: change(YEAR),
+            // It is smoothed, so the first ones are off.
+            rsi: latest_rsi(&candles).filter(|_| bars.len() >= MIN_BARS),
+            volume: volume_ratio(bars),
+            high: percent_change(Some(price), Some(highest))
+                .filter(|_| bars.len() >= YEAR - YEAR_SLACK),
+            traded: traded(bars),
+            averages: AVERAGES.map(|days| simple_average(bars, days)),
+            saved: false,
+        })
+    }
+}
+
+/// From closing prices, newest first.
+fn change_over(closes: &[(NaiveDate, f64)], days: usize) -> Option<f64> {
+    let (_, now) = closes.first()?;
+    let (_, then) = closes.get(days)?;
+    percent_change(Some(*now), Some(*then).filter(|then| *then > 0.0))
+}
+
+fn traded(bars: &[DailyBar]) -> Option<f64> {
+    // A stock that is new to the market has fewer days.
+    let bars = &bars[bars.len().saturating_sub(VOLUME_DAYS)..];
+    let total = bars
+        .iter()
+        .map(|bar| Some(bar.candle.close * bar.candle.volume?))
+        .sum::<Option<f64>>()?;
+    (!bars.is_empty()).then(|| total / bars.len() as f64 / 1e6)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -199,11 +293,20 @@ pub(crate) struct Filter {
     tests: Vec<Test>,
     /// The field, and whether the largest comes first.
     sort: Option<(Field, bool)>,
+    /// Which stocks to look at, if the line says so.
+    pub(crate) scope: Option<Scope>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Scope {
+    #[default]
+    Watchlist,
+    Market,
 }
 
 /// For the screen and for error messages.
 pub(crate) const NAMES: &str =
-    "PRICE DAY WEEK MONTH QUARTER YEAR RSI VOL HIGH, ABOVE or BELOW 20, 50 or 200";
+    "PRICE DAY WEEK MONTH QUARTER YEAR RSI VOL HIGH TRADED, ABOVE or BELOW 20, 50 or 200";
 
 fn field(word: &str) -> Option<Field> {
     FIELDS
@@ -247,6 +350,14 @@ impl Filter {
         while let Some(word) = words.next() {
             if word == "OR" {
                 return Err("OR does not work here: every condition has to hold".to_string());
+            }
+            if let "MARKET" | "WATCHLIST" = word {
+                filter.scope = Some(if word == "MARKET" {
+                    Scope::Market
+                } else {
+                    Scope::Watchlist
+                });
+                continue;
             }
             if word == "SORT" {
                 let name = words
@@ -300,10 +411,41 @@ impl Filter {
         self.tests.is_empty()
     }
 
+    /// Trading days of prices that the conditions and the order need. Never
+    /// under a month, which says how much each stock usually trades.
+    pub(crate) fn days_needed(&self) -> usize {
+        /// The RSI is smoothed: with fewer days it would be another number.
+        const RSI_DAYS: usize = 120;
+        let of = |field| match field {
+            Field::Price => 1,
+            Field::Day => 2,
+            Field::Week => WEEK + 1,
+            Field::Month => MONTH + 1,
+            Field::Quarter => QUARTER + 1,
+            Field::Year | Field::High => YEAR + 1,
+            Field::Rsi => RSI_DAYS,
+            Field::Volume | Field::Traded => VOLUME_DAYS + 1,
+        };
+        let tests = self.tests.iter().map(|test| match test {
+            Test::Compare(field, ..) => of(*field),
+            Test::Average(_, days) => *days,
+        });
+        let order = self.order().map(|(field, _)| of(field));
+        tests.chain(order).fold(VOLUME_DAYS + 1, usize::max)
+    }
+
     /// The conditions as they were understood.
     pub(crate) fn text(&self) -> String {
         let tests: Vec<String> = self.tests.iter().map(|test| test.text()).collect();
         tests.join(", ")
+    }
+
+    /// By the day's change, for a list too long to read by name.
+    pub(crate) fn sorted_for_market(mut self) -> Self {
+        if self.order().is_none() {
+            self.sort = Some((Field::Day, true));
+        }
+        self
     }
 
     /// What the stocks are sorted by: as asked, or by the first condition with
@@ -358,10 +500,14 @@ pub(crate) struct Matches<'a> {
 impl Matches<'_> {
     /// The stocks that match, to save. What isn't known stays empty.
     pub(crate) fn table(&self) -> Table {
-        let mut columns = vec!["ticker", "date"];
+        let mut columns = vec!["ticker", "name", "date"];
         columns.extend(FIELDS.map(|(name, _)| name));
         let row = |stock: &&Stock| {
-            let mut row = vec![json!(stock.ticker), json!(stock.date.to_string())];
+            let mut row = vec![
+                json!(stock.ticker),
+                json!(stock.name),
+                json!(stock.date.to_string()),
+            ];
             row.extend(FIELDS.map(|(_, field)| json!(stock.get(field))));
             row
         };
@@ -376,13 +522,52 @@ impl Matches<'_> {
 /// Everything a filter can be used on.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Screen {
+    pub(crate) scope: Scope,
+    /// How far the whole market is loaded; `None` for the watchlist.
+    pub(crate) market: Option<MarketNote>,
     pub(crate) stocks: Vec<Stock>,
     /// The stocks without usable prices, and why.
     pub(crate) missing: Vec<(String, String)>,
     pub(crate) at: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct MarketNote {
+    pub(crate) days_loaded: usize,
+    pub(crate) days_wanted: usize,
+    /// Stocks that are too cheap or hardly trade.
+    pub(crate) left_out: usize,
+    pub(crate) problem: Option<String>,
+}
+
+/// How the whole market did.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Breadth {
+    pub(crate) rose: usize,
+    pub(crate) fell: usize,
+    /// The share above the 50- and the 200-day average, in percent.
+    pub(crate) above: [Option<f64>; 2],
+}
+
 impl Screen {
+    pub(crate) fn breadth(&self) -> Breadth {
+        let days = || self.stocks.iter().filter_map(|stock| stock.day);
+        let above = |average| {
+            let gaps = self
+                .stocks
+                .iter()
+                .filter_map(|stock| stock.gap_to_average(average));
+            let gaps: Vec<f64> = gaps.collect();
+            let above = gaps.iter().filter(|gap| **gap > 0.0).count();
+            (!gaps.is_empty()).then(|| above as f64 / gaps.len() as f64 * 100.0)
+        };
+        Breadth {
+            rose: days().filter(|day| *day > 0.0).count(),
+            fell: days().filter(|day| *day < 0.0).count(),
+            above: [above(50), above(200)],
+        }
+    }
+
     pub(crate) fn looked_at(&self) -> usize {
         self.stocks.len() + self.missing.len()
     }
@@ -416,17 +601,74 @@ fn measure(
     screen
 }
 
-/// Measures each list of tickers that comes in, until `send` says to stop.
-pub(crate) fn run(asked: &Receiver<Vec<String>>, send: impl Fn(Screen) -> bool) {
+/// What to look at.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Ask {
+    Watchlist(Vec<String>),
+    /// With so many trading days.
+    Market(usize),
+}
+
+/// Measures whatever is asked for, until `send` says to stop.
+pub(crate) fn run(asked: &Receiver<Ask>, send: impl Fn(Screen) -> bool) {
     while let Ok(first) = asked.recv() {
-        // Only the newest list still matters.
-        let tickers = asked.try_iter().last().unwrap_or(first);
-        let screen = measure(&tickers, |ticker| {
-            let history = yahoo::fetch_daily_history(ticker).map_err(|err| err.to_string())?;
-            Ok((history, yahoo::stale_history(ticker).is_some()))
-        });
+        // Only the newest request still matters.
+        let screen = match asked.try_iter().last().unwrap_or(first) {
+            Ask::Market(depth) => market::screen(depth),
+            Ask::Watchlist(tickers) => measure(&tickers, |ticker| {
+                let history = yahoo::fetch_daily_history(ticker).map_err(|err| err.to_string())?;
+                Ok((history, yahoo::stale_history(ticker).is_some()))
+            }),
+        };
         if !send(screen) {
             return;
+        }
+    }
+}
+
+/// A row of the market on screen that lacks figures: its ticker, day and price.
+pub(crate) type Row = (String, NaiveDate, f64);
+
+/// What Yahoo had for a row; `None` when it had nothing that fits.
+#[derive(Clone, Debug)]
+pub(crate) struct Detail {
+    pub(crate) date: NaiveDate,
+    pub(crate) stock: Option<Stock>,
+    pub(crate) at: Instant,
+}
+
+/// The figures up to the row's own day, so that all rows are of the same one.
+fn detail((ticker, date, price): &Row, history: &DailyHistory) -> Option<Stock> {
+    /// More than this and it is another stock, or a split only one of them has.
+    const SAME_PRICE: f64 = 0.01;
+    let upto = history.bars.partition_point(|bar| bar.date <= *date);
+    let stock = Stock::from_bars(ticker, "", &history.bars[..upto])?;
+    (stock.date == *date && (stock.price / price - 1.0).abs() <= SAME_PRICE).then_some(stock)
+}
+
+/// Asks Yahoo about the rows on screen, a few at a time. Rows that have been
+/// scrolled past are dropped as soon as others are asked for.
+pub(crate) fn run_details(
+    asked: &Receiver<Vec<Row>>,
+    fetch: impl Fn(&str) -> Option<DailyHistory> + Sync,
+    send: impl Fn(String, Detail) -> bool,
+) {
+    while let Ok(first) = asked.recv() {
+        let mut rows = asked.try_iter().last().unwrap_or(first);
+        while !rows.is_empty() {
+            let now: Vec<Row> = rows.drain(..rows.len().min(PARALLEL)).collect();
+            let found = run_parallel(PARALLEL, now.len(), |index| {
+                fetch(&now[index].0).and_then(|history| detail(&now[index], &history))
+            });
+            for ((ticker, date, _), stock) in now.into_iter().zip(found) {
+                let at = Instant::now();
+                if !send(ticker, Detail { date, stock, at }) {
+                    return;
+                }
+            }
+            if let Some(newer) = asked.try_iter().last() {
+                rows = newer;
+            }
         }
     }
 }
@@ -434,12 +676,12 @@ pub(crate) fn run(asked: &Receiver<Vec<String>>, send: impl Fn(Screen) -> bool) 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::api::yahoo::{Candle, DailyBar};
     use chrono::Days;
 
     fn stock(ticker: &str, price: f64, rsi: Option<f64>, month: Option<f64>) -> Stock {
         Stock {
             ticker: ticker.to_string(),
+            name: String::new(),
             date: "2026-12-24".parse().unwrap(),
             price,
             day: Some(-1.25),
@@ -450,6 +692,7 @@ pub(crate) mod tests {
             rsi,
             volume: Some(1.6),
             high: Some(-12.0),
+            traded: Some(900.0),
             averages: [Some(price), Some(price * 0.9), Some(price * 1.1)],
             saved: false,
         }
@@ -470,6 +713,7 @@ pub(crate) mod tests {
             ],
             missing: vec![("GONE".to_string(), "HTTP 404 from Yahoo".to_string())],
             at: 1_798_300_000,
+            ..Screen::default()
         }
     }
 
@@ -571,12 +815,12 @@ pub(crate) mod tests {
                 high: close + 1.0,
                 low: close - 1.0,
                 close: *close,
+                volume: Some(if index + 1 == closes.len() {
+                    300.0
+                } else {
+                    100.0
+                }),
             },
-            volume: Some(if index + 1 == closes.len() {
-                300.0
-            } else {
-                100.0
-            }),
         });
         DailyHistory {
             splits: None,
@@ -607,6 +851,123 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn prices_alone_give_the_same_figures() {
+        let closes: Vec<f64> = (0..300)
+            .map(|day| 100.0 + f64::from(day * 7 % 31))
+            .collect();
+        let history = history(&closes);
+        let mut wanted = Stock::measure("UP", &history, false).unwrap();
+        wanted.name = "Up Inc".to_string();
+        assert_eq!(
+            Stock::from_bars("UP", "Up Inc", &history.bars),
+            Some(wanted)
+        );
+        let young = Stock::from_bars("UP", "", &history.bars[..30]).unwrap();
+        assert!(young.month.is_some() && young.averages[0].is_some());
+        assert_eq!((young.quarter, young.rsi, young.high), (None, None, None));
+        assert_eq!(Stock::from_bars("UP", "", &[]), None);
+    }
+
+    #[test]
+    fn a_filter_knows_how_many_days_it_needs() {
+        for (line, days) in [
+            ("", 21),
+            ("SORT DAY", 21),
+            ("PRICE > 5 SORT MONTH", 22),
+            ("ABOVE50 DAY > 1", 50),
+            ("RSI < 30", 120),
+            ("BELOW200 RSI < 30", 200),
+            ("SORT YEAR", 253),
+        ] {
+            assert_eq!(Filter::parse(line).unwrap().days_needed(), days, "{line}");
+        }
+    }
+
+    #[test]
+    fn yahoo_fills_only_what_is_missing_and_only_for_the_same_day_and_price() {
+        let closes: Vec<f64> = (100..400).map(f64::from).collect();
+        let history = history(&closes);
+        let bars = &history.bars;
+        // Yahoo is a day ahead.
+        let (day, price) = (bars[298].date, bars[298].candle.close);
+        let mut row = Stock::from_bars("UP", "Up Inc", &bars[297..299]).unwrap();
+        row.day = Some(7.0);
+        assert!(row.lacks(false));
+        let found = detail(&("UP".to_string(), day, price), &history).unwrap();
+        row.fill_from(&found);
+        assert!(!row.lacks(true));
+        assert_eq!((row.day, row.date), (Some(7.0), day));
+        assert_eq!(
+            row.year,
+            change_over(
+                &bars[..299]
+                    .iter()
+                    .rev()
+                    .map(|bar| (bar.date, bar.candle.close))
+                    .collect::<Vec<_>>(),
+                YEAR,
+            )
+        );
+        for other in [("UP", day, price * 2.0), ("UP", day + Days::new(9), price)] {
+            assert_eq!(
+                detail(&(other.0.to_string(), other.1, other.2), &history),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn rows_scrolled_past_are_not_asked_for() {
+        let (ask, asked) = std::sync::mpsc::channel();
+        let rows = |from: usize, to: usize| -> Vec<Row> {
+            let day = "2026-12-24".parse().unwrap();
+            (from..to).map(|row| (row.to_string(), day, 1.0)).collect()
+        };
+        ask.send(rows(0, 20)).unwrap();
+        let ask = std::cell::RefCell::new(Some(ask));
+        let got = std::cell::RefCell::new(Vec::new());
+        run_details(
+            &asked,
+            |_| None,
+            |ticker, detail| {
+                assert!(detail.stock.is_none());
+                got.borrow_mut().push(ticker);
+                // Scrolled on during the first few.
+                if let Some(ask) = ask.borrow_mut().take() {
+                    ask.send(rows(50, 52)).unwrap();
+                }
+                true
+            },
+        );
+        assert_eq!(got.into_inner(), ["0", "1", "2", "3", "50", "51"]);
+    }
+
+    #[test]
+    fn a_line_can_choose_the_market_and_breadth_counts_what_is_known() {
+        let filter = Filter::parse("market rsi < 30").unwrap();
+        assert_eq!(
+            (filter.scope, filter.text()),
+            (Some(Scope::Market), "RSI < 30".to_string())
+        );
+        assert_eq!(
+            filter.sorted_for_market().order(),
+            Some((Field::Rsi, false))
+        );
+        let bare = Filter::parse("market").unwrap().sorted_for_market();
+        assert!(bare.is_empty());
+        assert_eq!(bare.order(), Some((Field::Day, true)));
+        assert_eq!(Filter::parse("rsi < 30").unwrap().scope, None);
+
+        let mut screen = sample();
+        screen.stocks[0].day = Some(3.0);
+        screen.stocks[1].day = None;
+        let breadth = screen.breadth();
+        assert_eq!((breadth.rose, breadth.fell), (1, 2));
+        assert_eq!(breadth.above, [Some(100.0), Some(0.0)]);
+        assert_eq!(Screen::default().breadth(), Breadth::default());
+    }
+
+    #[test]
     fn short_and_failed_histories_are_counted_and_not_guessed() {
         let long: Vec<f64> = (0..100).map(|day| 50.0 + f64::from(day % 7)).collect();
         let tickers = ["OK", "SHORT", "DOWN"].map(str::to_string);
@@ -628,8 +989,9 @@ pub(crate) mod tests {
     fn the_worker_answers_only_the_newest_list() {
         let (ask, asked) = std::sync::mpsc::channel();
         // An empty list needs no prices.
-        ask.send(vec!["NOT-FETCHED".to_string()]).unwrap();
-        ask.send(Vec::new()).unwrap();
+        ask.send(Ask::Watchlist(vec!["NOT-FETCHED".to_string()]))
+            .unwrap();
+        ask.send(Ask::Watchlist(Vec::new())).unwrap();
         drop(ask);
         let got = std::cell::RefCell::new(Vec::new());
         run(&asked, |screen| {

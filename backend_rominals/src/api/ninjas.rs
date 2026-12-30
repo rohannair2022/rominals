@@ -29,7 +29,7 @@ pub const LAYOFFS_TITLE: &str = "Layoff Notices";
 pub const PRICES_TITLE: &str = "Commodities & Rates";
 pub const LISTINGS_TITLE: &str = "New Listings";
 /// In the order `stock_panels` returns them.
-pub const STOCK_TITLES: [&str; 4] = [SHORT_TITLE, CONGRESS_TITLE, HOLDERS_TITLE, LAYOFFS_TITLE];
+pub const STOCK_TITLES: [&str; 3] = [CONGRESS_TITLE, HOLDERS_TITLE, LAYOFFS_TITLE];
 /// In the order `radar_panels` returns them.
 pub const RADAR_TITLES: [&str; 4] = [PRICES_TITLE, LISTINGS_TITLE, CONGRESS_TITLE, LAYOFFS_TITLE];
 
@@ -152,7 +152,7 @@ fn answer(status: u16, body: &str) -> Result<Value, String> {
 
 /// Leaves out indexes, currencies, crypto and foreign listings, which would
 /// only waste calls.
-fn is_us_symbol(symbol: &str) -> bool {
+pub(super) fn is_us_symbol(symbol: &str) -> bool {
     let share_class = |suffix: &str| suffix.len() == 1;
     symbol
         .chars()
@@ -264,31 +264,40 @@ fn together<const N: usize>(calls: [(&str, &[(&str, &str)]); N]) -> [Result<Valu
     })
 }
 
-/// The panels of one stock, in the order of `STOCK_TITLES`. Five calls.
-pub fn stock_panels(symbol: &str) -> Panels {
+/// The short sales of one stock. Two calls.
+pub fn short_panel(symbol: &str) -> Result<String, String> {
     if !enabled() {
-        return [(); 4].map(|()| Err(NEEDS_KEY.to_string()));
+        return Err(NEEDS_KEY.to_string());
     }
     if !is_us_symbol(symbol) {
-        return [(); 4].map(|()| Ok(NOT_COVERED.to_string()));
+        return Ok(NOT_COVERED.to_string());
     }
     let ticker = [("ticker", symbol)];
-    let limited = [("ticker", symbol), ("limit", "25")];
-    let [interest, volume, congress, holders, layoffs] = together([
-        ("v1/shortinterest", &ticker),
-        ("v1/shortvolume", &ticker),
-        ("v1/congresstrades", &ticker),
-        ("v1/institutionalownership", &limited),
-        ("v1/layoffnotices", &limited),
-    ]);
-    let short = match (interest, volume) {
-        (Err(error), Err(_)) => Err(error),
-        (interest, volume) => Ok(short_text(
+    match together([("v1/shortinterest", &ticker), ("v1/shortvolume", &ticker)]) {
+        [Err(error), Err(_)] => Err(error),
+        [interest, volume] => Ok(short_text(
             &interest.unwrap_or_default(),
             &volume.unwrap_or_default(),
         )
         .unwrap_or_else(|| "No short sale reports for this stock.".to_string())),
-    };
+    }
+}
+
+/// The other panels of one stock, in the order of `STOCK_TITLES`. Three calls.
+pub fn stock_panels(symbol: &str) -> [Result<String, String>; 3] {
+    if !enabled() {
+        return [(); 3].map(|()| Err(NEEDS_KEY.to_string()));
+    }
+    if !is_us_symbol(symbol) {
+        return [(); 3].map(|()| Ok(NOT_COVERED.to_string()));
+    }
+    let ticker = [("ticker", symbol)];
+    let limited = [("ticker", symbol), ("limit", "25")];
+    let [congress, holders, layoffs] = together([
+        ("v1/congresstrades", &ticker),
+        ("v1/institutionalownership", &limited),
+        ("v1/layoffnotices", &limited),
+    ]);
     let holder_keys = [
         "manager_name",
         "shares",
@@ -297,7 +306,6 @@ pub fn stock_panels(symbol: &str) -> Panels {
         "period",
     ];
     [
-        short,
         congress.map(|data| to_text(trimmed(&data, &CONGRESS_KEYS))),
         holders.map(|data| to_text(trimmed(&data, &holder_keys))),
         layoffs.map(|data| to_text(layoff_rows(&data))),
@@ -600,6 +608,7 @@ mod tests {
     fn live_ninjas() {
         let ticker = std::env::var("ROMINALS_TEST_TICKERS").unwrap_or_else(|_| "NVDA".into());
         let (stock, radar) = (stock_panels(&ticker), radar_panels());
+        println!("{SHORT_TITLE}: {}", short_panel(&ticker).unwrap());
         for (title, panel) in STOCK_TITLES
             .iter()
             .chain(&RADAR_TITLES)
