@@ -29,6 +29,7 @@ use crate::analysts;
 use crate::api::feeds::{self, FeedConfig};
 use crate::api::finnhub::{
     FinnhubClient, FinnhubDatasetSnapshot, FinnhubSnapshot, FinnhubUpdate, fetch_finnhub_snapshot,
+    sentiment_dataset,
 };
 use crate::api::fmp;
 use crate::api::google_news;
@@ -49,8 +50,9 @@ use crate::facts::{self, Found};
 use crate::forecast::{Forecast, Prospects};
 use crate::guard::Sheet;
 use crate::holdings::{self, Change, Report};
+use crate::market;
 use crate::quant::{self, Outlook};
-use crate::screener::{self, Screen};
+use crate::screener::{self, Ask, Scope, Screen};
 use crate::technical::{BENCHMARK, Earnings, Facts, Summary, analyze, summarize};
 use crate::watch::notes::{self, ChartNote, NotesRequest};
 use crate::watch::{self, WatchEvent};
@@ -438,6 +440,15 @@ fn run_analysis_request(
 ) {
     let purpose = Purpose::Load(load);
     let (outlook_tx, outlook_rx) = mpsc::channel();
+    // Not waited for: with 5 calls a minute it can take a while.
+    let (news_tx, symbol) = (tx.clone(), ticker.to_string());
+    thread::spawn(move || {
+        let dataset = sentiment_dataset(&symbol, purpose);
+        let _ = news_tx.send(AnalysisEvent::DatasetReady {
+            request_id,
+            dataset,
+        });
+    });
 
     let (subject, sheet) = thread::scope(|scope| {
         let quote = scope.spawn(|| load_quote(request_id, ticker, yahoo_range, tx));
@@ -877,6 +888,8 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
         AnalysisEvent::Watch(_) => {}
         AnalysisEvent::Analysts(update) => app.set_analysts(update),
         AnalysisEvent::Portfolio(result) => app.set_portfolio(*result),
+        // The other stocks may have been chosen in the meantime.
+        AnalysisEvent::Screen(screen) if screen.scope != app.screen_scope => {}
         AnalysisEvent::Screen(screen) => {
             app.screen = Some(*screen);
             let last = app.screened().len().saturating_sub(1);
@@ -1095,8 +1108,30 @@ fn start_chart_notes(tx: &Sender<AnalysisEvent>) -> Sender<NotesRequest> {
 
 /// The screener's prices are daily ones, so this only catches a new day.
 const SCREEN_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// While the market's prices are still coming in.
+const SCREEN_LOADING_INTERVAL: Duration = Duration::from_secs(45);
 
-fn start_screener(tx: &Sender<AnalysisEvent>) -> Sender<Vec<String>> {
+/// What the Screener tab needs now, and how soon it needs it again.
+fn screen_wanted(app: &App) -> (Ask, Duration) {
+    match app.screen_scope {
+        Scope::Watchlist => (Ask::Watchlist(app.watchlist.clone()), SCREEN_INTERVAL),
+        Scope::Market => {
+            let note = app
+                .screen
+                .as_ref()
+                .and_then(|screen| screen.market.as_ref());
+            let loading = note.is_some_and(|note| note.days_loaded < note.days_wanted);
+            let interval = if loading {
+                SCREEN_LOADING_INTERVAL
+            } else {
+                SCREEN_INTERVAL
+            };
+            (Ask::Market, interval)
+        }
+    }
+}
+
+fn start_screener(tx: &Sender<AnalysisEvent>) -> Sender<Ask> {
     let (ask, asked) = mpsc::channel();
     let tx = tx.clone();
     thread::spawn(move || {
@@ -1171,6 +1206,7 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let mut portfolio_asked: Option<Instant> = None;
         let screener = start_screener(&analysis_tx);
         let mut screen_asked = None;
+        thread::spawn(market::keep_filled);
         let mut notes_asked: Option<(String, CandleRange, Instant)> = None;
         let feeds_tx = analysis_tx.clone();
         thread::spawn(move || {
@@ -1228,14 +1264,17 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
             }
             if app.active_tab != MainTab::Screener {
                 screen_asked = None;
-            } else if screen_asked
-                .as_ref()
-                .is_none_or(|(list, time): &(Vec<String>, Instant)| {
-                    *list != app.watchlist || time.elapsed() >= SCREEN_INTERVAL
-                })
-            {
-                screen_asked = Some((app.watchlist.clone(), Instant::now()));
-                let _ = screener.send(app.watchlist.clone());
+            } else {
+                let (ask, interval) = screen_wanted(&app);
+                if screen_asked
+                    .as_ref()
+                    .is_none_or(|(asked, time): &(Ask, Instant)| {
+                        *asked != ask || time.elapsed() >= interval
+                    })
+                {
+                    screen_asked = Some((ask.clone(), Instant::now()));
+                    let _ = screener.send(ask);
+                }
             }
             if let Some((ticker, meta)) = valuation_tab::wanted(&app) {
                 app.valuation_asked = Some(ticker.clone());

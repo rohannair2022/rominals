@@ -14,6 +14,7 @@ use super::valuation_tab;
 use super::watchlist;
 use crate::api::fmp::DAILY_CALLS;
 use crate::api::google_news;
+use crate::api::massive;
 use crate::api::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE};
 use crate::api::ninjas;
 use crate::api::yahoo::{Candle, CandleRange, Meta, percent_change};
@@ -838,7 +839,14 @@ fn render_datasets(frame: &mut Frame, app: &App, area: Rect) {
     let (scroll, hint) = scroll_position(app, dataset.scroll, lines.len(), height);
     let title = dataset.title.to_uppercase();
     let mut right = Line::from(dim(hint));
-    if ninjas::STOCK_TITLES.contains(&dataset.title.as_str()) {
+    let from_massive = dataset.title == massive::SENTIMENT_TITLE
+        || (dataset.title == ninjas::SHORT_TITLE
+            && (dataset.content.as_ref()).is_some_and(|text| text.contains(massive::SOURCE_LINE)));
+    if from_massive {
+        right.spans.push(dim("MASSIVE "));
+    } else if dataset.title == ninjas::SHORT_TITLE
+        || ninjas::STOCK_TITLES.contains(&dataset.title.as_str())
+    {
         right.spans.push(dim("API NINJAS "));
     }
     let live = match dataset.title.as_str() {

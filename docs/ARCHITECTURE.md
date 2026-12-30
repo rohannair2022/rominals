@@ -54,6 +54,7 @@ rominals/
 │           ├── finnhub.rs         # Finnhub client and its datasets
 │           ├── fmp.rs             # rates, sectors, price targets; saved answers and call counter
 │           ├── ninjas.rs          # API Ninjas: stock panels, Radar data, call counter
+│           ├── massive.rs         # Massive: short sales, news sentiment, call limit, market.db
 │           ├── net.rs             # shared HTTP client, call limits, short-lived answers
 │           ├── news.rs            # typed news items, from Finnhub and the feeds
 │           ├── feeds.rs           # RSS/Atom polling and parsing, check-feeds

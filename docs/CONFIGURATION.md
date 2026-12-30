@@ -14,6 +14,7 @@ the [README](../README.md).
 | `ROMINALS_FINNHUB_API_KEY` (or `FINNHUB_API_KEY`) | Enables Finnhub |
 | `ROMINALS_FMP_API_KEY` (or `FMP_API_KEY`) | Optional [Financial Modeling Prep](https://financialmodelingprep.com) key, for [rates, sectors and price targets](#outlook-and-macro-data) and [analyst ratings](#analyst-ratings) |
 | `ROMINALS_NINJAS_API_KEY` | Optional [API Ninjas](https://api-ninjas.com) key, for the Radar tab and [four panels per stock](#api-ninjas-data) |
+| `ROMINALS_MASSIVE_API_KEY` | Optional [Massive](https://massive.com) key, for the [whole-market screener, short sales and news sentiment](#massive-data) |
 | `ROMINALS_GOOGLE_NEWS` | `off` turns off the Google News searches behind Market Movers |
 | `ROMINALS_THEME` | Colours: `dark` (default), `colour-blind` (blue and orange), `light` or `none`. `NO_COLOR` also gives `none`. `THEME` in the `Ctrl+P` line switches while running |
 | `ROMINALS_COMP_TICKER` | Optional ticker whose 3-month change the AI summary compares each stock with |
@@ -416,11 +417,44 @@ Limits of the free plan:
 - It allows 3,000 calls a month and 100 an hour. Rominals stops at 100 in
   an hour. The month is only counted, from the 1st (UTC): the status line shows
   how many are left, and past 3,000 API Ninjas refuses calls itself. Opening a
-  stock takes 5 and the Radar 12.
+  stock takes 5, or 3 with a Massive key, and the Radar 12.
   The Radar loads when it is opened, and again after three hours on screen.
 - Congress trades appear 7 days after they were disclosed, and members have up
   to 45 days to disclose. The Senate isn't covered.
 - Commodity prices are the last daily settlement, not live.
+
+### Massive data
+
+A free [Massive](https://massive.com) key (once Polygon.io) adds:
+
+- **The whole market in the Screener** (`Ctrl+F`, then `←` or `→`): every
+  US-listed company share, not only the watchlist, with how many rose and how
+  many are above their averages. Funds, warrants and preferred shares are not in
+  it. Stocks under $1, or with less than $1 million traded a day, are left out
+  and counted.
+- **Short Sales**: the last 12 FINRA reports as a trend, the share of the float
+  that is sold short, and the latest daily short volume against its average. If
+  Massive can't answer within 10 seconds, API Ninjas is asked instead.
+- **News Sentiment**: the newest 100 stories about a stock, each marked positive,
+  neutral or negative by a model at Massive, with its reason. Most come from
+  opinion sites that Rominals keeps out of its other news, so they are counted
+  apart. The AI summary and the alerts don't use this panel.
+
+How it works within the free plan:
+
+- It allows 5 calls a minute. All copies of Rominals share them. Filling the
+  screener uses 4, or 2 while stocks are being opened, so a panel can
+  take a moment when several stocks are opened in a row.
+- The first time, a year of prices takes about an hour, newest day first. It goes
+  on in the background while the dashboard is open, and the screener can be used
+  meanwhile: longer changes say `n/a` until their days are in. After that it is
+  one call a day.
+- Prices are up to the last finished day before today. They are adjusted for
+  splits, not dividends.
+- Everything is kept in `market.db`, some 60 MB, next to `news.db`. It can be
+  deleted, and is then loaded again.
+- The data is for personal use and may not be passed on, so none of it goes into
+  the WhatsApp alerts.
 
 ### FMP calls
 
@@ -459,7 +493,7 @@ answers are shown instead.
 | `Ctrl+K` | Open or close the Journal tab |
 | `Ctrl+X` | Open or close the Evidence tab |
 | `Ctrl+U` | Open or close the Valuation tab: what the price needs, three cases and what was assumed. Read from the SEC's `companyfacts`, kept a day in the state folder; US companies in the app's list only |
-| `Ctrl+F` | Open or close the Screener for the watchlist. `SCREEN RSI < 40 MONTH > 5` in the `Ctrl+P` line filters it, `SCREEN ALL` shows every stock |
+| `Ctrl+F` | Open or close the Screener. `←` and `→` switch between the watchlist and [the whole market](#massive-data). `SCREEN RSI < 40 MONTH > 5` in the `Ctrl+P` line filters it, `SCREEN MARKET VOL > 3 SORT DAY` does so for the whole market, and `SCREEN ALL` shows every stock. `TRADED` is the millions of dollars traded a day |
 | `Ctrl+L` | Open or close the watchlist |
 | `+` | Add the typed ticker, or the stock on screen, to the watchlist |
 | `Delete` | Remove the selected stock, on the watchlist |

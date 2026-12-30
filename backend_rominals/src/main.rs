@@ -14,6 +14,7 @@ mod fundamentals;
 mod guard;
 mod holdings;
 mod journal;
+mod market;
 mod portfolio;
 mod quant;
 mod risk;

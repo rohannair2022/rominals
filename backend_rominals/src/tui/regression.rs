@@ -513,6 +513,7 @@ fn a_filter_from_the_palette_narrows_the_screener() {
     use super::keymap::entries;
     let stock = |ticker: &str, rsi| crate::screener::Stock {
         ticker: ticker.to_string(),
+        name: "Some Company Inc.".to_string(),
         date: "2026-12-24".parse().unwrap(),
         price: 50.0,
         day: None,
@@ -523,6 +524,7 @@ fn a_filter_from_the_palette_narrows_the_screener() {
         rsi,
         volume: None,
         high: None,
+        traded: None,
         averages: [None; 3],
         saved: false,
     };
@@ -550,4 +552,58 @@ fn a_filter_from_the_palette_narrows_the_screener() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn the_arrows_switch_the_screener_to_the_market_and_back() {
+    use crate::screener::{MarketNote, Scope, Screen};
+    let mut app = loaded();
+    app.active_tab = MainTab::Screener;
+    app.switch_screen();
+    assert_eq!(app.screen_scope, Scope::Market);
+    let mut stock = crate::screener::tests::sample().stocks.remove(0);
+    stock.name = "Apple Inc.".to_string();
+    app.screen = Some(Screen {
+        scope: Scope::Market,
+        market: Some(MarketNote {
+            days_loaded: 12,
+            days_wanted: 268,
+            left_out: 3_210,
+            problem: Some("no answer".to_string()),
+        }),
+        stocks: vec![stock],
+        ..Default::default()
+    });
+    let text = screen(&app, 160, 40);
+    for part in [
+        "WHOLE MARKET",
+        "12 of 268 days",
+        "Apple Inc.",
+        "0 rose, 1 fell",
+        "3210 stocks",
+        "PROBLEM: no answer",
+        "sorted by DAY",
+    ] {
+        assert!(text.contains(part), "{part} missing from {text}");
+    }
+    app.switch_screen();
+    assert!(app.screen_scope == Scope::Watchlist && app.screen.is_none());
+}
+
+/// The Screener as it is with the saved prices, and how long it takes:
+/// `cargo test --release live_market_screen -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs a filled market.db"]
+fn live_market_screen() {
+    use super::keymap::entries;
+    let line = std::env::var("ROMINALS_TEST_SCREEN").unwrap_or_else(|_| "screen market".into());
+    let mut app = loaded();
+    app.active_tab = MainTab::Screener;
+    app.set_screen(entries(&app, &line).remove(0).filter.unwrap());
+    let began = std::time::Instant::now();
+    app.screen = Some(crate::market::screen());
+    let measured = began.elapsed();
+    let began = std::time::Instant::now();
+    println!("{}", screen(&app, 150, 40));
+    println!("measured in {measured:?}, drawn in {:?}", began.elapsed());
 }

@@ -844,9 +844,13 @@ impl Builder<'_> {
         let Some(text) = self.text(ninjas::SHORT_TITLE).map(str::to_string) else {
             return self.miss("short interest");
         };
-        let Some(percent) = line_after(&text, "SHORT INTEREST").and_then(|line| {
-            let (before, _) = line.split_once("% of all shares")?;
-            before.rsplit(' ').next()?.parse::<f64>().ok()
+        let Some((percent, shares)) = line_after(&text, "SHORT INTEREST").and_then(|line| {
+            // Massive knows the float, API Ninjas all shares.
+            let shares = ["all shares", "the shares that trade"];
+            shares.into_iter().find_map(|shares| {
+                let (before, _) = line.split_once(&format!("% of {shares}"))?;
+                Some((before.rsplit(' ').next()?.parse::<f64>().ok()?, shares))
+            })
         }) else {
             return;
         };
@@ -861,7 +865,7 @@ impl Builder<'_> {
                 Lean::Neutral
             },
             "short interest",
-            format!("{percent:.1}% of all shares are sold short{change}"),
+            format!("{percent:.1}% of {shares} are sold short{change}"),
         );
         if let Some(change) = after(&text, "Change from the report before") {
             let claim = Claim::new("short interest", &["short"]).value(&format!("{change:.1}%"));
@@ -1563,6 +1567,25 @@ mod tests {
             .find(|fact| fact.text.contains(part))
             .unwrap_or_else(|| panic!("no fact with {part}: {:#?}", sheet.facts));
         (fact.scope, fact.lean, fact.text.clone())
+    }
+
+    #[test]
+    fn short_sales_are_read_from_either_source() {
+        for (shares, wanted) in [
+            ("all shares", "1.4% of all shares are sold short, +9.3%"),
+            (
+                "the shares that trade",
+                "1.4% of the shares that trade are sold short, +9.3%",
+            ),
+        ] {
+            let text = format!(
+                "SHORT INTEREST: 333.75 million shares sold short on 2026-11-30, 1.4% of {shares}\n\
+                 Change from the report before: +9.3%\nChange since 2026-06-30: +18.8%"
+            );
+            let panels = [panel(ninjas::SHORT_TITLE, text)];
+            let facts = sheet(&found(&panels, &[]));
+            assert!(format!("{facts:?}").contains(wanted), "{facts:?}");
+        }
     }
 
     #[test]

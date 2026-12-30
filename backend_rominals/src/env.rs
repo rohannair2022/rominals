@@ -70,6 +70,7 @@ const SETTINGS: &[(&str, Kind)] = &[
     ("LLM_MODEL", Kind::Text),
     ("LLM_PARALLEL_WORKERS", Kind::Number(1.0, 1e3)),
     ("LLM_TEMPERATURE", Kind::Number(0.0, 2.0)),
+    ("MASSIVE_API_KEY", Kind::Private),
     ("MLX_ENABLE_THINKING", Kind::Switch),
     ("MLX_MAX_TOKENS", Kind::Number(1.0, 1e6)),
     ("MLX_MODEL", Kind::Text),

@@ -1,4 +1,5 @@
 use super::fmp;
+use super::massive;
 use super::net::{self, FINNHUB_CALLS, Purpose, SUPERSEDED, Shared};
 use super::news::{COMPANY_NEWS_TITLE, MARKET_NEWS_TITLE, without_blocked};
 use super::ninjas;
@@ -17,7 +18,7 @@ const FINNHUB_LOOKBACK_DAYS: i64 = 365;
 pub const OUTLOOK_TITLE: &str = "Outlook";
 pub const BACKDROP_TITLE: &str = "Rates & Sectors";
 /// In the order the panels and the model get them.
-const DATASET_TITLES: [&str; 18] = [
+const DATASET_TITLES: [&str; 19] = [
     "Stock Profile",
     "Market News (General)",
     "Company News",
@@ -26,6 +27,8 @@ const DATASET_TITLES: [&str; 18] = [
     "Peers",
     "Insider Transactions",
     "Insider Sentiment",
+    // Comes by itself, as it may wait for a call.
+    massive::SENTIMENT_TITLE,
     "Financials Reported",
     "SEC Filings",
     "Earnings Surprises",
@@ -452,6 +455,17 @@ fn fetch_datasets(
             publish(text_dataset(BACKDROP_TITLE, backdrop));
         });
         scope.spawn(move || {
+            // Massive's has a trend. API Ninjas steps in when it can't answer.
+            let short = massive::short_panel(symbol, client.purpose).or_else(|error| {
+                if ninjas::enabled() && client.purpose.is_wanted() {
+                    ninjas::short_panel(symbol)
+                } else {
+                    Err(error)
+                }
+            });
+            publish(text_dataset(ninjas::SHORT_TITLE, short));
+        });
+        scope.spawn(move || {
             for (title, text) in ninjas::STOCK_TITLES
                 .into_iter()
                 .zip(ninjas::stock_panels(symbol))
@@ -491,6 +505,12 @@ fn fetch_datasets(
             .position(|title| *title == dataset.title)
     });
     datasets
+}
+
+/// The one panel that `fetch_finnhub_snapshot` leaves out.
+pub fn sentiment_dataset(symbol: &str, purpose: Purpose) -> FinnhubDatasetSnapshot {
+    let rows = massive::sentiment_panel(symbol, purpose);
+    text_dataset(massive::SENTIMENT_TITLE, rows)
 }
 
 /// How long Finnhub wants no more calls, from a refusal.

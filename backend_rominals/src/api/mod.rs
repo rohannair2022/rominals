@@ -5,6 +5,7 @@ pub mod finnhub;
 pub mod fmp;
 pub mod funds;
 pub mod google_news;
+pub mod massive;
 pub mod mlx;
 pub mod net;
 pub mod news;

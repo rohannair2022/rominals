@@ -59,8 +59,7 @@ where
 {
     if let Some(filter) = entry.filter {
         app.active_tab = MainTab::Screener;
-        app.screen_filter = filter;
-        app.screen_selected = 0;
+        app.set_screen(filter);
         return true;
     }
     if let Some(change) = entry.change {
@@ -193,6 +192,10 @@ where
         }
         (KeyCode::Tab, modifiers) if modifiers.contains(KeyModifiers::SHIFT) => {
             app.prev_finnhub_dataset();
+            true
+        }
+        (KeyCode::Left | KeyCode::Right, _) if app.active_tab == MainTab::Screener => {
+            app.switch_screen();
             true
         }
         (KeyCode::BackTab | KeyCode::Left | KeyCode::Char('['), _) => {

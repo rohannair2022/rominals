@@ -17,7 +17,7 @@ use crate::exposure::WhatIf;
 use crate::forecast::Forecast;
 use crate::holdings::{Change, Report};
 use crate::quant::Outlook;
-use crate::screener::{Filter, Screen};
+use crate::screener::{Filter, Scope, Screen};
 use crate::technical::{Facts, Summary};
 use crate::watch::notes::ChartNote;
 use crate::watch::{MAX_TICKERS, StockMove, WatchEvent, WatchQuote};
@@ -162,8 +162,10 @@ pub(crate) struct App {
     pub(crate) journal_scroll: u16,
     pub(crate) evidence_scroll: u16,
     pub(crate) valuation_scroll: u16,
-    /// The watchlist's figures; `None` until they are worked out.
+    /// The figures of the watchlist or the market; `None` until they are
+    /// worked out.
     pub(crate) screen: Option<Screen>,
+    pub(crate) screen_scope: Scope,
     pub(crate) screen_filter: Filter,
     pub(crate) screen_selected: usize,
     /// The last stock valued, or why it wasn't.
@@ -273,6 +275,7 @@ impl Default for App {
             evidence_scroll: 0,
             valuation_scroll: 0,
             screen: None,
+            screen_scope: Scope::default(),
             screen_filter: Filter::default(),
             screen_selected: 0,
             valuation: None,
@@ -700,6 +703,30 @@ impl App {
             content: String::new(),
             scroll: 0,
         };
+    }
+
+    /// Uses a filter line, on the stocks it names or else the same ones.
+    pub(crate) fn set_screen(&mut self, filter: Filter) {
+        let scope = filter.scope.unwrap_or(self.screen_scope);
+        self.screen_filter = match scope {
+            Scope::Market => filter.sorted_for_market(),
+            Scope::Watchlist => filter,
+        };
+        self.screen_selected = 0;
+        if scope != self.screen_scope {
+            self.screen_scope = scope;
+            self.screen = None;
+        }
+    }
+
+    /// The same filter on the other stocks.
+    pub(crate) fn switch_screen(&mut self) {
+        let mut filter = self.screen_filter.clone();
+        filter.scope = Some(match self.screen_scope {
+            Scope::Watchlist => Scope::Market,
+            Scope::Market => Scope::Watchlist,
+        });
+        self.set_screen(filter);
     }
 
     /// The stocks that match the filter, in the order shown.
