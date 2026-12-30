@@ -427,9 +427,9 @@ Limits of the free plan:
 
 A free [Massive](https://massive.com) key (once Polygon.io) adds:
 
-- **The whole market in the Screener** (`Ctrl+F`, then `←` or `→`): every
-  US-listed company share, not only the watchlist, with how many rose and how
-  many are above their averages. Funds, warrants and preferred shares are not in
+- **The whole market in the Screener** (`Ctrl+F`), which then opens on it; `←` and
+  `→` switch to the watchlist. Every US-listed company share, with how many rose
+  and, once the days for it are loaded, how many are above their averages. Funds, warrants and preferred shares are not in
   it. Stocks under $1, or with less than $1 million traded a day, are left out
   and counted.
 - **Short Sales**: the last 12 FINRA reports as a trend, the share of the float
@@ -445,13 +445,18 @@ How it works within the free plan:
 - It allows 5 calls a minute. All copies of Rominals share them. Filling the
   screener uses 4, or 2 while stocks are being opened, so a panel can
   take a moment when several stocks are opened in a row.
-- The first time, a year of prices takes about an hour, newest day first. It goes
-  on in the background while the dashboard is open, and the screener can be used
-  meanwhile: longer changes say `n/a` until their days are in. After that it is
-  one call a day.
+- Nothing is loaded until the Screener is opened, and then only the trading days
+  that the filter and the order need, newest first, one call each: 21 for most,
+  50 or 200 for an average, 120 for `RSI`, 253 for `YEAR` or `HIGH`. That is about
+  6 minutes for 21 days and an hour for 253, once; after that it is one call a
+  day. It goes on in the background while the dashboard is open.
+- The other figures of the rows on screen come from Yahoo, when the list stands
+  still for a moment. They are cut to the same day, and left out if the price is
+  not the same. Filters and the order never use them, as what matches can't
+  depend on what was looked at.
 - Prices are up to the last finished day before today. They are adjusted for
   splits, not dividends.
-- Everything is kept in `market.db`, some 60 MB, next to `news.db`. It can be
+- Everything is kept in `market.db`, up to some 60 MB, next to `news.db`. It can be
   deleted, and is then loaded again.
 - The data is for personal use and may not be passed on, so none of it goes into
   the WhatsApp alerts.

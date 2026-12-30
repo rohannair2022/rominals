@@ -577,7 +577,7 @@ fn the_arrows_switch_the_screener_to_the_market_and_back() {
     let text = screen(&app, 160, 40);
     for part in [
         "WHOLE MARKET",
-        "12 of 268 days",
+        "12 of the 268 trading days",
         "Apple Inc.",
         "0 rose, 1 fell",
         "3210 stocks",
@@ -586,6 +586,33 @@ fn the_arrows_switch_the_screener_to_the_market_and_back() {
     ] {
         assert!(text.contains(part), "{part} missing from {text}");
     }
+    // What is missing is asked for, shown, and then no longer asked for.
+    app.screen.as_mut().unwrap().stocks[0].month = None;
+    assert!(screen(&app, 160, 40).contains("..."));
+    let row = app.screen_lacking.borrow()[0].clone();
+    assert_eq!(row.0, "AAPL");
+    let mut found = crate::screener::tests::sample().stocks.remove(0);
+    (found.month, found.day) = (Some(77.7), Some(55.5));
+    let detail = |stock| crate::screener::Detail {
+        date: row.1,
+        stock,
+        at: std::time::Instant::now(),
+    };
+    app.screen_details
+        .insert(row.0.clone(), detail(Some(found)));
+    let text = screen(&app, 160, 40);
+    assert!(
+        text.contains("+77.7%") && !text.contains("+55.5%"),
+        "{text}"
+    );
+    assert!(app.screen_lacking.borrow().is_empty());
+    assert_eq!(app.tables()[0].rows.len(), 1);
+    // The filter still goes by the market's own figures.
+    app.set_screen(crate::screener::Filter::parse("month > 5").unwrap());
+    assert!(app.screened().is_empty());
+    app.screen_details.insert(row.0.clone(), detail(None));
+    app.set_screen(crate::screener::Filter::default());
+    assert!(screen(&app, 160, 40).contains("n/a"));
     app.switch_screen();
     assert!(app.screen_scope == Scope::Watchlist && app.screen.is_none());
 }
@@ -601,8 +628,31 @@ fn live_market_screen() {
     app.active_tab = MainTab::Screener;
     app.set_screen(entries(&app, &line).remove(0).filter.unwrap());
     let began = std::time::Instant::now();
-    app.screen = Some(crate::market::screen());
+    app.screen = Some(crate::market::screen(app.screen_filter.days_needed()));
     let measured = began.elapsed();
+    screen(&app, 150, 40);
+    // The rows on screen, as the dashboard asks for them.
+    let (ask, asked) = std::sync::mpsc::channel();
+    ask.send(app.screen_lacking.borrow().clone()).unwrap();
+    drop(ask);
+    let found = std::cell::RefCell::new(Vec::new());
+    crate::screener::run_details(
+        &asked,
+        |ticker| crate::api::yahoo::fetch_two_years(ticker).ok(),
+        |ticker, detail| {
+            found.borrow_mut().push((ticker, detail));
+            true
+        },
+    );
+    let details = found.into_inner();
+    let failed = details.iter().filter(|(_, detail)| detail.stock.is_none());
+    let failed: Vec<&String> = failed.map(|(ticker, _)| ticker).collect();
+    println!(
+        "{} rows from Yahoo in {:?}, nothing for {failed:?}",
+        details.len(),
+        began.elapsed() - measured
+    );
+    app.screen_details.extend(details);
     let began = std::time::Instant::now();
     println!("{}", screen(&app, 150, 40));
     println!("measured in {measured:?}, drawn in {:?}", began.elapsed());

@@ -266,6 +266,14 @@ pub fn fetch_daily_history(ticker: &str) -> Result<DailyHistory, Box<dyn Error>>
     })
 }
 
+/// Enough for every figure of the screener, for a stock that is only looked at
+/// in passing: not kept, and after everyone else's calls.
+pub fn fetch_two_years(ticker: &str) -> Result<DailyHistory, Box<dyn Error>> {
+    let body = YAHOO.chart(ticker, "2y", "1d", Purpose::Background, false)?;
+    daily_history(&first_result(body, ticker)?, Utc::now().timestamp())
+        .ok_or_else(|| io::Error::other(format!("Yahoo sent bad dates for {ticker}")).into())
+}
+
 static HISTORIES: LazyLock<LastGood<DailyHistory>> =
     LazyLock::new(|| LastGood::new(SAVED_HISTORIES));
 

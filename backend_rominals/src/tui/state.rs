@@ -17,14 +17,15 @@ use crate::exposure::WhatIf;
 use crate::forecast::Forecast;
 use crate::holdings::{Change, Report};
 use crate::quant::Outlook;
-use crate::screener::{Filter, Scope, Screen};
+use crate::screener::{Detail, Filter, Matches, Row, Scope, Screen, Stock};
 use crate::technical::{Facts, Summary};
 use crate::watch::notes::ChartNote;
 use crate::watch::{MAX_TICKERS, StockMove, WatchEvent, WatchQuote};
 use chrono::Utc;
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::time::Duration;
 
 /// Most stories a news panel keeps, newest first.
 pub(crate) const MAX_NEWS_ROWS: usize = 400;
@@ -166,6 +167,10 @@ pub(crate) struct App {
     /// worked out.
     pub(crate) screen: Option<Screen>,
     pub(crate) screen_scope: Scope,
+    /// Yahoo's figures for rows of the market that have been on screen.
+    pub(crate) screen_details: HashMap<String, Detail>,
+    /// The rows on screen that still need them, set each time it is drawn.
+    pub(crate) screen_lacking: RefCell<Vec<Row>>,
     pub(crate) screen_filter: Filter,
     pub(crate) screen_selected: usize,
     /// The last stock valued, or why it wasn't.
@@ -276,6 +281,8 @@ impl Default for App {
             valuation_scroll: 0,
             screen: None,
             screen_scope: Scope::default(),
+            screen_details: HashMap::new(),
+            screen_lacking: RefCell::new(Vec::new()),
             screen_filter: Filter::default(),
             screen_selected: 0,
             valuation: None,
@@ -536,7 +543,12 @@ impl App {
             let Some(screen) = &self.screen else {
                 return Vec::new();
             };
-            return vec![self.screen_filter.apply(&screen.stocks).table()];
+            // With what the rows on screen got from Yahoo.
+            let found = self.screen_filter.apply(&screen.stocks).passed;
+            let found: Vec<Stock> = found.iter().map(|stock| self.detailed(stock)).collect();
+            let passed = found.iter().collect();
+            let unknown = Vec::new();
+            return vec![Matches { passed, unknown }.table()];
         }
         if matches!(self.active_tab, MainTab::Portfolio | MainTab::Journal) {
             let Some(Ok(report)) = &self.portfolio else {
@@ -717,6 +729,31 @@ impl App {
             self.screen_scope = scope;
             self.screen = None;
         }
+    }
+
+    /// A stock of the screen with Yahoo's figures where its own are missing.
+    /// Filters don't use these: what matches can't depend on what was looked at.
+    pub(crate) fn detailed(&self, stock: &Stock) -> Stock {
+        let mut stock = stock.clone();
+        if let Some(Detail {
+            date,
+            stock: Some(found),
+            ..
+        }) = self.screen_details.get(&stock.ticker)
+            && *date == stock.date
+        {
+            stock.fill_from(found);
+        }
+        stock
+    }
+
+    /// Whether Yahoo should still be asked about a row.
+    pub(crate) fn wants_detail(&self, stock: &Stock) -> bool {
+        const TRY_AGAIN: Duration = Duration::from_secs(60);
+        self.screen_details.get(&stock.ticker).is_none_or(|detail| {
+            detail.date != stock.date
+                || (detail.stock.is_none() && detail.at.elapsed() >= TRY_AGAIN)
+        })
     }
 
     /// The same filter on the other stocks.

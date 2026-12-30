@@ -16,6 +16,7 @@ use chrono::{NaiveDate, Utc};
 use serde_json::json;
 use std::cmp::Ordering;
 use std::sync::mpsc::Receiver;
+use std::time::Instant;
 
 /// Trading days in a week, a month, a quarter and a year.
 const WEEK: usize = 5;
@@ -113,6 +114,36 @@ impl Stock {
     pub(crate) fn gap_to_average(&self, days: usize) -> Option<f64> {
         let at = AVERAGES.iter().position(|known| *known == days)?;
         percent_change(Some(self.price), self.averages[at])
+    }
+
+    /// Whether a figure in the table is not known; `wide` tables have more.
+    pub(crate) fn lacks(&self, wide: bool) -> bool {
+        let more = [Field::Quarter, Field::Year, Field::High];
+        [Field::Day, Field::Month, Field::Rsi, Field::Volume]
+            .iter()
+            .chain(if wide { &more[..] } else { &[] })
+            .any(|field| self.get(*field).is_none())
+            || self.averages[1..].contains(&None)
+    }
+
+    /// Takes over what isn't known here.
+    pub(crate) fn fill_from(&mut self, other: &Self) {
+        for (own, others) in [
+            (&mut self.day, other.day),
+            (&mut self.week, other.week),
+            (&mut self.month, other.month),
+            (&mut self.quarter, other.quarter),
+            (&mut self.year, other.year),
+            (&mut self.rsi, other.rsi),
+            (&mut self.volume, other.volume),
+            (&mut self.high, other.high),
+            (&mut self.traded, other.traded),
+        ] {
+            *own = own.or(others);
+        }
+        for (own, others) in self.averages.iter_mut().zip(other.averages) {
+            *own = own.or(others);
+        }
     }
 
     /// The figures as the Technical tab has them, plus the changes.
@@ -380,6 +411,29 @@ impl Filter {
         self.tests.is_empty()
     }
 
+    /// Trading days of prices that the conditions and the order need. Never
+    /// under a month, which says how much each stock usually trades.
+    pub(crate) fn days_needed(&self) -> usize {
+        /// The RSI is smoothed: with fewer days it would be another number.
+        const RSI_DAYS: usize = 120;
+        let of = |field| match field {
+            Field::Price => 1,
+            Field::Day => 2,
+            Field::Week => WEEK + 1,
+            Field::Month => MONTH + 1,
+            Field::Quarter => QUARTER + 1,
+            Field::Year | Field::High => YEAR + 1,
+            Field::Rsi => RSI_DAYS,
+            Field::Volume | Field::Traded => VOLUME_DAYS + 1,
+        };
+        let tests = self.tests.iter().map(|test| match test {
+            Test::Compare(field, ..) => of(*field),
+            Test::Average(_, days) => *days,
+        });
+        let order = self.order().map(|(field, _)| of(field));
+        tests.chain(order).fold(VOLUME_DAYS + 1, usize::max)
+    }
+
     /// The conditions as they were understood.
     pub(crate) fn text(&self) -> String {
         let tests: Vec<String> = self.tests.iter().map(|test| test.text()).collect();
@@ -551,7 +605,8 @@ fn measure(
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Ask {
     Watchlist(Vec<String>),
-    Market,
+    /// With so many trading days.
+    Market(usize),
 }
 
 /// Measures whatever is asked for, until `send` says to stop.
@@ -559,7 +614,7 @@ pub(crate) fn run(asked: &Receiver<Ask>, send: impl Fn(Screen) -> bool) {
     while let Ok(first) = asked.recv() {
         // Only the newest request still matters.
         let screen = match asked.try_iter().last().unwrap_or(first) {
-            Ask::Market => market::screen(),
+            Ask::Market(depth) => market::screen(depth),
             Ask::Watchlist(tickers) => measure(&tickers, |ticker| {
                 let history = yahoo::fetch_daily_history(ticker).map_err(|err| err.to_string())?;
                 Ok((history, yahoo::stale_history(ticker).is_some()))
@@ -567,6 +622,53 @@ pub(crate) fn run(asked: &Receiver<Ask>, send: impl Fn(Screen) -> bool) {
         };
         if !send(screen) {
             return;
+        }
+    }
+}
+
+/// A row of the market on screen that lacks figures: its ticker, day and price.
+pub(crate) type Row = (String, NaiveDate, f64);
+
+/// What Yahoo had for a row; `None` when it had nothing that fits.
+#[derive(Clone, Debug)]
+pub(crate) struct Detail {
+    pub(crate) date: NaiveDate,
+    pub(crate) stock: Option<Stock>,
+    pub(crate) at: Instant,
+}
+
+/// The figures up to the row's own day, so that all rows are of the same one.
+fn detail((ticker, date, price): &Row, history: &DailyHistory) -> Option<Stock> {
+    /// More than this and it is another stock, or a split only one of them has.
+    const SAME_PRICE: f64 = 0.01;
+    let upto = history.bars.partition_point(|bar| bar.date <= *date);
+    let stock = Stock::from_bars(ticker, "", &history.bars[..upto])?;
+    (stock.date == *date && (stock.price / price - 1.0).abs() <= SAME_PRICE).then_some(stock)
+}
+
+/// Asks Yahoo about the rows on screen, a few at a time. Rows that have been
+/// scrolled past are dropped as soon as others are asked for.
+pub(crate) fn run_details(
+    asked: &Receiver<Vec<Row>>,
+    fetch: impl Fn(&str) -> Option<DailyHistory> + Sync,
+    send: impl Fn(String, Detail) -> bool,
+) {
+    while let Ok(first) = asked.recv() {
+        let mut rows = asked.try_iter().last().unwrap_or(first);
+        while !rows.is_empty() {
+            let now: Vec<Row> = rows.drain(..rows.len().min(PARALLEL)).collect();
+            let found = run_parallel(PARALLEL, now.len(), |index| {
+                fetch(&now[index].0).and_then(|history| detail(&now[index], &history))
+            });
+            for ((ticker, date, _), stock) in now.into_iter().zip(found) {
+                let at = Instant::now();
+                if !send(ticker, Detail { date, stock, at }) {
+                    return;
+                }
+            }
+            if let Some(newer) = asked.try_iter().last() {
+                rows = newer;
+            }
         }
     }
 }
@@ -764,6 +866,80 @@ pub(crate) mod tests {
         assert!(young.month.is_some() && young.averages[0].is_some());
         assert_eq!((young.quarter, young.rsi, young.high), (None, None, None));
         assert_eq!(Stock::from_bars("UP", "", &[]), None);
+    }
+
+    #[test]
+    fn a_filter_knows_how_many_days_it_needs() {
+        for (line, days) in [
+            ("", 21),
+            ("SORT DAY", 21),
+            ("PRICE > 5 SORT MONTH", 22),
+            ("ABOVE50 DAY > 1", 50),
+            ("RSI < 30", 120),
+            ("BELOW200 RSI < 30", 200),
+            ("SORT YEAR", 253),
+        ] {
+            assert_eq!(Filter::parse(line).unwrap().days_needed(), days, "{line}");
+        }
+    }
+
+    #[test]
+    fn yahoo_fills_only_what_is_missing_and_only_for_the_same_day_and_price() {
+        let closes: Vec<f64> = (100..400).map(f64::from).collect();
+        let history = history(&closes);
+        let bars = &history.bars;
+        // Yahoo is a day ahead.
+        let (day, price) = (bars[298].date, bars[298].candle.close);
+        let mut row = Stock::from_bars("UP", "Up Inc", &bars[297..299]).unwrap();
+        row.day = Some(7.0);
+        assert!(row.lacks(false));
+        let found = detail(&("UP".to_string(), day, price), &history).unwrap();
+        row.fill_from(&found);
+        assert!(!row.lacks(true));
+        assert_eq!((row.day, row.date), (Some(7.0), day));
+        assert_eq!(
+            row.year,
+            change_over(
+                &bars[..299]
+                    .iter()
+                    .rev()
+                    .map(|bar| (bar.date, bar.candle.close))
+                    .collect::<Vec<_>>(),
+                YEAR,
+            )
+        );
+        for other in [("UP", day, price * 2.0), ("UP", day + Days::new(9), price)] {
+            assert_eq!(
+                detail(&(other.0.to_string(), other.1, other.2), &history),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn rows_scrolled_past_are_not_asked_for() {
+        let (ask, asked) = std::sync::mpsc::channel();
+        let rows = |from: usize, to: usize| -> Vec<Row> {
+            let day = "2026-12-24".parse().unwrap();
+            (from..to).map(|row| (row.to_string(), day, 1.0)).collect()
+        };
+        ask.send(rows(0, 20)).unwrap();
+        let ask = std::cell::RefCell::new(Some(ask));
+        let got = std::cell::RefCell::new(Vec::new());
+        run_details(
+            &asked,
+            |_| None,
+            |ticker, detail| {
+                assert!(detail.stock.is_none());
+                got.borrow_mut().push(ticker);
+                // Scrolled on during the first few.
+                if let Some(ask) = ask.borrow_mut().take() {
+                    ask.send(rows(50, 52)).unwrap();
+                }
+                true
+            },
+        );
+        assert_eq!(got.into_inner(), ["0", "1", "2", "3", "50", "51"]);
     }
 
     #[test]

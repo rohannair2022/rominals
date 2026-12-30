@@ -1,6 +1,6 @@
 //! Every US stock's daily prices, for the screener. Massive gives one day of
-//! all stocks per call, so a year is some 250 calls: they are made once, in
-//! the background, newest day first, and kept in `market.db`. Prices are kept
+//! all stocks per call. Only as many days are loaded as the screener's filters
+//! have needed, newest first, and they are kept in `market.db`. Prices are kept
 //! as they were traded and splits are applied when they are read, since a
 //! split tomorrow changes what every earlier price means.
 
@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,14 @@ const AFTER_AN_ERROR: Duration = Duration::from_secs(2 * 60);
 
 /// What last went wrong while filling.
 static PROBLEM: Mutex<Option<String>> = Mutex::new(None);
+
+/// Trading days that the screener has needed since the start; none until it is
+/// first opened.
+static DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn want(days: usize) {
+    DEPTH.fetch_max(days, Ordering::Relaxed);
+}
 
 fn problem() -> std::sync::MutexGuard<'static, Option<String>> {
     PROBLEM
@@ -162,11 +171,13 @@ fn fetch_names(db: &mut Connection, get: Get) -> Result<Value, String> {
     Ok(names.into())
 }
 
-/// Makes the calls that are due, or gives the first error.
+/// Makes the calls that are due for `depth` trading days, or gives the first
+/// error. `depth` may grow meanwhile.
 fn fill(
     db: &mut Connection,
     now: DateTime<Utc>,
     tried: &mut HashMap<NaiveDate, Instant>,
+    depth: &dyn Fn() -> usize,
     get: Get,
 ) -> Result<(), String> {
     let today = new_york(now);
@@ -191,7 +202,12 @@ fn fill(
         massive::save(db, SPLITS, &json!(rows), now.timestamp() + SPLITS_KEPT)?;
     }
     let known = known_days(db).map_err(stored)?;
+    let mut open = 0;
     for day in wanted_days(today) {
+        if open >= depth() {
+            break;
+        }
+        open += usize::from(known.get(&day) == Some(&true));
         let again = tried
             .get(&day)
             .is_some_and(|time| time.elapsed() < LOOK_AGAIN);
@@ -200,23 +216,32 @@ fn fill(
         }
         let path = format!("/v2/aggs/grouped/locale/us/market/stocks/{day}?adjusted=false");
         let bars = pack(&get(db, &path)?);
-        if bars.is_empty() && (today - day).num_days() < SETTLED_AFTER_DAYS {
+        // With a later day there already, an empty one was a holiday.
+        let settled = open > 0 || (today - day).num_days() >= SETTLED_AFTER_DAYS;
+        if bars.is_empty() && !settled {
             // A holiday, or prices that aren't there yet.
             tried.insert(day, Instant::now());
             continue;
         }
         keep_day(db, day, &bars, today)?;
+        open += usize::from(!bars.is_empty());
     }
     Ok(())
 }
 
-/// Keeps `market.db` up to date for as long as the program runs.
+/// Keeps `market.db` up to date once the screener has looked at the market.
 pub(crate) fn keep_filled() {
     if !massive::enabled() {
         return;
     }
+    const BRIEFLY: Duration = Duration::from_millis(500);
+    let depth = || DEPTH.load(Ordering::Relaxed);
     let mut tried = HashMap::new();
     loop {
+        if depth() == 0 {
+            thread::sleep(BRIEFLY);
+            continue;
+        }
         let mut get = |db: &mut Connection, path: &str| {
             let data = massive::get(db, path, Purpose::Background, PATIENCE)?;
             // A call that worked settles whatever went wrong before.
@@ -224,14 +249,17 @@ pub(crate) fn keep_filled() {
             Ok(data)
         };
         let filled = massive::open_default()
-            .and_then(|mut db| fill(&mut db, Utc::now(), &mut tried, &mut get));
-        let wait = if filled.is_ok() {
-            LOOK_AGAIN
-        } else {
-            AFTER_AN_ERROR
-        };
+            .and_then(|mut db| fill(&mut db, Utc::now(), &mut tried, &depth, &mut get));
+        let (ended, filled_to, worked) = (Instant::now(), depth(), filled.is_ok());
         *problem() = filled.err();
-        thread::sleep(wait);
+        // Another filter may need more days before the next look.
+        while if worked {
+            ended.elapsed() < LOOK_AGAIN && depth() <= filled_to
+        } else {
+            ended.elapsed() < AFTER_AN_ERROR
+        } {
+            thread::sleep(BRIEFLY);
+        }
     }
 }
 
@@ -248,11 +276,11 @@ fn unbroken(wanted: &[NaiveDate], known: &HashMap<NaiveDate, bool>) -> Vec<Naive
         .collect()
 }
 
-/// Every stock's figures, from what is saved so far.
-pub(crate) fn screen() -> Screen {
+/// Every stock's figures, from what is saved so far of `depth` trading days.
+pub(crate) fn screen(depth: usize) -> Screen {
     let mut screen = if massive::enabled() {
         massive::open_default()
-            .and_then(|db| measure(&db, new_york(Utc::now())))
+            .and_then(|db| measure(&db, new_york(Utc::now()), depth))
             .unwrap_or_else(|error| empty(Some(error)))
     } else {
         empty(Some(massive::NEEDS_KEY.to_string()))
@@ -277,14 +305,14 @@ fn empty(problem: Option<String>) -> Screen {
     }
 }
 
-fn measure(db: &Connection, today: NaiveDate) -> Result<Screen, String> {
+fn measure(db: &Connection, today: NaiveDate, depth: usize) -> Result<Screen, String> {
     let known = known_days(db).map_err(stored)?;
     let wanted = wanted_days(today);
     let days = unbroken(&wanted, &known);
     let mut screen = empty(None);
     let mut note = MarketNote {
-        days_loaded: wanted.iter().filter(|day| known.contains_key(day)).count(),
-        days_wanted: wanted.len(),
+        days_loaded: days.len().min(depth),
+        days_wanted: depth,
         ..MarketNote::default()
     };
     let names = massive::saved(db, NAMES, 0).map(|(names, _)| names);
@@ -452,24 +480,24 @@ mod tests {
             .unwrap()
             .to_utc();
         let (mut asked, mut tried) = (Vec::new(), HashMap::new());
-        fill(&mut db, now, &mut tried, &mut |_, path| {
+        fill(&mut db, now, &mut tried, &|| 253, &mut |_, path| {
             site(&mut asked, path)
         })
         .unwrap();
-        let days = wanted_days(new_york(now)).len();
-        assert_eq!(asked.len(), 3 + 1 + days);
+        // 253 trading days, a holiday, and one that isn't there yet.
+        assert_eq!(asked.len(), 3 + 1 + 253 + 2);
         // The 29th may still come, so it isn't taken for a holiday.
         assert!(asked[4].contains("2026-12-29") && tried.len() == 1);
         asked.clear();
-        fill(&mut db, now, &mut tried, &mut |_, path| {
+        fill(&mut db, now, &mut tried, &|| 253, &mut |_, path| {
             site(&mut asked, path)
         })
         .unwrap();
         assert!(asked.is_empty(), "{asked:?}");
 
-        let screen = measure(&db, new_york(now)).unwrap();
+        let screen = measure(&db, new_york(now), 253).unwrap();
         let note = screen.market.as_ref().unwrap();
-        assert_eq!((note.days_loaded, note.days_wanted), (days - 1, days));
+        assert_eq!((note.days_loaded, note.days_wanted), (253, 253));
         let tickers: Vec<&str> = screen.stocks.iter().map(|s| s.ticker.as_str()).collect();
         assert_eq!((tickers, note.left_out), (vec!["AAA", "B-B"], 1));
         let split = &screen.stocks[0];
@@ -483,6 +511,33 @@ mod tests {
     }
 
     #[test]
+    fn only_the_days_a_filter_needs_are_loaded() {
+        // The site has nothing for the 29th, only two days ago.
+        let now = DateTime::parse_from_rfc3339("2026-12-31T20:00:00Z")
+            .unwrap()
+            .to_utc();
+        let (mut db, mut asked) = (memory(), Vec::new());
+        let mut load = |depth: usize| {
+            asked.clear();
+            fill(
+                &mut db,
+                now,
+                &mut HashMap::new(),
+                &|| depth,
+                &mut |_, path| site(&mut asked, path),
+            )
+            .unwrap();
+            let days = measure(&db, new_york(now), depth).unwrap();
+            (asked.len(), days.market.unwrap().days_loaded)
+        };
+        // With the 30th there it is a holiday, and no hole in the history.
+        assert_eq!(load(2), (4 + 3, 2));
+        assert_eq!(load(2), (0, 2));
+        assert_eq!(load(5), (4, 5));
+        assert_eq!(load(2), (0, 2));
+    }
+
+    #[test]
     fn an_error_stops_the_filling_and_keeps_what_is_there() {
         let mut db = memory();
         let now = DateTime::parse_from_rfc3339("2026-12-30T20:00:00Z")
@@ -490,18 +545,24 @@ mod tests {
             .to_utc();
         let mut calls = 0;
         let mut asked = Vec::new();
-        let error = fill(&mut db, now, &mut HashMap::new(), &mut |_, path| {
-            calls += 1;
-            if calls > 10 {
-                return Err("down".to_string());
-            }
-            site(&mut asked, path)
-        });
+        let error = fill(
+            &mut db,
+            now,
+            &mut HashMap::new(),
+            &|| 253,
+            &mut |_, path| {
+                calls += 1;
+                if calls > 10 {
+                    return Err("down".to_string());
+                }
+                site(&mut asked, path)
+            },
+        );
         assert_eq!(error, Err("down".to_string()));
         // Four calls for the names and splits, and one day without an answer.
         assert_eq!(known_days(&db).unwrap().len(), 5);
         // Nothing saved yet is a screen without stocks, not an error.
-        let screen = measure(&memory(), new_york(now)).unwrap();
+        let screen = measure(&memory(), new_york(now), 21).unwrap();
         assert!(screen.stocks.is_empty() && screen.market.unwrap().days_loaded == 0);
     }
 
@@ -514,12 +575,18 @@ mod tests {
         let minutes = std::env::var("ROMINALS_TEST_MINUTES").ok();
         let minutes: u64 = minutes.and_then(|text| text.parse().ok()).unwrap_or(90);
         let until = Instant::now() + Duration::from_secs(minutes * 60);
-        let result = fill(&mut db, Utc::now(), &mut HashMap::new(), &mut |db, path| {
-            if Instant::now() > until {
-                return Err("time is up".to_string());
-            }
-            massive::get(db, path, Purpose::Background, PATIENCE)
-        });
+        let result = fill(
+            &mut db,
+            Utc::now(),
+            &mut HashMap::new(),
+            &|| 253,
+            &mut |db, path| {
+                if Instant::now() > until {
+                    return Err("time is up".to_string());
+                }
+                massive::get(db, path, Purpose::Background, PATIENCE)
+            },
+        );
         println!("{result:?}, {} days", known_days(&db).unwrap().len());
     }
 
@@ -529,7 +596,7 @@ mod tests {
     #[ignore = "needs the network and a filled market.db"]
     fn live_market_matches_yahoo() {
         let began = Instant::now();
-        let screen = screen();
+        let screen = screen(253);
         println!(
             "{} stocks in {:?}, {:?}",
             screen.stocks.len(),

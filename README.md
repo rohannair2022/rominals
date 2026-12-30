@@ -112,7 +112,7 @@ black-and-amber window, as in the pictures.
 | `Ctrl+S` | Technical analysis |
 | `Ctrl+B` | Analyst ratings |
 | `Ctrl+G` | Radar |
-| `Ctrl+F` | Screener (`←` `→` for the watchlist or the whole market) |
+| `Ctrl+F` | Screener (`←` `→` switch between the whole market and the watchlist) |
 | `Ctrl+L` | Watchlist (`+` adds a stock) |
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
 | `Ctrl+E` | Change the chart indicators |

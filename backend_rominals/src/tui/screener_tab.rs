@@ -16,7 +16,7 @@ const WARNING: &str = "A screen is a filter, not a forecast: it says what these 
 not what they will do. Only the watchlist is looked at, each price in the stock's own currency.";
 const MARKET_WARNING: &str = "A screen is a filter, not a forecast: it says what these stocks have \
 done, not what they will do. US-listed company shares only, no funds. Prices are up to the last \
-finished day before today, adjusted for splits but not dividends. Data: Massive.";
+finished day before today, adjusted for splits but not dividends. Data: Massive, and Yahoo for the rows on screen.";
 const HOW: &str = "CTRL+P, then SCREEN PRICE > 20 RSI < 40 MONTH > 5 BELOW200 SORT MONTH";
 /// Room for the changes over a quarter and a year, and the 52-week high.
 const WIDE: u16 = 104;
@@ -26,17 +26,18 @@ const NAME_WIDTH: usize = 24;
 /// Tickers to list before only counting them.
 const MOST_NAMED: usize = 12;
 
-fn cell(value: Option<f64>, width: usize, places: usize) -> Span<'static> {
+/// `missing` says why there is no value: not known, or on its way.
+fn cell(value: Option<f64>, width: usize, places: usize, missing: &str) -> Span<'static> {
     match value {
         Some(value) => Span::styled(format!("{value:>width$.places$}"), theme::fg(VALUE)),
-        None => dim(format!("{:>width$}", "n/a")),
+        None => dim(format!("{missing:>width$}")),
     }
 }
 
-fn change(value: Option<f64>) -> Span<'static> {
+fn change(value: Option<f64>, missing: &str) -> Span<'static> {
     match value {
         Some(value) => Span::styled(format!("{value:>+8.1}%"), theme::signed(value)),
-        None => dim(format!("{:>9}", "n/a")),
+        None => dim(format!("{missing:>9}")),
     }
 }
 
@@ -50,13 +51,19 @@ fn header(wide: bool, named: bool) -> Line<'static> {
         text += &format!("{:>9}{:>9}{:>9}", "QUARTER", "YEAR", "VS HIGH");
     }
     text += &format!(
-        "{:>6}{:>6}{:>9}{:>9}  {}",
+        "{:>6}{:>8}{:>9}{:>9}  {}",
         "RSI", "VOL", "VS 50D", "VS 200D", "TO"
     );
     Line::from(label(text))
 }
 
-fn stock_line(stock: &Stock, wide: bool, named: bool, selected: bool) -> Line<'static> {
+fn stock_line(
+    stock: &Stock,
+    (wide, named): (bool, bool),
+    loading: bool,
+    selected: bool,
+) -> Line<'static> {
+    let missing = if loading { "..." } else { "n/a" };
     let mut spans = vec![Span::styled(
         format!("{:<9.9}", stock.ticker),
         theme::bold(AMBER),
@@ -69,20 +76,20 @@ fn stock_line(stock: &Stock, wide: bool, named: bool, selected: bool) -> Line<'s
         )));
     }
     spans.extend([
-        cell(stock.get(Field::Price), 10, 2),
-        change(stock.get(Field::Day)),
-        change(stock.get(Field::Month)),
+        cell(stock.get(Field::Price), 10, 2, missing),
+        change(stock.get(Field::Day), missing),
+        change(stock.get(Field::Month), missing),
     ]);
     if wide {
         for field in [Field::Quarter, Field::Year, Field::High] {
-            spans.push(change(stock.get(field)));
+            spans.push(change(stock.get(field), missing));
         }
     }
     spans.extend([
-        cell(stock.get(Field::Rsi), 6, 1),
-        cell(stock.get(Field::Volume), 6, 1),
-        change(stock.gap_to_average(50)),
-        change(stock.gap_to_average(200)),
+        cell(stock.get(Field::Rsi), 6, 1, missing),
+        cell(stock.get(Field::Volume), 8, 1, missing),
+        change(stock.gap_to_average(50), missing),
+        change(stock.gap_to_average(200), missing),
         dim(format!("  {}", stock.date.format("%b %-d"))),
     ]);
     let line = Line::from(spans);
@@ -111,12 +118,11 @@ fn market_lines(screen: &Screen) -> Vec<(String, ratatui::style::Color)> {
     if let Some(problem) = &note.problem {
         lines.push((format!("PROBLEM: {problem}"), DOWN));
     }
-    // One or two days at the top can be a holiday that isn't certain yet.
-    if note.days_loaded + 3 < note.days_wanted {
+    if note.days_loaded < note.days_wanted {
         lines.push((
             format!(
-                "LOADING: {} of {} days so far, newest first. Longer changes and averages say n/a \
-                 until their days are in. This happens once and takes about an hour.",
+                "LOADING: {} of the {} trading days this filter needs, up to 4 a minute, once. The \
+                 rows on screen get their other figures from Yahoo.",
                 note.days_loaded, note.days_wanted
             ),
             YELLOW,
@@ -265,6 +271,7 @@ pub(super) fn render_tab(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(top), above);
     frame.render_widget(Paragraph::new(bottom), below);
 
+    app.screen_lacking.borrow_mut().clear();
     let Some(screen) = &app.screen else { return };
     let found = app.screen_filter.apply(&screen.stocks).passed;
     if found.is_empty() {
@@ -285,7 +292,19 @@ pub(super) fn render_tab(frame: &mut Frame, app: &App, area: Rect) {
             .enumerate()
             .skip(first)
             .take(height)
-            .map(|(index, stock)| stock_line(stock, wide, named, index == selected)),
+            .map(|(index, stock)| {
+                let stock = if market {
+                    app.detailed(stock)
+                } else {
+                    (*stock).clone()
+                };
+                let loading = market && stock.lacks(wide) && app.wants_detail(&stock);
+                if loading {
+                    let row = (stock.ticker.clone(), stock.date, stock.price);
+                    app.screen_lacking.borrow_mut().push(row);
+                }
+                stock_line(&stock, (wide, named), loading, index == selected)
+            }),
     );
     frame.render_widget(Paragraph::new(lines), table);
 }

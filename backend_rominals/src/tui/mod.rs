@@ -33,6 +33,7 @@ use crate::api::finnhub::{
 };
 use crate::api::fmp;
 use crate::api::google_news;
+use crate::api::massive;
 use crate::api::mlx::{
     AnalysisUpdate, SummaryUpdate, analyze_company_workers, llm_backend_label,
     preload_worker_models, shutdown_mlx_server,
@@ -43,7 +44,7 @@ use crate::api::news_store::NewsStore;
 use crate::api::ninjas;
 use crate::api::yahoo::{
     CandleRange, DailyHistory, Meta, QuoteSnapshot, fetch_daily_history, fetch_quote_or_last,
-    stale_history,
+    fetch_two_years, stale_history,
 };
 use crate::env::env_value;
 use crate::facts::{self, Found};
@@ -52,7 +53,7 @@ use crate::guard::Sheet;
 use crate::holdings::{self, Change, Report};
 use crate::market;
 use crate::quant::{self, Outlook};
-use crate::screener::{self, Ask, Scope, Screen};
+use crate::screener::{self, Ask, Detail, Row, Scope, Screen};
 use crate::technical::{BENCHMARK, Earnings, Facts, Summary, analyze, summarize};
 use crate::watch::notes::{self, ChartNote, NotesRequest};
 use crate::watch::{self, WatchEvent};
@@ -137,6 +138,8 @@ enum AnalysisEvent {
     Radar(Box<ninjas::Panels>),
     Portfolio(Box<Result<Report, String>>),
     Screen(Box<Screen>),
+    /// Yahoo's figures for one row of the market.
+    ScreenDetail(String, Box<Detail>),
     Valuation {
         ticker: String,
         result: Box<Result<Valued, String>>,
@@ -888,6 +891,9 @@ fn apply_analysis_event(app: &mut App, event: AnalysisEvent) {
         AnalysisEvent::Watch(_) => {}
         AnalysisEvent::Analysts(update) => app.set_analysts(update),
         AnalysisEvent::Portfolio(result) => app.set_portfolio(*result),
+        AnalysisEvent::ScreenDetail(ticker, detail) => {
+            app.screen_details.insert(ticker, *detail);
+        }
         // The other stocks may have been chosen in the meantime.
         AnalysisEvent::Screen(screen) if screen.scope != app.screen_scope => {}
         AnalysisEvent::Screen(screen) => {
@@ -1109,7 +1115,9 @@ fn start_chart_notes(tx: &Sender<AnalysisEvent>) -> Sender<NotesRequest> {
 /// The screener's prices are daily ones, so this only catches a new day.
 const SCREEN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// While the market's prices are still coming in.
-const SCREEN_LOADING_INTERVAL: Duration = Duration::from_secs(45);
+const SCREEN_LOADING_INTERVAL: Duration = Duration::from_secs(20);
+/// Rows that are only scrolled past are not worth a call.
+const SCREEN_SETTLED: Duration = Duration::from_millis(300);
 
 /// What the Screener tab needs now, and how soon it needs it again.
 fn screen_wanted(app: &App) -> (Ask, Duration) {
@@ -1126,7 +1134,7 @@ fn screen_wanted(app: &App) -> (Ask, Duration) {
             } else {
                 SCREEN_INTERVAL
             };
-            (Ask::Market, interval)
+            (Ask::Market(app.screen_filter.days_needed()), interval)
         }
     }
 }
@@ -1138,6 +1146,53 @@ fn start_screener(tx: &Sender<AnalysisEvent>) -> Sender<Ask> {
         screener::run(&asked, |screen| {
             tx.send(AnalysisEvent::Screen(Box::new(screen))).is_ok()
         });
+    });
+    ask
+}
+
+/// Which rows on screen Yahoo is asked about, and when.
+#[derive(Default)]
+struct DetailRequests {
+    lacking: Vec<Row>,
+    since: Option<Instant>,
+    sent: Vec<Row>,
+}
+
+impl DetailRequests {
+    /// The rows to ask for now: those on screen, once it has stood still and
+    /// if one of them is new.
+    fn next(&mut self, lacking: &[Row], now: Instant) -> Option<Vec<Row>> {
+        if lacking != self.lacking {
+            self.lacking = lacking.to_vec();
+            self.since = Some(now);
+        }
+        // Tried again later, a row that failed is new.
+        if lacking.is_empty() {
+            self.sent.clear();
+        }
+        let settled = self
+            .since
+            .is_some_and(|since| now - since >= SCREEN_SETTLED);
+        let new = lacking.iter().any(|row| !self.sent.contains(row));
+        (settled && new).then(|| {
+            self.sent = lacking.to_vec();
+            self.sent.clone()
+        })
+    }
+}
+
+fn start_screen_details(tx: &Sender<AnalysisEvent>) -> Sender<Vec<Row>> {
+    let (ask, asked) = mpsc::channel();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        screener::run_details(
+            &asked,
+            |ticker| fetch_two_years(ticker).ok(),
+            |ticker, detail| {
+                let detail = Box::new(detail);
+                tx.send(AnalysisEvent::ScreenDetail(ticker, detail)).is_ok()
+            },
+        );
     });
     ask
 }
@@ -1207,6 +1262,12 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
         let screener = start_screener(&analysis_tx);
         let mut screen_asked = None;
         thread::spawn(market::keep_filled);
+        let screen_details = start_screen_details(&analysis_tx);
+        let mut detail_requests = DetailRequests::default();
+        // The whole market comes first where it can be had.
+        if massive::enabled() {
+            app.switch_screen();
+        }
         let mut notes_asked: Option<(String, CandleRange, Instant)> = None;
         let feeds_tx = analysis_tx.clone();
         thread::spawn(move || {
@@ -1272,8 +1333,15 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
                         *asked != ask || time.elapsed() >= interval
                     })
                 {
+                    if let Ask::Market(days) = ask {
+                        market::want(days);
+                    }
                     screen_asked = Some((ask.clone(), Instant::now()));
                     let _ = screener.send(ask);
+                }
+                let lacking = app.screen_lacking.borrow();
+                if let Some(rows) = detail_requests.next(&lacking, Instant::now()) {
+                    let _ = screen_details.send(rows);
                 }
             }
             if let Some((ticker, meta)) = valuation_tab::wanted(&app) {
@@ -1370,6 +1438,27 @@ pub(crate) fn run_tui(initial_ticker: Option<String>) -> Result<(), Box<dyn Erro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_asked_for_once_the_screen_stands_still() {
+        let row = |ticker: &str| (ticker.to_string(), "2026-12-24".parse().unwrap(), 1.0);
+        let (first, second) = ([row("A"), row("B")], [row("B"), row("C")]);
+        let mut requests = DetailRequests::default();
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        assert_eq!(requests.next(&first, at(0)), None);
+        // Scrolled on before it was asked for.
+        assert_eq!(requests.next(&second, at(200)), None);
+        assert_eq!(requests.next(&second, at(400)), None);
+        assert_eq!(requests.next(&second, at(500)), Some(second.to_vec()));
+        assert_eq!(requests.next(&second, at(900)), None);
+        // B has come in; C is still on its way.
+        assert_eq!(requests.next(&second[1..], at(1000)), None);
+        assert_eq!(requests.next(&second[1..], at(2000)), None);
+        assert_eq!(requests.next(&first, at(2100)), None);
+        assert_eq!(requests.next(&first, at(2400)), Some(first.to_vec()));
+        assert_eq!(requests.next(&[], at(3000)), None);
+    }
 
     /// Loads a ticker the way Enter does, until the Technical tab is full:
     /// `cargo test --release live_ticker_load -- --ignored --nocapture`.

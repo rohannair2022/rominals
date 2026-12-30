@@ -171,7 +171,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
         Command::Tab(MainTab::Screener),
         "CTRL+F",
         ctrl('f'),
-        "Screener: filter the watchlist or the whole market",
+        "Screener: filter the whole market or the watchlist",
         &["SCREEN", "SCREENER", "FILTER"],
         None,
     ),
