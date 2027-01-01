@@ -4,7 +4,7 @@
 //! The measurements themselves are ignored tests in `evalstats::measure`.
 
 // Most of this is used by the measurements only, until the UI shows grades.
-#![allow(dead_code)]
+#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 pub(crate) mod measure;
@@ -307,6 +307,8 @@ pub(crate) fn deflated_sharpe(
 /// from year to year.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Grade {
+    /// No signal has earned it yet.
+    #[allow(dead_code)]
     Supported,
     Weak,
     NoEdge,

@@ -1,7 +1,7 @@
 //! Does a price trend, wander or return to its mean? Pure arithmetic.
 
 // Not on screen yet.
-#![allow(dead_code)]
+#![cfg_attr(not(test), allow(dead_code))]
 
 /// Lo and MacKinlay: the variance of `ratio.1`-day changes against that of
 /// one-day changes. 1 for a random walk, above 1 when moves carry on, under 1

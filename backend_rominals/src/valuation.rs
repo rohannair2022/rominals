@@ -12,7 +12,6 @@
 //! Checked against Aswath Damodaran's valuation of Disney (November 2013) in
 //! <https://pages.stern.nyu.edu/~adamodar/pdfiles/execcf16/session12.pdf>;
 //! see the tests.
-#![allow(dead_code)] // Until the valuation screen uses it.
 
 use std::fmt;
 
@@ -163,6 +162,8 @@ pub(crate) enum StockPay {
     /// As GAAP and IFRS do. It must not be added back.
     Expensed,
     /// The margin is an "adjusted" one: a year's stock pay to take off.
+    // No source of adjusted margins yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     LeftOut(f64),
 }
 

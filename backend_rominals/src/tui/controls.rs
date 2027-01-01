@@ -155,7 +155,7 @@ where
 
     match palette::handle(app, &key_event) {
         Outcome::Done => return true,
-        Outcome::Chosen(entry) => return choose(app, entry, fetch_quote),
+        Outcome::Chosen(entry) => return choose(app, *entry, fetch_quote),
         Outcome::Pass => {}
     }
     if let Some(command) = keymap::command_for(&key_event) {
@@ -345,8 +345,10 @@ mod tests {
 
     #[test]
     fn handle_event_refreshes_on_ctrl_r() {
-        let mut app = App::default();
-        app.active_ticker = Some("MSFT".to_string());
+        let mut app = App {
+            active_ticker: Some("MSFT".to_string()),
+            ..App::default()
+        };
         let event = Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
         let called = Cell::new(false);
 
@@ -472,8 +474,10 @@ mod tests {
 
     #[test]
     fn handle_event_brackets_switch_finnhub_without_refreshing_yahoo() {
-        let mut app = App::default();
-        app.active_ticker = Some("AAPL".to_string());
+        let mut app = App {
+            active_ticker: Some("AAPL".to_string()),
+            ..App::default()
+        };
         let next = Event::Key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
         let called = Cell::new(false);
 
@@ -493,8 +497,10 @@ mod tests {
 
     #[test]
     fn handle_event_keeps_typing_letters_for_ticker_input() {
-        let mut app = App::default();
-        app.active_ticker = Some("MSFT".to_string());
+        let mut app = App {
+            active_ticker: Some("MSFT".to_string()),
+            ..App::default()
+        };
         let event = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         let called = Cell::new(false);
 
@@ -511,8 +517,10 @@ mod tests {
 
     #[test]
     fn handle_event_switches_yahoo_range_with_ctrl_hotkey() {
-        let mut app = App::default();
-        app.active_ticker = Some("AAPL".to_string());
+        let mut app = App {
+            active_ticker: Some("AAPL".to_string()),
+            ..App::default()
+        };
         let event = Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
         let called = Cell::new(false);
 
