@@ -12,7 +12,7 @@
 //! - `openai`: any OpenAI-compatible server that is already running, such as
 //!   LM Studio.
 
-use super::net::{Purpose, SUPERSEDED};
+use super::net::{Purpose, SUPERSEDED, lock};
 use crate::env::parse_env_bool;
 use crate::guard::{Checked, Checker, Cite, Heading, Layout, RULES, Scope, Sheet};
 use serde_json::{Value, json};
@@ -277,9 +277,7 @@ impl RequestPermit {
         const LOOK_AGAIN: Duration = Duration::from_millis(100);
         let limit = limit.max(1);
         let background = purpose == Purpose::Background;
-        let mut requests = REQUESTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut requests = lock(&REQUESTS);
         requests.waiting += usize::from(!background);
         while purpose.is_wanted()
             && (requests.active >= limit || (background && requests.waiting > 0))
@@ -299,9 +297,7 @@ impl RequestPermit {
 
 impl Drop for RequestPermit {
     fn drop(&mut self) {
-        let mut requests = REQUESTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut requests = lock(&REQUESTS);
         requests.active = requests.active.saturating_sub(1);
         // All, as the one woken might have to let another go first.
         REQUEST_SLOT_FREED.notify_all();
@@ -1067,18 +1063,15 @@ fn ensure_ollama_model_available(base_url: &str, model: &str) -> Result<(), Box<
 fn ollama_tags_include(tags: &Value, model: &str) -> bool {
     let wanted = model.trim();
     let wanted_latest = format!("{wanted}:latest");
-    tags["models"]
-        .as_array()
-        .map(|models| {
-            models.iter().any(|entry| {
-                ["name", "model"].iter().any(|key| {
-                    entry[*key]
-                        .as_str()
-                        .is_some_and(|name| name == wanted || name == wanted_latest)
-                })
+    tags["models"].as_array().is_some_and(|models| {
+        models.iter().any(|entry| {
+            ["name", "model"].iter().any(|key| {
+                entry[*key]
+                    .as_str()
+                    .is_some_and(|name| name == wanted || name == wanted_latest)
             })
         })
-        .unwrap_or(false)
+    })
 }
 
 /// `generate` runs one prompt; tests swap in a fake model.
@@ -1133,11 +1126,7 @@ fn run_parallel_workers<FGenerate, FUpdate>(
                     });
                 let result = WorkerResult { index, output };
 
-                if let Some(sections) = summary_role
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take()
-                {
+                if let Some(sections) = lock(&summary_role).take() {
                     condenser = Some((section.title, sections, config.clone()));
                 }
                 let _ = section_tx.send(result.clone());

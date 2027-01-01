@@ -5,7 +5,7 @@
 //! split tomorrow changes what every earlier price means.
 
 use crate::api::massive::{self, SPLITS, Splits, shares_since, split_of, split_rows, stored};
-use crate::api::net::Purpose;
+use crate::api::net::{Purpose, lock};
 use crate::api::yahoo::{Candle, DailyBar, is_weekend};
 use crate::screener::{MarketNote, Scope, Screen, Stock};
 use chrono::{DateTime, Duration as Days, NaiveDate, NaiveTime, Utc};
@@ -51,9 +51,7 @@ pub(crate) fn want(days: usize) {
 }
 
 fn problem() -> std::sync::MutexGuard<'static, Option<String>> {
-    PROBLEM
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock(&PROBLEM)
 }
 
 /// The date in New York, up to an hour late in summer: a day's prices are

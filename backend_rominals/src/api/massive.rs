@@ -7,6 +7,7 @@ use super::net::{self, Purpose, SUPERSEDED};
 use super::news::is_blocked;
 use super::news_store::state_dir;
 use super::ninjas::is_us_symbol;
+use crate::db;
 use crate::env::env_value;
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -54,18 +55,13 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     /// Switching a new file to WAL fails when two threads do it at once.
     static OPENING: Mutex<()> = Mutex::new(());
     let _one_at_a_time = OPENING.lock();
-    let db = Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(10))?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
+    let db = db::connect(path)?;
     db.execute_batch(SCHEMA)?;
     Ok(db)
 }
 
 pub fn open_default() -> Result<Connection, String> {
-    let dir = state_dir();
-    // Opening the file reports the error if this fails.
-    let _ = std::fs::create_dir_all(&dir);
-    open(&dir.join("market.db")).map_err(stored)
+    open(&state_dir().join("market.db")).map_err(stored)
 }
 
 pub fn stored(err: rusqlite::Error) -> String {

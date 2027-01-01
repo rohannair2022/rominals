@@ -5,6 +5,7 @@
 
 use super::net::{self, Shared};
 use super::news_store::state_dir;
+use crate::db;
 use crate::env::env_value;
 use crate::forecast::Target;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc, Weekday};
@@ -56,18 +57,13 @@ impl FmpStore {
         /// Switching a new file to WAL fails when two threads do it at once.
         static OPENING: Mutex<()> = Mutex::new(());
         let _one_at_a_time = OPENING.lock();
-        let db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(10))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        let db = db::connect(path)?;
         db.execute_batch(SCHEMA)?;
         Ok(Self { db })
     }
 
     fn open_default() -> rusqlite::Result<Self> {
-        let dir = state_dir();
-        // Opening the file reports the error if this fails.
-        let _ = std::fs::create_dir_all(&dir);
-        Self::open(&dir.join("news.db"))
+        Self::open(&state_dir().join("news.db"))
     }
 
     /// Calls left, counting those of the last 24 hours. FMP's own count starts

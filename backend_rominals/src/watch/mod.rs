@@ -114,9 +114,7 @@ fn save_list_to(path: &Path, tickers: &[String]) -> io::Result<()> {
 /// Whether moves go to WhatsApp as well as on screen.
 pub(crate) fn sending_enabled() -> bool {
     env_value("ROMINALS_WHATSAPP_GROUP_JID").is_some()
-        && env_value("ROMINALS_MOVE_ALERTS")
-            .and_then(|raw| crate::env::parse_env_bool(&raw))
-            .unwrap_or(true)
+        && crate::env::switch("ROMINALS_MOVE_ALERTS", true)
 }
 
 /// Yahoo's errors can hold a whole JSON reply.

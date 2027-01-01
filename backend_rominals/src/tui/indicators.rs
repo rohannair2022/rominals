@@ -4,6 +4,7 @@
 
 use super::theme;
 use crate::api::yahoo::Candle;
+use crate::evalstats::mean;
 use ratatui::style::Color;
 
 pub(super) const FAST: usize = 9;
@@ -85,10 +86,6 @@ pub(super) fn curves(candles: &[Candle], overlay: Overlay) -> Vec<Curve> {
 
 fn closes(candles: &[Candle]) -> Vec<f64> {
     candles.iter().map(|candle| candle.close).collect()
-}
-
-fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
 }
 
 /// Exponential moving average, started from the simple average.

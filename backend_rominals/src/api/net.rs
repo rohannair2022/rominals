@@ -27,7 +27,7 @@ pub fn http() -> &'static Client {
 }
 
 /// Locks even after a panic elsewhere: nothing here is left half-changed.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
