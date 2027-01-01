@@ -17,58 +17,88 @@ Most of this page is about the dashboard; the other two are [below](#ask-and-ale
 rominals/
 ├── backend_rominals/
 │   └── src/
-│       ├── main.rs                # CLI arg parsing, picks the mode
-│       ├── ask.rs                 # ask mode: terminal chat
-│       ├── env.rs                 # reads settings from environment variables
-│       ├── facts.rs               # everything known about a stock as short facts for the model
-│       ├── guard.rs               # checks the model's answers against those facts
-│       ├── forecast.rs            # 12-month price: analysts' targets and our estimate
-│       ├── quant.rs               # GARCH, regimes, simulated range, verdict odds
-│       ├── technical.rs           # Technical tab: levels, swing setup, bias, number check
-│       ├── analysts.rs            # analyst ratings: hourly call, storage, flags, sending
+│       ├── main.rs               # CLI arg parsing, picks the mode
+│       ├── ask.rs                # ask mode: terminal chat
+│       ├── env.rs                # reads settings from environment variables
+│       ├── db.rs                 # opens the SQLite files; versioned tables of news.db
+│       ├── facts.rs              # everything known about a stock as short facts for the model
+│       ├── guard.rs              # checks the model's answers against those facts
+│       ├── claims.rs             # what a fact says: direction, subject, size
+│       ├── forecast.rs           # 12-month price: analysts' targets and our estimate
+│       ├── quant.rs              # GARCH, regimes, simulated range, verdict odds
+│       ├── quant/compare.rs      # compares those models with others (ignored tests)
+│       ├── evalstats.rs          # how far each signal can be trusted
+│       ├── evalstats/measure.rs  # the measurements behind that (ignored tests)
+│       ├── risk.rs               # volatility, beta, value at risk
+│       ├── series.rs             # does a price trend or turn back
+│       ├── exposure.rs           # today's holdings replayed over past prices
+│       ├── fundamentals.rs       # company reports from the SEC, as known on a day
+│       ├── valuation.rs          # discounted cash flow, and what the price implies
+│       ├── valuation_report.rs   # everything the Valuation tab shows
+│       ├── portfolio.rs          # positions from the trades written down
+│       ├── holdings.rs           # the Portfolio tab: positions at today's prices
+│       ├── journal.rs            # the thesis journal
+│       ├── market.rs             # every US stock's daily prices, for the screener
+│       ├── screener.rs           # filters the watchlist or the whole market
+│       ├── export.rs             # saves what is on screen as CSV and JSON
+│       ├── technical.rs          # Technical tab: levels, swing setup, bias, number check
+│       ├── analysts.rs           # analyst ratings: hourly call, storage, flags, sending
 │       ├── alerts/
-│       │   ├── mod.rs             # alerts: poll, dedupe, send, log
-│       │   └── significance.rs    # story scoring and tagging
+│       │   ├── mod.rs            # alerts: poll, dedupe, send, log
+│       │   └── significance.rs   # story scoring and tagging
 │       ├── watch/
-│       │   ├── mod.rs             # watchlist: list file, quote polling, sending moves
-│       │   ├── moves.rs           # what counts as a massive move
-│       │   ├── cause.rs           # finds the news behind a move
-│       │   ├── funds.rs           # the holdings behind a fund's move
-│       │   ├── notes.rs           # news notes for the price chart
-│       │   └── store.rs           # moves already reported, in news.db
+│       │   ├── mod.rs            # watchlist: list file, quote polling, sending moves
+│       │   ├── moves.rs          # what counts as a massive move
+│       │   ├── cause.rs          # finds the news behind a move
+│       │   ├── funds.rs          # the holdings behind a fund's move
+│       │   ├── notes.rs          # news notes for the price chart
+│       │   └── store.rs          # moves already reported, in news.db
 │       ├── tui/
-│       │   ├── mod.rs             # app loop, event handling, threading, orchestration
-│       │   ├── state.rs           # central App state model
-│       │   ├── controls.rs        # keyboard controls and ticker normalization
-│       │   ├── analysts_tab.rs    # Analysts tab
-│       │   ├── radar.rs           # Radar tab
-│       │   ├── candles.rs         # candle chart
-│       │   ├── indicators.rs      # EMA, Bollinger, Kalman, RSI, MACD, entry setups
-│       │   ├── datasets.rs        # Finnhub JSON to readable tables
-│       │   ├── technical.rs       # Technical tab
-│       │   ├── theme.rs           # colours
-│       │   ├── watchlist.rs       # watchlist tab and panel
-│       │   └── view.rs            # ratatui rendering
+│       │   ├── mod.rs            # app loop, event handling, threading, orchestration
+│       │   ├── state.rs          # central App state model
+│       │   ├── controls.rs       # keyboard controls and ticker normalization
+│       │   ├── keymap.rs         # every command with its key and name
+│       │   ├── palette.rs        # command palette and help
+│       │   ├── explain.rs        # "what is this number?" popup
+│       │   ├── health.rs         # drawing time, memory and the state of each source
+│       │   ├── analysts_tab.rs   # Analysts tab
+│       │   ├── radar.rs          # Radar tab
+│       │   ├── portfolio_tab.rs  # Portfolio tab
+│       │   ├── risk_view.rs      # risk of the holdings
+│       │   ├── journal_tab.rs    # Journal tab
+│       │   ├── valuation_tab.rs  # Valuation tab
+│       │   ├── evidence_tab.rs   # Evidence tab
+│       │   ├── screener_tab.rs   # Screener tab
+│       │   ├── candles.rs        # candle chart
+│       │   ├── indicators.rs     # EMA, Bollinger, Kalman, RSI, MACD, entry setups
+│       │   ├── datasets.rs       # Finnhub JSON to readable tables
+│       │   ├── technical.rs      # Technical tab
+│       │   ├── theme.rs          # colours
+│       │   ├── watchlist.rs      # watchlist tab and panel
+│       │   ├── preview.rs        # writes screens as HTML (tests only)
+│       │   ├── regression.rs     # holds the keys and tabs to what is published (tests only)
+│       │   └── view.rs           # ratatui rendering
 │       └── api/
-│           ├── yahoo.rs           # Yahoo fetch + candle parsing
-│           ├── finnhub.rs         # Finnhub client and its datasets
-│           ├── fmp.rs             # rates, sectors, price targets; saved answers and call counter
-│           ├── ninjas.rs          # API Ninjas: stock panels, Radar data, call counter
-│           ├── massive.rs         # Massive: short sales, news sentiment, call limit, market.db
-│           ├── net.rs             # shared HTTP client, call limits, short-lived answers
-│           ├── news.rs            # typed news items, from Finnhub and the feeds
-│           ├── feeds.rs           # RSS/Atom polling and parsing, check-feeds
-│           ├── edgar.rs           # SEC filings of the AI companies
-│           ├── news_store.rs      # SQLite: saved stories, repeats, feed schedule
-│           ├── funds.rs           # funds: leverage and main holdings
-│           ├── google_news.rs     # topic searches, filters, screening, live watch
-│           ├── openclaw.rs        # WhatsApp sends through the OpenClaw CLI
-│           └── mlx.rs             # model server lifecycle (all backends) + workers
-├── feeds.txt                      # RSS and Atom feed list
-├── scripts/                       # Windows setup and themed launcher
+│           ├── yahoo.rs          # Yahoo fetch + candle parsing
+│           ├── finnhub.rs        # Finnhub client and its datasets
+│           ├── fmp.rs            # rates, sectors, price targets; saved answers and call counter
+│           ├── ninjas.rs         # API Ninjas: stock panels, Radar data, call counter
+│           ├── massive.rs        # Massive: short sales, news sentiment, call limit, market.db
+│           ├── net.rs            # shared HTTP client, call limits, short-lived answers
+│           ├── news.rs           # typed news items, from Finnhub and the feeds
+│           ├── feeds.rs          # RSS/Atom polling and parsing, check-feeds
+│           ├── finance.rs        # keeps the feeds to finance
+│           ├── edgar.rs          # SEC filings of the AI companies
+│           ├── news_store.rs     # SQLite: saved stories, repeats, feed schedule
+│           ├── funds.rs          # funds: leverage and main holdings
+│           ├── google_news.rs    # topic searches, filters, screening, live watch
+│           ├── openclaw.rs       # WhatsApp sends through the OpenClaw CLI
+│           └── mlx.rs            # model server lifecycle (all backends) + workers
+├── feeds.txt                     # RSS and Atom feed list
+├── scripts/                      # Windows setup and themed launcher
 └── docs/
-    ├── CONFIGURATION.md           # every setting
-    └── notes/                     # research/work logs
+    ├── CONFIGURATION.md          # every setting
+    └── notes/                    # research/work logs
 ```
 
 ## Runtime architecture (component view)
