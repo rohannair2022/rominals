@@ -4,11 +4,11 @@
 use super::cause::Cause;
 use super::moves::Trigger;
 use crate::api::news_store::state_dir;
+use crate::db;
 use chrono::{Local, TimeZone};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::time::Duration;
 
 /// Smaller signals are left out this soon after a stock's last report.
 const QUIET_SECONDS: i64 = 60 * 60;
@@ -145,16 +145,11 @@ pub(super) struct MoveStore {
 
 impl MoveStore {
     pub(super) fn open_default() -> rusqlite::Result<Self> {
-        let dir = state_dir();
-        // Opening the file reports the error if this fails.
-        let _ = std::fs::create_dir_all(&dir);
-        Self::open(&dir.join("news.db"))
+        Self::open(&state_dir().join("news.db"))
     }
 
     fn open(path: &Path) -> rusqlite::Result<Self> {
-        let db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(10))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        let db = db::connect(path)?;
         db.execute_batch(SCHEMA)?;
         Ok(Self { db })
     }

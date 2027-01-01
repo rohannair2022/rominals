@@ -17,6 +17,13 @@ pub(crate) fn parse_env_bool(raw: &str) -> Option<bool> {
     }
 }
 
+/// A setting that is on or off; `default` when it is unset or neither.
+pub(crate) fn switch(name: &str, default: bool) -> bool {
+    env_value(name)
+        .and_then(|raw| parse_env_bool(&raw))
+        .unwrap_or(default)
+}
+
 /// What a setting may be. The app falls back to its default for anything else,
 /// so `problems` is the only place that says so.
 enum Kind {

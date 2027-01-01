@@ -16,7 +16,7 @@ use crate::api::net::Purpose;
 use crate::api::news::{NewsItem, fetch_company_news, fetch_market_news};
 use crate::api::news_store::{NewsStore, state_dir};
 use crate::api::openclaw::{OpenClawSender, SendOutcome};
-use crate::env::env_value;
+use crate::env::{env_value, switch};
 use crate::tui::controls::normalize_ticker;
 use chrono::{Local, TimeZone, Utc};
 use serde_json::{Value, json};
@@ -65,14 +65,7 @@ impl AlertsConfig {
         let watchlist = env_value("ROMINALS_ALERTS_WATCHLIST")
             .map(|raw| parse_watchlist(&raw))
             .unwrap_or_default();
-        let include_market_news = env_value("ROMINALS_ALERTS_MARKET_NEWS")
-            .map(|raw| {
-                !matches!(
-                    raw.to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "off"
-                )
-            })
-            .unwrap_or(true);
+        let include_market_news = switch("ROMINALS_ALERTS_MARKET_NEWS", true);
         let interval_minutes = env_value("ROMINALS_ALERTS_INTERVAL_MINUTES")
             .and_then(|raw| raw.parse::<u64>().ok())
             .filter(|minutes| *minutes > 0)
@@ -332,13 +325,7 @@ fn log_start(config: &AlertsConfig, sender: &OpenClawSender, logger: &Logger) {
 /// Whether the dashboard should send alerts: a WhatsApp group is set and
 /// ROMINALS_ALERTS doesn't turn them off.
 pub fn enabled_in_dashboard() -> bool {
-    let off = env_value("ROMINALS_ALERTS").is_some_and(|raw| {
-        matches!(
-            raw.to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    });
-    !off && env_value("ROMINALS_WHATSAPP_GROUP_JID").is_some()
+    switch("ROMINALS_ALERTS", true) && env_value("ROMINALS_WHATSAPP_GROUP_JID").is_some()
 }
 
 /// Sends alerts for as long as the dashboard is open; give it a thread of its

@@ -1386,6 +1386,7 @@ pub(crate) fn build(facts: &CompanyFacts, market: &Market) -> Report {
 }
 
 /// An invented company, to look at the screen with.
+#[cfg(test)]
 pub(crate) fn sample() -> Report {
     let (facts, closes) = made_up();
     let mut report = build(&facts, &made_up_market(&closes));
@@ -1396,6 +1397,7 @@ pub(crate) fn sample() -> Report {
     report
 }
 
+#[cfg(test)]
 fn made_up_market(closes: &[(NaiveDate, f64)]) -> Market<'_> {
     Market {
         kind: Kind::Company,
@@ -1412,12 +1414,14 @@ fn made_up_market(closes: &[(NaiveDate, f64)]) -> Market<'_> {
 }
 
 /// Twelve yearly reports with sales up 8% a year, and weekly prices.
+#[cfg(test)]
 fn made_up() -> (CompanyFacts, Vec<(NaiveDate, f64)>) {
     made_up_with(|_| 1.0)
 }
 
 /// `scale` turns the share count of the report filed in a year into a wrong
 /// or a split one.
+#[cfg(test)]
 fn made_up_with(scale: impl Fn(i64) -> f64) -> (CompanyFacts, Vec<(NaiveDate, f64)>) {
     use serde_json::{Map, Value, json};
     // Of the first year, in millions, and how it grows.

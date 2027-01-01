@@ -8,7 +8,7 @@ use crate::api::google_news::{self, Story};
 use crate::api::mlx::{
     ChatMessage, chat_stream, ensure_llm_ready, is_generation_footer, shutdown_mlx_server,
 };
-use crate::api::net::Purpose;
+use crate::api::net::{Purpose, lock};
 use crate::api::yahoo::{CandleRange, fetch_daily_history, fetch_quote_snapshot};
 use crate::facts::{self, Found};
 use crate::forecast::Forecast;
@@ -54,10 +54,7 @@ pub(crate) fn load_sheet(ticker: &str, judge: bool) -> Result<(String, Sheet), B
                     next_earnings,
                 } = update
                 {
-                    *prospects
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                        Some((found, next_earnings));
+                    *lock(&prospects) = Some((found, next_earnings));
                 }
             })
             .map(|snapshot| snapshot.datasets)

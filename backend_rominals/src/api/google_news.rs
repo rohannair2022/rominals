@@ -319,12 +319,7 @@ struct CachedSearch {
 static CACHE: Mutex<Option<HashMap<String, CachedSearch>>> = Mutex::new(None);
 
 pub fn enabled() -> bool {
-    !std::env::var("ROMINALS_GOOGLE_NEWS").is_ok_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+    crate::env::switch("ROMINALS_GOOGLE_NEWS", true)
 }
 
 /// Stories for every market topic. Fails only when every search failed. Once
@@ -514,9 +509,7 @@ pub fn short_company_name(name: &str) -> String {
 }
 
 fn lock_cache() -> MutexGuard<'static, Option<HashMap<String, CachedSearch>>> {
-    CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    net::lock(&CACHE)
 }
 
 fn cached(query: &str) -> Option<Result<Vec<Story>, String>> {
@@ -803,10 +796,7 @@ pub fn run_parallel<T: Send>(
                         break;
                     }
                     let result = job(index);
-                    results
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .push((index, result));
+                    net::lock(&results).push((index, result));
                 }
             });
         }

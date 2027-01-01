@@ -30,7 +30,6 @@ htmlcov/
 
 # Rust
 **/target/
-Cargo.lock
 
 # Logs
 *.log

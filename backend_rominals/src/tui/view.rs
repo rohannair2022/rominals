@@ -1359,8 +1359,10 @@ pub(super) mod tests {
 
     #[test]
     fn summary_tab_shows_the_summary_and_the_overview_flags_it_ready() {
-        let mut app = App::default();
-        app.active_ticker = Some("AAPL".to_string());
+        let mut app = App {
+            active_ticker: Some("AAPL".to_string()),
+            ..App::default()
+        };
         app.summary.content = "BOTTOM LINE: steady".to_string();
         app.summary.status = SummaryStatus::Ready;
         app.mlx_sections[0].content = Some("macro view".to_string());
@@ -1434,9 +1436,11 @@ pub(super) mod tests {
 
     #[test]
     fn every_dataset_is_listed_and_the_chart_shows_prices() {
-        let mut app = App::default();
-        app.active_ticker = Some("AAPL".to_string());
-        app.quote = Some(sample_meta());
+        let mut app = App {
+            active_ticker: Some("AAPL".to_string()),
+            quote: Some(sample_meta()),
+            ..App::default()
+        };
         app.yahoo_candles = flat_candles(&[100.0, 110.0, 104.0]);
 
         let market = screen_at(&app, 140, 40);
@@ -1448,9 +1452,11 @@ pub(super) mod tests {
 
     #[test]
     fn the_outlook_has_its_own_line_and_goes_with_the_indicators() {
-        let mut app = App::default();
-        app.active_ticker = Some("AAPL".to_string());
-        app.quote = Some(sample_meta());
+        let mut app = App {
+            active_ticker: Some("AAPL".to_string()),
+            quote: Some(sample_meta()),
+            ..App::default()
+        };
         app.yahoo_candles = flat_candles(&[100.0; 60]);
         app.outlook = Some(Outlook {
             usual_move: 1.8,
@@ -1481,9 +1487,11 @@ pub(super) mod tests {
 
     #[test]
     fn indicators_follow_the_chosen_overlay() {
-        let mut app = App::default();
-        app.active_ticker = Some("AAPL".to_string());
-        app.quote = Some(sample_meta());
+        let mut app = App {
+            active_ticker: Some("AAPL".to_string()),
+            quote: Some(sample_meta()),
+            ..App::default()
+        };
         let closes: Vec<f64> = (0..60).map(|index| 100.0 + f64::from(index)).collect();
         app.yahoo_candles = flat_candles(&closes);
         // A flat last candle would be merged into the one before it.
@@ -1668,8 +1676,10 @@ pub(super) mod tests {
 
     #[test]
     fn an_entry_setup_shows_on_both_tabs_and_rings_once() {
-        let mut app = App::default();
-        app.active_ticker = Some("AAPL".to_string());
+        let mut app = App {
+            active_ticker: Some("AAPL".to_string()),
+            ..App::default()
+        };
         let closes = indicators::dip_and_recovery();
         // Two one-minute candles for each two-minute one.
         let minutes: Vec<f64> = closes.iter().flat_map(|close| [*close; 2]).collect();
@@ -1698,8 +1708,10 @@ pub(super) mod tests {
 
     #[test]
     fn draws_at_any_size_without_panicking() {
-        let mut app = App::default();
-        app.quote = Some(sample_meta());
+        let mut app = App {
+            quote: Some(sample_meta()),
+            ..App::default()
+        };
         app.yahoo_candles = flat_candles(&[100.0, 110.0]);
         for _ in 0..2 {
             for (width, height) in [(1, 1), (12, 5), (40, 12), (80, 24), (240, 70)] {
@@ -1869,9 +1881,11 @@ pub(super) mod tests {
 
     #[test]
     fn quote_strip_drops_columns_when_narrow() {
-        let mut app = App::default();
-        app.active_ticker = Some("AAPL".to_string());
-        app.quote = Some(sample_meta());
+        let app = App {
+            active_ticker: Some("AAPL".to_string()),
+            quote: Some(sample_meta()),
+            ..App::default()
+        };
         let strip = |width: u16| {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 4)).unwrap();

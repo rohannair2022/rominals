@@ -38,7 +38,7 @@ use crate::api::mlx::{
     AnalysisUpdate, SummaryUpdate, analyze_company_workers, llm_backend_label,
     preload_worker_models, shutdown_mlx_server,
 };
-use crate::api::net::{Load, Purpose};
+use crate::api::net::{Load, Purpose, lock};
 use crate::api::news;
 use crate::api::news_store::NewsStore;
 use crate::api::ninjas;
@@ -262,10 +262,7 @@ fn gather_market_movers(
     let shown = Mutex::new(Vec::new());
     let result = google_news::screen(purpose, ticker, company, &candidates, |story| {
         on_pick(story);
-        shown
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(story.clone());
+        lock(&shown).push(story.clone());
     });
     let shown = shown
         .into_inner()

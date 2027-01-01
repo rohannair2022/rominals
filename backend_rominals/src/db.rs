@@ -72,14 +72,22 @@ fn use_wal(db: &Connection) -> rusqlite::Result<()> {
     }
 }
 
-pub(crate) fn open(path: &Path) -> rusqlite::Result<Connection> {
+/// Opens the file, and makes its folder first if needed. The caller adds its
+/// tables.
+pub(crate) fn connect(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(parent) = path.parent() {
         // Opening the file reports the error if this fails.
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut db = Connection::open(path)?;
+    let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(10))?;
     use_wal(&db)?;
+    Ok(db)
+}
+
+/// `connect`, with the versioned tables up to date.
+pub(crate) fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let mut db = connect(path)?;
     migrate(&mut db)?;
     Ok(db)
 }

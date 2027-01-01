@@ -435,10 +435,7 @@ fn fetch_datasets(
     let finished = Mutex::new(Vec::with_capacity(DATASET_TITLES.len()));
     let publish = &|dataset: FinnhubDatasetSnapshot| {
         on_update(FinnhubUpdate::Dataset(dataset.clone()));
-        finished
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(dataset);
+        net::lock(&finished).push(dataset);
     };
     let on_update = &on_update;
 

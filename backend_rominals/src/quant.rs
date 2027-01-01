@@ -7,6 +7,7 @@
 //! None of these say which way the price will go. No network and no clock here.
 
 use crate::api::yahoo::Candle;
+use crate::evalstats::mean;
 use crate::risk::garman_klass;
 use crate::tui::indicators::{Verdict, verdict};
 
@@ -167,10 +168,6 @@ fn returns(candles: &[Candle]) -> Vec<f64> {
         .filter(|pair| pair[0].close > 0.0 && pair[1].close > 0.0)
         .map(|pair| (pair[1].close / pair[0].close).ln() * 100.0)
         .collect()
-}
-
-fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
 }
 
 /// GARCH(1,1): tomorrow's variance is `omega + alpha * change² + beta *

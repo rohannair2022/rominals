@@ -16,7 +16,7 @@ Current baseline: **local AI through four backends** (Ollama, MLX, llama.cpp, Op
 | `.github/workflows/ci.yml` | Format, clippy and tests on Linux and Windows. |
 | `.githooks/` | Format check before commits; clippy and tests before pushing `main`. |
 
-`Cargo.lock` is ignored by git, so dependency versions are not pinned between machines.
+`Cargo.lock` is committed, so every machine and CI build the same dependency versions.
 
 ## Backend entry and modes
 

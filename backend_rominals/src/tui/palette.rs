@@ -42,7 +42,7 @@ pub(crate) enum Popup {
 pub(crate) enum Outcome {
     /// The popup dealt with it.
     Done,
-    Chosen(Entry),
+    Chosen(Box<Entry>),
     /// Not for the popup: handle it as usual.
     Pass,
 }
@@ -145,7 +145,7 @@ pub(crate) fn handle(app: &mut App, key: &KeyEvent) -> Outcome {
                     };
                     if let Some(entry) = chosen.filter(does) {
                         app.popup = Popup::None;
-                        return Outcome::Chosen(entry);
+                        return Outcome::Chosen(Box::new(entry));
                     }
                 }
                 KeyCode::Up | KeyCode::BackTab => *selected = selected.saturating_sub(1),

@@ -11,7 +11,6 @@
 //!   2010 labels its 2008 column 2010 too. Periods go by their dates only.
 //! - A figure that isn't there is a [`Gap`] with its reason, never a zero.
 //! - Not handled: share splits. Compare share counts across one with care.
-#![allow(dead_code)] // Until the valuation screen uses it.
 
 use chrono::{Duration, NaiveDate};
 use serde_json::Value;
@@ -47,6 +46,8 @@ pub(crate) enum Concept {
     NetIncome,
     OperatingCashFlow,
     CapitalSpending,
+    // Only the tests ask for it so far.
+    #[cfg_attr(not(test), allow(dead_code))]
     StockCompensation,
     Depreciation,
     InterestExpense,
@@ -338,6 +339,8 @@ impl Amount {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CompanyFacts {
     pub(crate) name: String,
+    // Only the tests read it so far.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) cik: u64,
     facts: BTreeMap<String, Vec<Fact>>,
 }
@@ -421,6 +424,7 @@ impl CompanyFacts {
 
     /// Every filing of one period, oldest first: the original and what it was
     /// restated to.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn history(
         &self,
         concept: Concept,
@@ -722,6 +726,7 @@ impl CompanyFacts {
     }
 
     /// The newest quarters in a row, newest first, at most `count`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn quarters(
         &self,
         concept: Concept,

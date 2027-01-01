@@ -7,6 +7,7 @@
 use super::edgar::is_any_company;
 use super::finance::is_finance;
 use super::news::{NewsItem, is_blocked};
+use crate::db;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -107,14 +108,7 @@ pub struct NewsStore {
 
 impl NewsStore {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        if let Some(parent) = path.parent() {
-            // Opening the file reports the error if this fails.
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(10))?;
-        // Lets one program read while the other writes.
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        let db = db::connect(path)?;
         db.execute_batch(SCHEMA)?;
         Ok(Self { db })
     }

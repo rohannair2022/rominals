@@ -6,9 +6,10 @@
 //! along and restored every day, which is not what the owner earned.
 
 // The range volatilities and sizes are not on screen yet.
-#![allow(dead_code)]
+#![cfg_attr(not(test), allow(dead_code))]
 
 use crate::api::yahoo::Candle;
+use crate::evalstats::mean;
 use chrono::NaiveDate;
 use std::f64::consts::LN_2;
 
@@ -17,10 +18,6 @@ pub(crate) const YEAR_DAYS: f64 = 252.0;
 pub(crate) const MIN_DAYS: usize = 60;
 /// The worst share of days that value at risk and expected shortfall look at.
 pub(crate) const TAIL: f64 = 0.05;
-
-fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
-}
 
 /// Whether the values differ by more than rounding does.
 fn varies(values: &[f64]) -> bool {

@@ -8,7 +8,8 @@
 use crate::api::fmp;
 use crate::api::news_store::state_dir;
 use crate::api::openclaw::{OpenClawSender, SendOutcome};
-use crate::env::{env_value, parse_env_bool};
+use crate::db;
+use crate::env;
 use crate::forecast::{TARGET_DAYS, Target};
 use crate::watch::load_list;
 use chrono::{DateTime, Local, TimeZone, Utc};
@@ -427,16 +428,11 @@ struct RatingStore {
 
 impl RatingStore {
     fn open_default() -> rusqlite::Result<Self> {
-        let dir = state_dir();
-        // Opening the file reports the error if this fails.
-        let _ = std::fs::create_dir_all(&dir);
-        Self::open(&dir.join("news.db"))
+        Self::open(&state_dir().join("news.db"))
     }
 
     fn open(path: &Path) -> rusqlite::Result<Self> {
-        let db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(10))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        let db = db::connect(path)?;
         db.execute_batch(SCHEMA)?;
         Ok(Self { db })
     }
@@ -604,10 +600,8 @@ pub(crate) struct Update {
 
 /// Whether flagged buys go to WhatsApp as well as on screen.
 pub(crate) fn sending_enabled() -> bool {
-    env_value("ROMINALS_WHATSAPP_GROUP_JID").is_some()
-        && env_value("ROMINALS_ANALYST_ALERTS")
-            .and_then(|raw| parse_env_bool(&raw))
-            .unwrap_or(true)
+    env::env_value("ROMINALS_WHATSAPP_GROUP_JID").is_some()
+        && env::switch("ROMINALS_ANALYST_ALERTS", true)
 }
 
 fn status(calls: &Calls) -> Result<String, String> {

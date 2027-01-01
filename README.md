@@ -1,69 +1,94 @@
 # Rominals
 
-A mini Bloomberg-style terminal for your own computer, built in Rust. Type a
-ticker to see its price, charts, news and filings, a technical analysis, and a
-summary written by an AI model that runs locally.
+[![Rust CI](https://github.com/rohannair2022/rominals/actions/workflows/ci.yml/badge.svg)](https://github.com/rohannair2022/rominals/actions/workflows/ci.yml)
 
-![Overview showing AAPL: price chart, technicals, Wall Street buys, AI summary, news and watchlist on one screen](docs/images/dashboard-aapl.png)
+A mini Bloomberg-style stock terminal for your own computer, written in Rust.
+Type a ticker to get its price, charts, news, filings, valuation and technicals,
+plus a summary from an AI model that runs locally.
 
-## What it does
+![Overview of AAPL: price chart, technicals, company data, news, analyst ratings, AI summary and watchlist](docs/images/dashboard-aapl.png)
 
-- **Overview**: one screen with the price chart, the technicals beside it, Wall
-  Street buy ratings, the AI summary, your watchlist, and 20 panels of news,
-  filings, earnings, insider and Congress trades, short interest and more. The
-  chart shows candles over volume bars, with a price scale on the right. While
-  the market is open, the day chart ends in the live price of the last minute,
-  and shows more of it during a big move.
-- **AI Summary**: a 12-month price forecast and a short read on the company and
-  the market.
-- **Technical**: trend, momentum, support and resistance, and a swing setup with
-  entry, stop and target.
-- **Analysts**: new Wall Street ratings every hour, with the interesting buys
-  flagged.
-- **Radar**: commodities, rates, Congress trades, large layoffs and new listings
-  across the market.
-- **Watchlist**: follows up to 30 stocks and looks for the news behind big moves.
-- **Screener**: filters your watchlist, or every US stock, by price, change, RSI,
-  volume and averages (the whole market needs a free Massive key).
-- **Alerts**: sends important AI news and flagged analyst buys to a WhatsApp
-  group (optional).
-- **Ask**: chat with the model about a stock.
+**[Quick start](#quick-start)** · **[Features](#features)** · **[Keys](#keys)** · **[Alerts](#whatsapp-alerts)** · **[Docs](#docs)**
 
-### AI Summary (`Ctrl+T`)
+## Why Rominals
 
-![AI Summary tab showing AAPL: price forecast, summary, and macro and micro outlooks](docs/images/ai-summary-aapl.png)
+- **Local AI that has to cite its facts.** Points that don't match the data are
+  left out, and the app says how many.
+- **Honest signals.** Each signal shows how it tested. Most have no edge, and
+  the app says so.
+- **Your data stays with you.** Trades and notes are saved on your computer.
+  Rominals can't place orders.
 
-What is good and what is wrong about a stock, from everything the app has loaded.
-The model may only use numbered facts and has to cite them. Points that don't
-match their facts are left out, and missing data is listed. See
-[how the AI is kept to the data](docs/CONFIGURATION.md#how-the-ai-is-kept-to-the-data).
-The forecast above it is
-[a formula, not the model's guess](docs/CONFIGURATION.md#price-forecast).
+## Features
 
-### Radar (`Ctrl+G`)
+| Tab | Key | What you get |
+|---|---|---|
+| **Overview** | | Chart, technicals, ratings, AI summary, watchlist and 20 data panels on one screen |
+| **AI Summary** | `Ctrl+T` | What is good and wrong about the stock, and a 12-month price estimate |
+| **Technical** | `Ctrl+S` | Trend, momentum, support and resistance, and a swing setup with entry, stop and target |
+| **Valuation** | `Ctrl+U` | The growth today's price needs, bear, base and bull cases, and quality scores, from SEC accounts (US companies) |
+| **Screener** | `Ctrl+F` | Filters for your watchlist or every US-listed company |
+| **Portfolio** | `Ctrl+O` | Positions, gains, returns against SPY, risk and stress tests |
+| **Journal** | `Ctrl+K` | Why you own a stock, and what would prove you wrong |
+| **Analysts** | `Ctrl+B` | New Wall Street ratings, with the interesting buys flagged |
+| **Radar** | `Ctrl+G` | Commodities, rates, new listings, Congress trades and large layoffs |
+| **Watchlist** | `Ctrl+L` | Up to 30 stocks, with the likely news behind big moves |
+| **Evidence** | `Ctrl+X` | How each signal did on 63 US stocks, 2015 to 2026 |
 
-Four market-wide panels: commodities and rates, new listings, Congress trades and
-large layoffs. Data from [API Ninjas](https://api-ninjas.com). See
-[what is free and what it leaves out](docs/CONFIGURATION.md#api-ninjas-data).
+### AI Summary
 
-### Technical analysis (`Ctrl+S`)
+The model may only use numbered facts that the app has loaded, and code checks
+every point against them. The price estimate is a formula, not the model's guess,
+and it is not validated.
+[How the AI is kept to the data](docs/CONFIGURATION.md#how-the-ai-is-kept-to-the-data)
 
-![Technical tab showing COIN: setup, bias, levels and a daily chart](docs/images/technical-coin.png)
+![AI Summary of AAPL: 12-month estimate, summary, and macro and micro outlooks with sources](docs/images/ai-summary-aapl.png)
 
-Every number is calculated from finished daily candles. The model only puts them
-into words, and a summary with a number that isn't in the data is marked
-`UNVERIFIED`. Most stocks have no setup on most days. See
-[the rules and how they tested](docs/CONFIGURATION.md#technical-analysis).
+### Technical
 
-## Setup
+Every number is calculated from finished daily candles; the model only puts them
+into words. [The rules](docs/CONFIGURATION.md#technical-analysis)
 
-You need a free [Finnhub](https://finnhub.io) API key. A
-[Financial Modeling Prep](https://financialmodelingprep.com) key is optional and
-adds interest rates, sectors, price targets and analyst ratings. A free
-[Massive](https://massive.com) key adds the whole-market screener, short sale
-trends and news sentiment.
+![Technical tab for AAPL: setup, trend, levels and a daily chart](docs/images/technical-aapl.png)
 
-**Windows** (installs Rust, Ollama and the AI model if missing):
+### Valuation
+
+![Valuation tab for AAPL: what the price needs, three cases, multiples and quality scores](docs/images/valuation-aapl.png)
+
+### Portfolio
+
+Record trades in the `Ctrl+P` line, such as `BUY 10 AAPL 190.50`. The trades below
+are made up. [How returns are worked out](docs/CONFIGURATION.md#portfolio-and-journal)
+
+![Portfolio tab with made-up trades: positions, returns against SPY, and risk](docs/images/portfolio-demo.png)
+
+### Screener
+
+Filter in the `Ctrl+P` line, such as `SCREEN RSI < 40 MONTH > 5`. `←` and `→`
+switch between your watchlist and the whole market.
+
+![Screener showing a watchlist of eight stocks](docs/images/screener-watchlist.png)
+
+### Evidence
+
+![Evidence tab: most signals are graded NO EDGE](docs/images/evidence.png)
+
+## Quick start
+
+### 1. Get the keys
+
+| Key | Needed? | Adds |
+|---|---|---|
+| [Finnhub](https://finnhub.io) | Yes | Company data, news and earnings |
+| [Financial Modeling Prep](https://financialmodelingprep.com) | Optional | Rates, sectors, price targets and analyst ratings |
+| [API Ninjas](https://api-ninjas.com) | Optional | Radar, Congress trades, big holders and layoffs |
+| [Massive](https://massive.com) | Optional | Whole-market screener, short sale trends and news sentiment |
+
+All four have a free plan.
+
+### 2. Install
+
+**Windows** (the script installs Rust, Ollama and the AI model if missing):
 
 ```powershell
 git clone https://github.com/rohannair2022/rominals
@@ -85,56 +110,66 @@ cd rominals
 python3 -m pip install mlx-lm    # Apple Silicon Macs
 ollama pull qwen2.5:3b           # Linux and Intel Macs, needs Ollama
 export ROMINALS_FINNHUB_API_KEY="your_key"
-export ROMINALS_FMP_API_KEY="your_key"    # optional
-export ROMINALS_NINJAS_API_KEY="your_key" # optional
-export ROMINALS_MASSIVE_API_KEY="your_key" # optional
+export ROMINALS_FMP_API_KEY="your_key"      # optional
+export ROMINALS_NINJAS_API_KEY="your_key"   # optional
+export ROMINALS_MASSIVE_API_KEY="your_key"  # optional
 ```
 
-## Run
+llama.cpp, LM Studio and other OpenAI-compatible servers
+[work too](docs/CONFIGURATION.md#ai-backends).
+
+### 3. Run
 
 ```bash
 cd backend_rominals
-cargo run --release -- AAPL        # dashboard
-cargo run --release -- ask AAPL    # chat with the AI about a stock
-cargo run --release -- alerts      # send big AI news to WhatsApp without the dashboard
-cargo run --release -- check-feeds # test every RSS feed in feeds.txt
+cargo run --release -- AAPL         # dashboard
+cargo run --release -- ask AAPL     # chat with the AI about a stock
+cargo run --release -- alerts       # WhatsApp alerts without the dashboard
+cargo run --release -- check-feeds  # test every RSS feed in feeds.txt
 ```
 
 On Windows, `scripts\rominals-terminal.ps1` opens the dashboard in its own
-black-and-amber window, as in the pictures.
+black-and-amber window, as in the pictures. Maximize the window to see every
+panel.
 
-## Main keys
+## Keys
+
+The tab keys are [in the table above](#features). The rest you need most:
 
 | Key | Action |
 |---|---|
 | Ticker, then `Enter` | Load a stock |
-| `Ctrl+T` | Overview or full AI Summary |
-| `Ctrl+S` | Technical analysis |
-| `Ctrl+B` | Analyst ratings |
-| `Ctrl+G` | Radar |
-| `Ctrl+F` | Screener (`←` `→` switch between the whole market and the watchlist) |
-| `Ctrl+L` | Watchlist (`+` adds a stock) |
+| `Ctrl+P` | Find any command or stock, such as `AAPL TA` |
+| `?` | Show every key |
+| `=` | Explain the numbers on screen: method, source, age and trust |
 | `Ctrl+D` / `W` / `M` / `Y` / `A` | Chart range: day, week, month, year, all |
 | `Ctrl+E` | Change the chart indicators |
 | `Tab` or `1`-`9` | Choose a data panel |
+| `+` | Add the stock to the watchlist |
+| `Ctrl+R` | Refresh |
 | `Esc` | Quit |
 
 [All keys](docs/CONFIGURATION.md#dashboard-keys)
 
 ## WhatsApp alerts
 
-The dashboard can send alerts in the background while it is open. This needs
+Optional. While the dashboard is open, it can send important AI news, big
+watchlist moves and flagged analyst buys to a WhatsApp group. This needs
 [OpenClaw](https://docs.openclaw.ai/) linked to WhatsApp; see
 [alert settings](docs/CONFIGURATION.md#alerts).
 
-## More
+## Docs
 
-- [Configuration](docs/CONFIGURATION.md): all settings, AI backends, alerts and keys
+- [Configuration](docs/CONFIGURATION.md): settings, AI backends, data sources,
+  methods and keys
 - [Architecture](docs/ARCHITECTURE.md): how it works inside
 
 ## Good to know
 
 - Rominals is for research and learning, not financial advice. The model is
   small and can be wrong, so check anything that matters.
+- Free data plans have limits, and some are for personal use only. See
+  [API Ninjas](docs/CONFIGURATION.md#api-ninjas-data) and
+  [Massive](docs/CONFIGURATION.md#massive-data).
 - Market Movers uses a Google News feed that Google's `robots.txt` closes to
   automated access. Set `ROMINALS_GOOGLE_NEWS=off` to turn it off.
